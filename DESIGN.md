@@ -310,6 +310,7 @@ Medium if outdated only.
     normalizer.py# each tool JSON -> list[Finding]
     store.py     # SQLite: scans + findings tables, scan history
     scanner.py   # orchestrate everything, returns scan_id + findings
+    server.py    # FastAPI app: /api/* endpoints, job model, static frontend
     vendored.py  # vendored-file detector (path/header/copyright signals)
     fixer.py     # diff preview, safe apply (ruff --fix, biome --write, dep bump), rescan compare
     app.py       # Streamlit dashboard
@@ -344,9 +345,19 @@ Medium if outdated only.
 - `store.init_db(path)`, `store.create_scan(conn, source, source_type) -> int`,
   `store.save_findings(conn, scan_id, findings)`, `store.get_scan(conn, scan_id)`,
   `store.list_scans(conn)`.
-- `scanner.scan(source, db_path, work_root=None) -> dict` with keys
+- `scanner.scan(source, db_path, work_root=None, progress_callback=None,
+  should_cancel=None) -> dict` with keys
   {scan_id, source, files_scanned, files_total, files_with_findings,
   findings: list[Finding], counts by severity/category}.
+  progress_callback(stage_name, stage_index, files_scanned,
+  findings_so_far) is called at each STAGES entry in order; raising
+  TimeoutError from it aborts the scan. should_cancel() returning
+  True aborts it with ScanCancelled. Both default to None (the CLI
+  passes neither). Cancel/timeout are checked BETWEEN stages only:
+  a scan inside one stage finishes that call first (git clone is
+  bounded by its own 300 s timeout, one tool call by TOOL_TIMEOUT),
+  then aborts at the next boundary; the scan row is marked
+  'cancelled' / 'failed' by the scanner itself.
 - `vendored.is_vendored(root, path) -> bool` — any of the path /
   header / foreign-copyright signals; `vendored.clear_cache()` —
   call after each scan so a long-lived process never reuses stale
@@ -356,8 +367,85 @@ Medium if outdated only.
   `fixer.rescan_compare(db, scan_id_before, scan_id_after) -> dict`
   {resolved: int, remaining: int, resolved_findings, remaining_findings}.
 - CLI: `python -m codescope scan <github-url-or-zip> [--db PATH] [--work-dir PATH]`,
-  `python -m codescope serve` (Streamlit), `python -m codescope apply --scan ID --finding N`
+  `python -m codescope serve [--port 8000]` (FastAPI API + built frontend,
+  NOT Streamlit — app.py is kept but is no longer the default),
+  `python -m codescope apply --scan ID --finding N`
   (safe fixes only; refuse unsafe with a message).
+
+## HTTP API (codescope/server.py, `python -m codescope serve`)
+
+Base: `http://127.0.0.1:8000`. Every error, every endpoint, has the
+shape `{"error": "<code>", "detail": "<plain words>",
+"what_to_do": "<plain-words next step>"}` — never a bare traceback.
+- `GET /api/health` -> `{"status": "ok"}`.
+- `GET /api/scans` — past scans from the SQLite store, newest first
+  (store.list_scans).
+- `POST /api/scans` — start a scan. JSON
+  `{"source": "https://github.com/<owner>/<repo>"}` (optional trailing
+  `.git` or `/`) or multipart form with a `file` field (a `.zip`).
+  Returns 202 `{"job_id", "status": "queued", "source"}`. Validation
+  failures are 400: bad/missing URL, non-ZIP upload (extension AND
+  zip magic bytes), ZIP over MAX_ZIP_MB (200), empty ZIP, ZIP with no
+  scannable files. An unreachable repo is NOT a 400: the job starts
+  and fails visibly via the status endpoint with the clone error.
+- `POST /api/scans/sample` — JSON `{"sample": "sample-python" |
+  "sample-js" | "sample-deps"}`; the matching `samples/` directory is
+  zipped on the fly and scanned. Same 202 shape.
+- `GET /api/scans/{job_id}` — pollable status: `{job_id, source,
+  source_type, status (queued|running|done|failed|cancelled|
+  cancelling), stage, stages (all 8 names, in order), stage_index,
+  files_scanned, files_total, findings_so_far, elapsed_seconds,
+  warnings[], error (null or {error, detail, what_to_do})}`.
+- `GET /api/scans/{job_id}/results` — only when done (else 409).
+  Full results loaded from the SQLite store (store.get_scan), so they
+  survive a server restart: `{job_id, scan_id, source, source_type,
+  files_scanned, files_total, files_with_findings, duration_seconds,
+  totals: {total}, by_severity {Critical, High, Medium, Low},
+  by_category {}, by_tool {}, by_rule {}, warnings[], findings:
+  [{index (0-based, store order), tool, rule_id, category, severity,
+  file, line, col, message, fix, safe_fix, status}]}`.
+- `POST /api/scans/{job_id}/apply` — JSON `{"finding": N}`. Applies
+  one safe fix to the job's working copy (fixer.preview_fix +
+  fixer.apply_safe_fix). Returns `{applied, finding, reason,
+  preview?}`; refusals are explicit, never a silent no-op: finding
+  out of range -> 404, no safe fix -> `{applied: false, reason:
+  "This finding has no safe automatic fix..."}`, no working copy
+  -> 409.
+- `POST /api/scans/{job_id}/rescan` — zips the working copy, runs
+  scanner.scan into a fresh temp work root, compares with
+  fixer.rescan_compare. Returns `{before_scan_id, after_scan_id,
+  resolved, remaining, resolved_findings, remaining_findings}` and
+  the job's scan_id moves to the re-scan, so a second apply/rescan
+  still works. No working copy -> 409.
+- `POST /api/scans/{job_id}/cancel` — sets the cancel flag; status
+  becomes "cancelling", then "cancelled" once the scan thread
+  notices. Done/failed/cancelled jobs -> 409.
+- `GET /` — the built frontend (`frontend/dist/index.html`) when it
+  exists, else JSON saying the frontend is not built and how to
+  build it. Static files are mounted last, after all `/api` routes.
+
+Job model: each scan runs in a worker thread (ThreadPoolExecutor,
+max 2 concurrent; a third submit gets 429). The server keeps a
+jobs dict (job_id uuid -> status, stage, counts, started_at,
+scan_id, work_root, warnings, error, cancel_requested) with a
+dedicated work root per job under the server data dir
+(`.codescope-server/` in the repo root, or `CODESCOPE_DATA_DIR`;
+the SQLite store is `.codescope-server/codescope.db`, separate from
+the CLI's `codescope.db`). Jobs live in memory only: after a
+restart an old job id is unknown (404) even though its scan row is
+still listed; apply / re-scan need a live job. The scan thread
+checks the cancel flag and the 20-minute wall-clock cap between
+stages (see scanner.scan); a cancel inside one stage waits for
+that call to finish, bounded by its own timeout. Each external
+tool call is bounded by TOOL_TIMEOUT. A failure anywhere (clone
+fails, a tool crashes, a timeout) surfaces as a visible failed
+job with error + what_to_do, never a silent empty result.
+- FastAPI 0.165.0 is pinned in requirements.txt. Note: it declares
+  opentelemetry-api>=1.44.0 while semgrep needs ~=1.37.0; the venv
+  keeps opentelemetry-api==1.37.0 (semgrep works, FastAPI imports
+  fine — it does not use opentelemetry at runtime), so `pip check`
+  reports that one metadata conflict. Do not "fix" it by upgrading:
+  that would break semgrep.
 
 ## Constants (config.py)
 EXCLUDE_DIRS = {"node_modules", ".git", "venv", ".venv", "__pycache__", "dist", "build", ".idea", ".vscode"}

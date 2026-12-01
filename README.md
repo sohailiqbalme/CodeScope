@@ -74,9 +74,11 @@ All free, all run locally, no paid account needed.
 | jscpd | 5.4.3 | Duplicated code across files |
 | OSV-Scanner | 2.7.1 | Known vulnerabilities in dependencies |
 
-Also in the environment: Streamlit 1.67.0 (dashboard), Tree-sitter 0.27.0
-(JavaScript/TypeScript/Python grammars), pytest 9.2.0. See `SETUP.md` for
-the install command for each tool.
+Also in the environment: FastAPI 0.165.0 + uvicorn 0.55.0 (API server),
+Tree-sitter 0.27.0 (JavaScript/TypeScript/Python grammars), pytest 9.2.0.
+Streamlit 1.67.0 is still installed, but its dashboard (`codescope/app.py`)
+is no longer the default. See `SETUP.md` for the install command for
+each tool.
 
 ## Setup
 
@@ -98,8 +100,8 @@ All commands run from the repo root with the venv activated.
 # Scan a project (GitHub URL or .zip file)
 python -m codescope scan <github-url-or-zip> [--db PATH] [--work-dir PATH]
 
-# Open the dashboard
-python -m codescope serve            # http://localhost:8501
+# Open the web app (API server + built frontend)
+python -m codescope serve            # http://127.0.0.1:8000
 
 # Apply one safe fix from a stored scan (finding numbers are 0-based;
 # list them from the scan output or the dashboard)
@@ -117,6 +119,42 @@ category, and the top 10 findings. Findings are stored in SQLite
 never to the original project — and only mechanical, safe fixes are
 offered (Ruff `--fix`, Biome `--write`, patch/minor dependency bumps).
 Everything else comes with a manual-fix suggestion.
+
+## Web app and API
+
+`python -m codescope serve` starts the API server (FastAPI + uvicorn)
+on `http://127.0.0.1:8000` and serves the built web app there. If the
+frontend has not been built yet, the front page says so instead:
+
+```bash
+cd frontend && npm install && npm run build
+```
+
+In the web app you start a scan from a GitHub URL, a `.zip` upload, or
+one of the bundled samples; watch its progress live (fetching, parsing,
+own rules, dependencies, external tools); read the findings with their
+severity, file, line and suggested fix; apply safe fixes one by one to
+the working copy; and re-scan to prove a fix worked. A scan can be
+cancelled while it runs. At most two scans run at once.
+
+The same API the web app uses is open under `/api`:
+
+| Endpoint | What it does |
+|---|---|
+| `GET /api/health` | `{"status": "ok"}` |
+| `GET /api/scans` | Past scans, newest first |
+| `POST /api/scans` | Start a scan: JSON `{"source": "https://github.com/owner/repo"}` or a `.zip` upload in the `file` field; `POST /api/scans/sample` scans a bundled sample |
+| `GET /api/scans/{job_id}` | Live status and progress of one scan |
+| `GET /api/scans/{job_id}/results` | Full findings once the scan is done |
+| `POST /api/scans/{job_id}/apply` | Apply one safe fix (`{"finding": N}`) |
+| `POST /api/scans/{job_id}/rescan` | Re-scan the working copy and compare |
+| `POST /api/scans/{job_id}/cancel` | Cancel a running scan |
+
+Every error answers `{"error", "detail", "what_to_do"}` in plain words.
+Scans are stored in SQLite under `.codescope-server/` (separate from the
+CLI's `codescope.db`); scan jobs themselves live in memory, so after a
+server restart an old job id no longer answers even though its scan is
+still listed.
 
 ## Sample projects
 

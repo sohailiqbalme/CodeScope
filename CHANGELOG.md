@@ -3,6 +3,33 @@
 History of the build, the test rounds, and the fixes. The README describes
 the project as it is now; this file records how it got there.
 
+## 2026-12-01 — Backend API (FastAPI + uvicorn)
+
+`python -m codescope serve` now starts the API server (FastAPI +
+uvicorn, default port 8000, `http://127.0.0.1:8000`) instead of the
+Streamlit dashboard; `app.py` is untouched but no longer the default.
+New `codescope/server.py` wraps the existing scan engine: `GET
+/api/health`, `GET /api/scans`, `POST /api/scans` (GitHub URL as JSON
+or `.zip` upload), `POST /api/scans/sample`, `GET
+/api/scans/{job_id}` (pollable progress), `GET
+/api/scans/{job_id}/results`, `POST .../apply`, `POST .../rescan`,
+`POST .../cancel`. The built frontend (`frontend/dist`) is served at
+`/` when it exists. Every error answers `{"error", "detail",
+"what_to_do"}` in plain words. Scans run in worker threads (max 2
+concurrent, third submit gets 429); `scanner.scan` gains optional
+`progress_callback` / `should_cancel` parameters reporting 8 stages,
+plus a 20-minute wall-clock cap checked between stages (a cancel
+inside one stage waits for that call, bounded by TOOL_TIMEOUT).
+Verified live: a real GitHub clone scan, a cancel going
+cancelling -> cancelled, and an unreachable repo failing visibly with
+the clone error. Sample-python through the API: 13 findings, 7 files
+scanned (matches the CLI); apply the F401 finding and re-scan
+resolves exactly 1. 20 new tests in `tests/test_server.py`; full
+suite 177 passing. FastAPI 0.165.0 pinned in requirements.txt; the
+venv keeps opentelemetry-api==1.37.0 (semgrep needs it, FastAPI does
+not use it at runtime) — see DESIGN.md for the one `pip check`
+conflict this leaves.
+
 ## 2026-12-01 — Fix round 3 (the 6 remaining multi-language issues)
 
 Sohail: "Fix all issues first then we think about adapters." All 6

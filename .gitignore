@@ -16,6 +16,7 @@ node_modules/
 # CodeScope scan work dirs / outputs
 scans/
 work/
+.codescope-server/
 *.db
 *.sqlite
 *.sqlite3

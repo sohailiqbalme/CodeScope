@@ -2,7 +2,7 @@
 
 Usage:
     python -m codescope scan <github-url-or-zip> [--db PATH] [--work-dir PATH]
-    python -m codescope serve [--port 8501]
+    python -m codescope serve [--port 8000]
     python -m codescope apply --scan ID --finding N [--db PATH] [--work-dir PATH]
     python -m codescope rescan --scan ID [--db PATH] [--work-dir PATH]
     python -m codescope --help
@@ -13,13 +13,12 @@ working copy, never to the original project (proposal Sections F-G).
 from __future__ import annotations
 
 import argparse
-import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
 
 DEFAULT_DB = "codescope.db"
-DEFAULT_PORT = 8501
+DEFAULT_PORT = 8000
 
 
 def _import_scanner():
@@ -110,22 +109,24 @@ def cmd_scan(args) -> int:
 
 
 def cmd_serve(args) -> int:
-    """Launch the Streamlit dashboard for app.py."""
-    app_path = Path(__file__).resolve().parent / "app.py"
-    if not app_path.exists():
-        print(f"dashboard not found: {app_path}", file=sys.stderr)
-        return 2
-    print(f"Starting CodeScope dashboard at http://localhost:{args.port}")
-    print("Press Ctrl+C to stop.")
-    cmd = [sys.executable, "-m", "streamlit", "run", str(app_path),
-           "--server.port", str(args.port), "--server.headless", "true"]
+    """Start the CodeScope API server (FastAPI + uvicorn).
+
+    Serves the REST API under /api and, when the frontend has been
+    built (frontend/dist), the web app at /. The old Streamlit
+    dashboard (app.py) is untouched but no longer the default.
+    """
     try:
-        proc = subprocess.run(cmd)
-        return proc.returncode
-    except FileNotFoundError:
-        print("streamlit is not installed. Install it with: "
-              "pip install streamlit", file=sys.stderr)
+        import uvicorn
+    except ImportError:
+        print("uvicorn is not installed. Install it with: "
+              "pip install uvicorn", file=sys.stderr)
         return 2
+    from .server import app
+
+    print(f"Starting CodeScope API at http://127.0.0.1:{args.port}")
+    print("Press Ctrl+C to stop.")
+    uvicorn.run(app, host="127.0.0.1", port=args.port)
+    return 0
 
 
 def _resolve_work_dir(args, scan_id):
@@ -288,7 +289,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Directory for the working copy")
     p_scan.set_defaults(func=cmd_scan)
 
-    p_serve = sub.add_parser("serve", help="Launch the Streamlit dashboard.")
+    p_serve = sub.add_parser("serve", help="Start the API server + web app.")
     p_serve.add_argument("--port", type=int, default=DEFAULT_PORT,
                          help=f"Port to serve on (default: {DEFAULT_PORT})")
     p_serve.set_defaults(func=cmd_serve)

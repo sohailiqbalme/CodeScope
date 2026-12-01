@@ -25,6 +25,46 @@ from .models import Finding, dedup_findings
 
 logger = logging.getLogger(__name__)
 
+# Pipeline stages reported through progress_callback, in order.
+# "Parsing code" is the symbol-table build; "Running own rules" is
+# rules.run_all. Both are reported before the rules block runs (see
+# scan) so the callback is never invoked inside a per-stage
+# ``except Exception`` guard that would swallow a cancellation.
+STAGES = (
+    "Fetching project",
+    "Discovering files",
+    "Parsing code",
+    "Running own rules",
+    "Checking dependencies",
+    "Running external tools",
+    "Saving results",
+    "Done",
+)
+
+
+class ScanCancelled(Exception):
+    """Raised when a scan is cancelled via ``should_cancel``.
+
+    It propagates out of scan() (never caught by the per-stage
+    ``except Exception`` guards — every progress report happens
+    outside them) so the caller can mark the job cancelled.
+    """
+
+
+def _report(progress_callback, should_cancel, stage, index,
+            files_scanned, findings_so_far):
+    """Report one pipeline stage, then check for cancellation.
+
+    The callback runs first so the caller sees the stage even when
+    the scan is about to abort. A TimeoutError raised by the
+    callback (the server uses it for the wall-clock cap) propagates
+    out of scan() the same way.
+    """
+    if progress_callback is not None:
+        progress_callback(stage, index, files_scanned, findings_so_far)
+    if should_cancel is not None and should_cancel():
+        raise ScanCancelled("Scan cancelled.")
+
 # Optional modules owned by other waves; guarded imports.
 # NOTE (integration fix 2026-12-01): this guard used to catch only
 # ImportError and report a bare "module missing", which hid the real
@@ -186,13 +226,29 @@ def _warn_trivy_uv_lock(findings: list[Finding], warnings: list[str]) -> None:
         )
 
 
-def scan(source: str, db_path, work_root=None) -> dict:
+def scan(source: str, db_path, work_root=None, progress_callback=None,
+         should_cancel=None) -> dict:
     """Run a full scan and persist it. Returns the summary dict:
 
     {scan_id, source, files_scanned, files_total,
      files_with_findings, findings, counts, warnings}
     where findings is a list of Finding objects and counts is
     {"severity": {...}, "category": {...}}.
+
+    ``progress_callback`` (optional) is called at each pipeline
+    stage with (stage_name, stage_index, files_scanned,
+    findings_so_far); stage names are STAGES, in order. It is also
+    how the caller enforces the wall-clock cap: raising
+    TimeoutError from the callback aborts the scan. ``should_cancel``
+    (optional) is a zero-argument callable checked between stages;
+    returning True aborts the scan with ScanCancelled. Both default
+    to None, which keeps the CLI behaviour identical.
+
+    Cancellation / timeout limits, stated honestly: the checks run
+    BETWEEN stages only. A scan stuck inside one stage — a slow
+    ``git clone`` (bounded by its own 300 s timeout) or one external
+    tool call (bounded by TOOL_TIMEOUT) — finishes that call first,
+    then aborts at the next stage boundary.
 
     The three file numbers mean different things, and the output
     must not blur them (fix round 3, 2026-12-01 — the old output
@@ -213,80 +269,121 @@ def scan(source: str, db_path, work_root=None) -> dict:
     scan_id = store.create_scan(conn, source, source_type)
 
     try:
-        root, source_type, prep_warnings = _prepare_source(source, work_root)
-        warnings.extend(prep_warnings)
-    except Exception as exc:
-        logger.warning("source preparation failed: %s", exc)
+        _report(progress_callback, should_cancel,
+                "Fetching project", 0, 0, 0)
+        try:
+            root, source_type, prep_warnings = _prepare_source(source, work_root)
+            warnings.extend(prep_warnings)
+        except Exception as exc:
+            logger.warning("source preparation failed: %s", exc)
+            conn.execute(
+                "UPDATE scans SET status = 'failed', finished_at = datetime('now')"
+                " WHERE id = ?", (scan_id,),
+            )
+            conn.commit()
+            conn.close()
+            return {
+                "scan_id": scan_id, "source": source, "files_scanned": 0,
+                "files_total": 0, "files_with_findings": 0,
+                "findings": [], "counts": {"severity": {}, "category": {}},
+                "warnings": warnings + [f"source preparation failed: {exc}"],
+            }
+
+        # Fresh vendored state for this working copy (the detector caches
+        # per root; a long-lived process re-scanning the same directory
+        # must not reuse another scan's answer).
+        from .vendored import clear_cache as _clear_vendored_cache
+        _clear_vendored_cache()
+
+        _report(progress_callback, should_cancel,
+                "Discovering files", 1, 0, 0)
+        files = _discover_files(root)
+        files_total = _count_all_files(root)
+        store.set_files_scanned(conn, scan_id, len(files), files_total)
+        findings: list[Finding] = []
+
+        # 1. Own rules (R1-R10, B1-B6, SYNTAX) — guarded, other wave's modules.
+        # Both stage reports go before the guarded block: the symbol-table
+        # build ("Parsing code") is fast, and reporting inside the block
+        # would put the callback inside an ``except Exception`` guard.
+        _report(progress_callback, should_cancel,
+                "Parsing code", 2, len(files), 0)
+        _report(progress_callback, should_cancel,
+                "Running own rules", 3, len(files), 0)
+        if rules_mod is not None and symbol_table_mod is not None:
+            try:
+                # all_files (vendored included) is only the module-
+                # existence list for B4; no rule runs on vendored files.
+                all_files = _discover_files(root, include_vendored=True)
+                table = symbol_table_mod.build(root, files, all_files=all_files)
+                findings.extend(rules_mod.run_all(root, files, table))
+            except Exception as exc:  # a rule bug must not kill the scan
+                warnings.append(f"core rules failed: {exc}")
+                logger.warning("core rules failed: %s", exc)
+        else:
+            warnings.append("core rules skipped: rules/symbol_table modules "
+                            "could not be imported (see log for the reason)")
+            logger.warning("core rules skipped: symbol_table/rules not available")
+
+        # 2. Future-error dependency checks (F1).
+        _report(progress_callback, should_cancel,
+                "Checking dependencies", 4, len(files), len(findings))
+        try:
+            findings.extend(future.check_dependencies(root, files))
+        except Exception as exc:
+            warnings.append(f"dependency check failed: {exc}")
+            logger.warning("dependency check failed: %s", exc)
+
+        # 3. External tools + normalisation.
+        _report(progress_callback, should_cancel,
+                "Running external tools", 5, len(files), len(findings))
+        try:
+            tool_results = tools.run_all(root, timeout=TOOL_TIMEOUT)
+        except Exception as exc:
+            warnings.append(f"tool run failed: {exc}")
+            tool_results = {}
+            logger.warning("tool run failed: %s", exc)
+        for tool_name, result in tool_results.items():
+            if result.get("skipped_reason"):
+                warnings.append(f"{tool_name} skipped: {result['skipped_reason']}")
+                continue
+            try:
+                findings.extend(
+                    normalizer.normalize(tool_name, result.get("stdout") or "", root)
+                )
+            except Exception as exc:  # normalizer itself never raises, belt & braces
+                warnings.append(f"normalizer failed for {tool_name}: {exc}")
+
+        # 4. Dedup, save, summarise.
+        _report(progress_callback, should_cancel,
+                "Saving results", 6, len(files), len(findings))
+        findings = dedup_findings(findings)
+        _warn_trivy_uv_lock(findings, warnings)
+        store.save_findings(conn, scan_id, findings)
+    except ScanCancelled:
+        # The scan row was created before the pipeline started; mark it
+        # cancelled (not failed — the user asked for this) and re-raise
+        # so the caller can mark the job cancelled too.
         conn.execute(
-            "UPDATE scans SET status = 'failed', finished_at = datetime('now')"
-            " WHERE id = ?", (scan_id,),
+            "UPDATE scans SET status = 'cancelled',"
+            " finished_at = datetime('now') WHERE id = ?", (scan_id,),
         )
         conn.commit()
         conn.close()
-        return {
-            "scan_id": scan_id, "source": source, "files_scanned": 0,
-            "files_total": 0, "files_with_findings": 0,
-            "findings": [], "counts": {"severity": {}, "category": {}},
-            "warnings": warnings + [f"source preparation failed: {exc}"],
-        }
-
-    # Fresh vendored state for this working copy (the detector caches
-    # per root; a long-lived process re-scanning the same directory
-    # must not reuse another scan's answer).
-    from .vendored import clear_cache as _clear_vendored_cache
-    _clear_vendored_cache()
-
-    files = _discover_files(root)
-    files_total = _count_all_files(root)
-    store.set_files_scanned(conn, scan_id, len(files), files_total)
-    findings: list[Finding] = []
-
-    # 1. Own rules (R1-R10, B1-B6, SYNTAX) — guarded, other wave's modules.
-    if rules_mod is not None and symbol_table_mod is not None:
-        try:
-            # all_files (vendored included) is only the module-
-            # existence list for B4; no rule runs on vendored files.
-            all_files = _discover_files(root, include_vendored=True)
-            table = symbol_table_mod.build(root, files, all_files=all_files)
-            findings.extend(rules_mod.run_all(root, files, table))
-        except Exception as exc:  # a rule bug must not kill the scan
-            warnings.append(f"core rules failed: {exc}")
-            logger.warning("core rules failed: %s", exc)
-    else:
-        warnings.append("core rules skipped: rules/symbol_table modules "
-                        "could not be imported (see log for the reason)")
-        logger.warning("core rules skipped: symbol_table/rules not available")
-
-    # 2. Future-error dependency checks (F1).
-    try:
-        findings.extend(future.check_dependencies(root, files))
-    except Exception as exc:
-        warnings.append(f"dependency check failed: {exc}")
-        logger.warning("dependency check failed: %s", exc)
-
-    # 3. External tools + normalisation.
-    try:
-        tool_results = tools.run_all(root, timeout=TOOL_TIMEOUT)
-    except Exception as exc:
-        warnings.append(f"tool run failed: {exc}")
-        tool_results = {}
-        logger.warning("tool run failed: %s", exc)
-    for tool_name, result in tool_results.items():
-        if result.get("skipped_reason"):
-            warnings.append(f"{tool_name} skipped: {result['skipped_reason']}")
-            continue
-        try:
-            findings.extend(
-                normalizer.normalize(tool_name, result.get("stdout") or "", root)
-            )
-        except Exception as exc:  # normalizer itself never raises, belt & braces
-            warnings.append(f"normalizer failed for {tool_name}: {exc}")
-
-    # 4. Dedup, save, summarise.
-    findings = dedup_findings(findings)
-    _warn_trivy_uv_lock(findings, warnings)
-    store.save_findings(conn, scan_id, findings)
+        raise
+    except TimeoutError:
+        conn.execute(
+            "UPDATE scans SET status = 'failed',"
+            " finished_at = datetime('now') WHERE id = ?", (scan_id,),
+        )
+        conn.commit()
+        conn.close()
+        raise
     conn.close()
+    # Findings are saved and the scan row says 'done'; the final report
+    # carries no cancel check — a cancel arriving here must not un-do
+    # a finished scan.
+    _report(progress_callback, None, "Done", 7, len(files), len(findings))
 
     counts = {
         "severity": dict(Counter(f.severity for f in findings)),
@@ -304,4 +401,4 @@ def scan(source: str, db_path, work_root=None) -> dict:
     }
 
 
-__all__ = ["scan"]
+__all__ = ["scan", "ScanCancelled", "STAGES"]
