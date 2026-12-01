@@ -18,19 +18,45 @@ proposal numbering (proposal R1=wrong-args, R2=undefined, R3=dead, R4=banned,
 R5=config, R6=db-table, R7=deprecated-used, R8=old-API, R9=circular, R10=duplicate).
 - R1 cross-file undefined function/variable (proposal R2)
 - R2 cross-file wrong argument count (proposal R1)
-- R3 duplicate definition across files (proposal R10)
+- R3 duplicate definition across files (proposal R10) — NARROWED
+  2026-12-01: only top-level (not method, not dunder, not nested)
+  definitions in files that can actually collide, i.e. files in the
+  same connected component of the local-import graph. The same name
+  in two standalone scripts or test files is normal, not an error.
 - R4 circular import (proposal R9)
-- R5 dead function never called in whole project (proposal R3)
+- R5 dead function never called in whole project (proposal R3) —
+  NARROWED 2026-12-01: top-level only (not methods, not nested
+  functions); skipped when decorated (framework/CLI entry point),
+  imported by name from another file (public API), or listed in a
+  module-level `__all__`. A library's public API that is never called
+  inside the project itself still reads as dead — see README.
 - R6 company-banned old function, configurable list e.g. connect_db_v1, login_old (proposal R4)
 - R7 missing config key, config.json vs code (proposal R5)
 - R8 missing DB table, schema/migrations vs SQL strings in code (proposal R6)
 - R9 deprecated package actually used in code, e.g. moment, nose (proposal R7)
 - R10 old API version v1 in code (proposal R8)
 Basic rules (prefix B): B1 undefined variable (single file), B2 duplicate definition
-(same scope), B3 wrong argument count (same file), B4 missing import/module,
+(same scope), B3 wrong argument count (same file), B4 missing import/module —
+NARROWED 2026-12-01: guarded imports (inside try/except ImportError, an `if`,
+or a function/method body — optional/lazy imports) are not flagged, and
+dotted imports resolve by suffix (`complex.cli` →
+`examples/complex/complex/cli.py`),
 B5 unreachable code after return, B6 possible division by zero.
 Plus: syntax errors SYNTAX (file, line, message), and future-error rules F1
 (deprecated/outdated/EOL dependency, see future.py).
+
+## Tool-output noise rules (2026-12-01)
+- Biome: findings on documentation/asset files (.md, .svg, .yaml,
+  .yml, .html) are dropped; pure `format` findings on code files are
+  downgraded to Low. Real lint findings are kept as reported.
+- jscpd: duplication is only reported between two real code files,
+  neither of them a test file. Duplicated test setup, docs and
+  translation files (.po) are not code problems.
+- JS/TS collection (symbol_table.py): Tree-sitter offsets are BYTE
+  offsets into UTF-8 — slice the UTF-8 bytes and decode, never slice
+  the Python str. Function parameters (including bare callback
+  parameters, `x => x(v)`) and imported binding names count as
+  defined names. Known globals include `structuredClone`.
 
 ## Finding — THE one common format (all tools + own rules produce this)
 ```python

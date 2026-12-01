@@ -146,6 +146,47 @@ import/module, B5 unreachable code after `return`, B6 possible division
 by zero. Plus `SYNTAX` (file fails to parse) and `F1` (deprecated /
 outdated / EOL dependency).
 
+## Over-flagging fixes (2026-12-01)
+
+Measured on 5 real projects (bottle, requests, click, chalk, `is`) —
+see `codescope-5-projects-test-2026-12-01.md` in the goal files for the
+full before/after table. Total findings fell from 4,113 to 982 (−76%)
+with no planted error lost in the samples (55 tests pass):
+
+- **R3 duplicate definition** now only fires for top-level (not
+  method, not dunder, not nested) definitions in files that can
+  actually collide: files in the same connected component of the
+  local-import graph (one imports the other, or both are imported by
+  the same file). The same name in two standalone scripts or two
+  test files is normal, not an error. 1,062 → 0 on the 5 projects.
+- **R5 dead function** now only fires for top-level functions that
+  are not decorated (framework/CLI entry points), not imported by
+  name from another file (public API), not listed in `__all__`, not
+  nested inside another function, and not methods. 290 → 25.
+- **R1 on JS/TS** was mostly a byte-offset bug: Tree-sitter offsets
+  are byte offsets into UTF-8, but the collector sliced the Python
+  string by them, so every name after a non-ASCII character (an emoji
+  in a test file) came out as garbage. Now fixed, plus function
+  parameters (including bare callback parameters, `x => x(v)`) and
+  imported binding names count as defined, and `structuredClone` is
+  a known global. 326 → 1 (the one remaining finding is a real
+  Python-2 `unichr` leftover in a bottle test file).
+- **B4 missing import** no longer flags guarded imports (inside
+  `try`/`except ImportError`, an `if`, or a function/method body —
+  optional or lazy imports), and dotted imports resolve by suffix
+  (`complex.cli` → `examples/complex/complex/cli.py`). 52 → 3 (the
+  three remaining are `setuptools` in requests' `setup.py` — an
+  environment artifact, setuptools is not installed in the scan
+  venv — and `pallets_sphinx_themes` twice in click's `docs/conf.py`,
+  a docs-theme package that genuinely is not in the project).
+- **Biome**: findings on documentation and asset files
+  (`.md`, `.svg`, `.yaml`, `.yml`, `.html`) are dropped, and pure
+  `format` findings on code files are downgraded to Low. Real lint
+  findings are kept as reported. Format findings 88 → 29.
+- **jscpd**: duplication is only reported between two real code
+  files, neither of them a test file — duplicated test setup, docs
+  and translation files (`.po`) are not code problems. 1,468 → 106.
+
 ## Sample projects
 
 - `samples/sample-python/` — small Python project, 9 planted rule
@@ -231,10 +272,13 @@ curl -s -o /dev/null -w "HTTP %{http_code}\n" http://localhost:8502/
 - **Safe fixes only.** Only mechanical fixes are applied (Ruff
   `--fix`, Biome `--write`, patch/minor dependency bumps). Everything
   else is refused with a manual-fix suggestion.
-- **B4 can over-flag uninstalled third-party imports.** An imported
-  package that is not installed in this environment is reported as a
-  missing module (e.g. `nose`, `Crypto` in sample-deps), even when it
-  is a real package the project just hasn't installed here.
+- **B4 can still over-flag uninstalled third-party imports.** An
+  imported package that is not installed in this environment is
+  reported as a missing module (e.g. `nose`, `Crypto` in
+  sample-deps), even when it is a real package the project just
+  hasn't installed here. Guarded (try/except, `if`, lazy) imports
+  and dotted imports that match a project file by suffix are no
+  longer flagged (fixed 2026-12-01).
 - **JS argument-count needs Tree-sitter.** Cross-file wrong-argument
   checks (R2) are reliable for Python; JS arg counts are best-effort.
 - **Network needed for registry / EOL / vulnerability lookups.**
@@ -243,10 +287,26 @@ curl -s -o /dev/null -w "HTTP %{http_code}\n" http://localhost:8502/
   fails, those checks fail open (no finding, warning logged).
   Semgrep `--config auto` needs internet on its first run (ruleset is
   cached after that).
-- **Biome is noisy about formatting.** Biome reports `format`
-  findings (severity Critical in our mapping) on files whose only
-  problem is formatting — including `README.md`, `config.json`, and
-  the clean sample files. Those are style findings, not bugs.
+- **Biome format findings are style, not bugs.** Pure `format`
+  findings on code files are downgraded to Low, and Biome findings
+  on documentation/asset files (`.md`, `.svg`, `.yaml`, `.yml`,
+  `.html`) are dropped entirely. Real lint findings are kept as
+  reported.
+- **R5 cannot see a library's public API.** A function that is part
+  of a library's public surface but never called inside the project
+  itself (e.g. `requests.utils` helpers, `bottle.cookie_encode`)
+  still reads as dead code — the rule can only see calls inside the
+  project. The remaining 25 R5 findings on the 5 real projects are
+  mostly this case; the finding text says "never called anywhere in
+  the project", which is accurate.
+- **R3 reports zero on the 5 real projects.** That is the honest
+  result of the narrowed rule (top-level + import-connected only),
+  not a disabled rule: the sample-js `formatDate` case still fires
+  (regression-tested), and these five mature projects simply have
+  no two top-level definitions that can collide.
+- **jscpd still reports real duplication.** The remaining 106
+  jscpd findings on the 5 projects are all between real source
+  files (e.g. 74 in click's `src/`).
 - **Dedup used to merge distinct findings (fixed 2026-12-01).**
   `Finding.dedup_key()` in `codescope/models.py` used to key on
   (file, line, rule_id), so two different F1 findings on the same
