@@ -1,0 +1,515 @@
+import { Fragment, useMemo, useState } from 'react';
+import { api, formatDuration } from '../api';
+import type { Finding, RescanResponse, ScanResults, Severity } from '../api';
+import ErrorPanel from './ErrorPanel';
+
+const SEVERITIES: Severity[] = ['critical', 'high', 'medium', 'low'];
+
+const SEVERITY_LABEL: Record<Severity, string> = {
+  critical: 'Critical',
+  high: 'High',
+  medium: 'Medium',
+  low: 'Low',
+};
+
+interface ResultsScreenProps {
+  results: ScanResults;
+  onNewScan: () => void;
+}
+
+type ApplyState = 'idle' | 'applying' | 'applied' | 'refused';
+
+export default function ResultsScreen({ results, onNewScan }: ResultsScreenProps) {
+  const [sevFilter, setSevFilter] = useState<Set<Severity>>(new Set());
+  const [toolFilter, setToolFilter] = useState('all');
+  const [ruleFilter, setRuleFilter] = useState('all');
+  const [search, setSearch] = useState('');
+  const [expanded, setExpanded] = useState<Set<number>>(new Set());
+  const [dismissed, setDismissed] = useState<Set<number>>(new Set());
+  const [applyState, setApplyState] = useState<Record<number, ApplyState>>({});
+  const [applyNote, setApplyNote] = useState<Record<number, string>>({});
+  const [rescanning, setRescanning] = useState(false);
+  const [rescanResult, setRescanResult] = useState<RescanResponse | null>(null);
+  const [rescanError, setRescanError] = useState<Error | null>(null);
+
+  const counts = useMemo(() => {
+    const bySev: Record<string, number> = {};
+    for (const s of SEVERITIES) bySev[s] = results.by_severity?.[s] ?? 0;
+    return bySev;
+  }, [results]);
+
+  const total = results.totals?.findings ?? results.findings.length;
+
+  const tools = useMemo(
+    () => Object.keys(results.by_tool ?? {}).sort(),
+    [results],
+  );
+  const rules = useMemo(
+    () => Object.keys(results.by_rule ?? {}).sort(),
+    [results],
+  );
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return results.findings.filter((f) => {
+      if (sevFilter.size > 0 && !sevFilter.has(f.severity)) return false;
+      if (toolFilter !== 'all' && f.tool !== toolFilter) return false;
+      if (ruleFilter !== 'all' && f.rule_id !== ruleFilter) return false;
+      if (q && !`${f.file} ${f.message}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [results, sevFilter, toolFilter, ruleFilter, search]);
+
+  function toggleSev(s: Severity) {
+    setSevFilter((prev) => {
+      const next = new Set(prev);
+      if (next.has(s)) next.delete(s);
+      else next.add(s);
+      return next;
+    });
+  }
+
+  function toggleExpanded(index: number) {
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (next.has(index)) next.delete(index);
+      else next.add(index);
+      return next;
+    });
+  }
+
+  async function applyFix(f: Finding) {
+    setApplyState((p) => ({ ...p, [f.index]: 'applying' }));
+    setApplyNote((p) => ({ ...p, [f.index]: '' }));
+    try {
+      const res = await api.applyFix(results.job_id, f.index);
+      if (res.applied) {
+        setApplyState((p) => ({ ...p, [f.index]: 'applied' }));
+        setApplyNote((p) => ({
+          ...p,
+          [f.index]: 'Fix applied — re-scan to verify.',
+        }));
+      } else {
+        setApplyState((p) => ({ ...p, [f.index]: 'refused' }));
+        setApplyNote((p) => ({
+          ...p,
+          [f.index]: res.reason || 'The fix was not applied.',
+        }));
+      }
+    } catch (err) {
+      setApplyState((p) => ({ ...p, [f.index]: 'refused' }));
+      setApplyNote((p) => ({
+        ...p,
+        [f.index]:
+          err instanceof Error ? `Could not apply the fix: ${err.message}` : 'Could not apply the fix.',
+      }));
+    }
+  }
+
+  async function doRescan() {
+    setRescanning(true);
+    setRescanError(null);
+    setRescanResult(null);
+    try {
+      const res = await api.rescan(results.job_id);
+      setRescanResult(res);
+    } catch (err) {
+      setRescanError(err instanceof Error ? err : new Error(String(err)));
+    } finally {
+      setRescanning(false);
+    }
+  }
+
+  function barWidth(value: number, max: number): string {
+    return max > 0 ? `${Math.round((value / max) * 100)}%` : '0%';
+  }
+
+  const maxSev = Math.max(1, ...SEVERITIES.map((s) => counts[s] ?? 0));
+  const categoryEntries = Object.entries(results.by_category ?? {}).sort((a, b) => b[1] - a[1]);
+  const maxCat = Math.max(1, ...categoryEntries.map(([, v]) => v));
+  const toolEntries = Object.entries(results.by_tool ?? {}).sort((a, b) => b[1] - a[1]);
+  const ruleEntries = Object.entries(results.by_rule ?? {}).sort((a, b) => b[1] - a[1]);
+
+  if (rescanError) {
+    return (
+      <ErrorPanel
+        title="Re-scan failed"
+        whatHappened="The re-scan did not run, so the results below are from the previous scan and are unchanged."
+        why={rescanError.message}
+        whatToDo="Check the server is still running and try the re-scan again, or start a new scan."
+        error={rescanError}
+        retryLabel="Retry re-scan"
+        onRetry={() => {
+          setRescanError(null);
+          void doRescan();
+        }}
+        onStartOver={onNewScan}
+      />
+    );
+  }
+
+  return (
+    <div className="results-screen">
+      <section className="results-head">
+        <h2>Scan results</h2>
+        <p className="scan-source">
+          <strong>Source:</strong> {results.source} · finished in {formatDuration(results.duration_seconds)}
+        </p>
+        <div className="results-actions">
+          <button type="button" className="btn btn-primary" disabled={rescanning} onClick={() => void doRescan()}>
+            {rescanning ? (
+              <>
+                <span className="spinner" aria-hidden="true" /> Re-scanning…
+              </>
+            ) : (
+              'Re-scan'
+            )}
+          </button>
+          <button type="button" className="btn" onClick={onNewScan}>
+            Start a new scan
+          </button>
+        </div>
+      </section>
+
+      {results.warnings.length > 0 ? (
+        <div className="warnings-box" role="note">
+          <strong>Warnings — please read</strong>
+          <ul>
+            {results.warnings.map((w, i) => (
+              <li key={i}>{w}</li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+
+      {rescanResult ? (
+        <section className="card rescan-card" aria-live="polite">
+          <h3>Re-scan complete</h3>
+          <p className="rescan-summary">
+            <strong>{rescanResult.resolved} resolved</strong>,{' '}
+            <strong>{rescanResult.remaining} remaining</strong>
+          </p>
+          <div className="rescan-lists">
+            <div>
+              <h4>Resolved ({rescanResult.resolved})</h4>
+              {rescanResult.resolved_findings.length === 0 ? (
+                <p className="muted">No findings were resolved by the fixes.</p>
+              ) : (
+                <ul>
+                  {rescanResult.resolved_findings.map((f) => (
+                    <li key={`r-${f.index}`}>
+                      {f.file}:{f.line ?? '?'} — {f.message}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+            <div>
+              <h4>Remaining ({rescanResult.remaining})</h4>
+              {rescanResult.remaining_findings.length === 0 ? (
+                <p className="muted">Nothing remains — the project is clean.</p>
+              ) : (
+                <ul>
+                  {rescanResult.remaining_findings.map((f) => (
+                    <li key={`m-${f.index}`}>
+                      {f.file}:{f.line ?? '?'} — {f.message}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </div>
+        </section>
+      ) : null}
+
+      <section className="summary-cards" aria-label="Summary">
+        <div className="summary-card summary-total">
+          <span className="summary-number">{total}</span>
+          <span className="summary-label">Total findings</span>
+        </div>
+        {SEVERITIES.map((s) => (
+          <div key={s} className={`summary-card summary-${s}`}>
+            <span className="summary-number">{counts[s] ?? 0}</span>
+            <span className="summary-label">{SEVERITY_LABEL[s]}</span>
+          </div>
+        ))}
+        <div className="summary-card">
+          <span className="summary-number">{results.files_scanned}</span>
+          <span className="summary-label">Files scanned</span>
+        </div>
+        <div className="summary-card">
+          <span className="summary-number">{results.files_total}</span>
+          <span className="summary-label">Files in project</span>
+        </div>
+        <div className="summary-card">
+          <span className="summary-number">{results.files_with_findings}</span>
+          <span className="summary-label">Files with findings</span>
+        </div>
+      </section>
+
+      {total === 0 ? (
+        <section className="card empty-state" aria-live="polite">
+          <h3>No findings — this project is clean</h3>
+          <p>
+            CodeScope checked {results.files_scanned} of {results.files_total} files in{' '}
+            {formatDuration(results.duration_seconds)} and found nothing to report.
+          </p>
+        </section>
+      ) : (
+        <>
+          <div className="breakdown-grid">
+            <section className="card" aria-label="Findings by severity">
+              <h3>By severity</h3>
+              {SEVERITIES.map((s) => (
+                <div key={s} className="bar-row">
+                  <span className="bar-label">{SEVERITY_LABEL[s]}</span>
+                  <span className="bar-track">
+                    <span className={`bar-fill bar-${s}`} style={{ width: barWidth(counts[s] ?? 0, maxSev) }} />
+                  </span>
+                  <span className="bar-value">{counts[s] ?? 0}</span>
+                </div>
+              ))}
+            </section>
+            <section className="card" aria-label="Findings by category">
+              <h3>By category</h3>
+              {categoryEntries.length === 0 ? (
+                <p className="muted">No categories reported.</p>
+              ) : (
+                categoryEntries.map(([cat, n]) => (
+                  <div key={cat} className="bar-row">
+                    <span className="bar-label">{cat}</span>
+                    <span className="bar-track">
+                      <span className="bar-fill bar-category" style={{ width: barWidth(n, maxCat) }} />
+                    </span>
+                    <span className="bar-value">{n}</span>
+                  </div>
+                ))
+              )}
+            </section>
+          </div>
+
+          <div className="breakdown-grid">
+            <section className="card" aria-label="Findings by tool">
+              <h3>By tool</h3>
+              {toolEntries.length === 0 ? (
+                <p className="muted">No tools reported.</p>
+              ) : (
+                <ul className="count-list">
+                  {toolEntries.map(([tool, n]) => (
+                    <li key={tool}>
+                      <span>{tool}</span>
+                      <span className="count-badge">{n}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+            <section className="card" aria-label="Findings by rule">
+              <h3>By rule</h3>
+              {ruleEntries.length === 0 ? (
+                <p className="muted">No rules reported.</p>
+              ) : (
+                <ul className="count-list">
+                  {ruleEntries.map(([rule, n]) => (
+                    <li key={rule}>
+                      <span>{rule}</span>
+                      <span className="count-badge">{n}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          </div>
+
+          <section className="card filters-card" aria-label="Filter findings">
+            <div className="severity-chips" role="group" aria-label="Filter by severity">
+              {SEVERITIES.map((s) => (
+                <button
+                  key={s}
+                  type="button"
+                  className={sevFilter.has(s) ? `chip chip-${s} chip-active` : `chip chip-${s}`}
+                  aria-pressed={sevFilter.has(s)}
+                  onClick={() => toggleSev(s)}
+                >
+                  {SEVERITY_LABEL[s]} ({counts[s] ?? 0})
+                </button>
+              ))}
+              {sevFilter.size > 0 ? (
+                <button type="button" className="link-button" onClick={() => setSevFilter(new Set())}>
+                  Clear severity filter
+                </button>
+              ) : null}
+            </div>
+            <div className="filters-row">
+              <label>
+                Tool
+                <select value={toolFilter} onChange={(e) => setToolFilter(e.target.value)}>
+                  <option value="all">All tools</option>
+                  {tools.map((t) => (
+                    <option key={t} value={t}>
+                      {t} ({results.by_tool[t]})
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Rule
+                <select value={ruleFilter} onChange={(e) => setRuleFilter(e.target.value)}>
+                  <option value="all">All rules</option>
+                  {rules.map((r) => (
+                    <option key={r} value={r}>
+                      {r} ({results.by_rule[r]})
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="search-label">
+                Search file or message
+                <input
+                  type="search"
+                  className="input"
+                  placeholder="e.g. main.py or SQL injection"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                />
+              </label>
+            </div>
+            <p className="filter-count" aria-live="polite">
+              Showing {filtered.length} of {total} findings
+              {dismissed.size > 0 ? ` · ${dismissed.size} dismissed` : ''}
+            </p>
+          </section>
+
+          <section className="card findings-card" aria-label="Findings">
+            {filtered.length === 0 ? (
+              <p className="empty-state-inline">
+                No findings match these filters. Clear a filter or change the search to see more.
+              </p>
+            ) : (
+              <table className="findings-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Severity</th>
+                    <th scope="col">File</th>
+                    <th scope="col">Line</th>
+                    <th scope="col">Rule</th>
+                    <th scope="col">Message</th>
+                    <th scope="col">Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filtered.map((f) => {
+                    const isOpen = expanded.has(f.index);
+                    const isDismissed = dismissed.has(f.index);
+                    const state = applyState[f.index] ?? 'idle';
+                    return (
+                      <Fragment key={f.index}>
+                        <tr className={isDismissed ? 'row-dismissed' : undefined}>
+                          <td>
+                            <span className={`severity-badge severity-${f.severity}`}>
+                              {SEVERITY_LABEL[f.severity]}
+                            </span>
+                            {isDismissed ? <span className="dismissed-tag">Dismissed</span> : null}
+                          </td>
+                          <td className="file-cell">{f.file}</td>
+                          <td>{f.line ?? '—'}</td>
+                          <td>
+                            <span className="rule-id">{f.rule_id}</span>
+                            <span className="tool-name">{f.tool}</span>
+                          </td>
+                          <td>
+                            <button
+                              type="button"
+                              className="link-button message-toggle"
+                              aria-expanded={isOpen}
+                              onClick={() => toggleExpanded(f.index)}
+                            >
+                              {f.message}
+                            </button>
+                          </td>
+                          <td className="row-actions">
+                            {f.safe_fix ? (
+                              <button
+                                type="button"
+                                className="btn btn-small"
+                                disabled={state === 'applying' || state === 'applied'}
+                                onClick={() => void applyFix(f)}
+                              >
+                                {state === 'applying' ? (
+                                  <>
+                                    <span className="spinner spinner-small" aria-hidden="true" /> Applying…
+                                  </>
+                                ) : state === 'applied' ? (
+                                  'Applied ✓'
+                                ) : (
+                                  'Apply fix'
+                                )}
+                              </button>
+                            ) : (
+                              <span className="manual-fix">Manual fix</span>
+                            )}
+                            <button
+                              type="button"
+                              className="btn btn-small btn-ghost"
+                              disabled={isDismissed}
+                              onClick={() =>
+                                setDismissed((prev) => new Set(prev).add(f.index))
+                              }
+                            >
+                              {isDismissed ? 'Dismissed' : 'Dismiss'}
+                            </button>
+                          </td>
+                        </tr>
+                        {isOpen ? (
+                          <tr className="finding-detail-row">
+                            <td colSpan={6}>
+                              <div className="finding-detail">
+                                <p>
+                                  <strong>Message:</strong> {f.message}
+                                </p>
+                                <p>
+                                  <strong>Location:</strong> {f.file}
+                                  {f.line != null ? `, line ${f.line}` : ''}
+                                  {f.col != null ? `, column ${f.col}` : ''} · {f.category}
+                                </p>
+                                {f.fix ? (
+                                  <p>
+                                    <strong>Suggested fix:</strong> {f.fix}
+                                  </p>
+                                ) : (
+                                  <p className="muted">
+                                    No automatic fix is suggested for this finding — fix it by hand.
+                                  </p>
+                                )}
+                                {!f.safe_fix ? (
+                                  <p className="muted">
+                                    This fix is not marked safe, so CodeScope will not apply it
+                                    automatically. Follow the suggestion above by hand.
+                                  </p>
+                                ) : null}
+                                {applyNote[f.index] ? (
+                                  <p
+                                    className={
+                                      state === 'applied' ? 'apply-note apply-ok' : 'apply-note apply-bad'
+                                    }
+                                    role="status"
+                                  >
+                                    {applyNote[f.index]}
+                                  </p>
+                                ) : null}
+                              </div>
+                            </td>
+                          </tr>
+                        ) : null}
+                      </Fragment>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
+          </section>
+        </>
+      )}
+    </div>
+  );
+}
