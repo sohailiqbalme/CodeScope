@@ -1,0 +1,315 @@
+"""CodeScope command-line interface (Wave 4).
+
+Usage:
+    python -m codescope scan <github-url-or-zip> [--db PATH] [--work-dir PATH]
+    python -m codescope serve [--port 8501]
+    python -m codescope apply --scan ID --finding N [--db PATH] [--work-dir PATH]
+    python -m codescope rescan --scan ID [--db PATH] [--work-dir PATH]
+    python -m codescope --help
+
+Scanning never executes the scanned code; fixes are applied only to the
+working copy, never to the original project (proposal Sections F-G).
+"""
+from __future__ import annotations
+
+import argparse
+import subprocess
+import sys
+from collections import Counter
+from pathlib import Path
+
+DEFAULT_DB = "codescope.db"
+DEFAULT_PORT = 8501
+
+
+def _import_scanner():
+    try:
+        from . import scanner
+        return scanner
+    except ImportError as exc:  # scanner.py belongs to another wave
+        return None, exc
+
+
+def _import_store():
+    try:
+        from . import store
+        return store
+    except ImportError as exc:
+        return None, exc
+
+
+def _load_findings_from_db(db_path, scan_id):
+    """Load one scan's findings as Finding objects, via store or raw SQLite."""
+    from .fixer import _load_scan_findings
+    from .models import Finding
+    rows = _load_scan_findings(db_path, scan_id)
+    return [Finding.from_dict(r) for r in rows]
+
+
+def _scan_summary(findings):
+    sev = Counter(f.severity for f in findings)
+    cat = Counter(f.category for f in findings)
+    files = len({f.file for f in findings})
+    return sev, cat, files
+
+
+def cmd_scan(args) -> int:
+    """Run a scan and print a short summary plus the top 10 findings."""
+    scanner = _import_scanner()
+    if isinstance(scanner, tuple):
+        _, exc = scanner
+        print(f"scanner module not ready: {exc}", file=sys.stderr)
+        print("The scanner wave has not finished scanner.py yet; "
+              "run `python -m codescope scan` again once it exists.",
+              file=sys.stderr)
+        return 2
+    try:
+        result = scanner.scan(args.source, db_path=args.db,
+                              work_root=args.work_dir)
+    except Exception as exc:  # scanner failures must not traceback the CLI
+        print(f"scan failed: {exc}", file=sys.stderr)
+        return 1
+    findings = result.get("findings", [])
+    warnings = result.get("warnings", []) or []
+    for w in warnings:
+        print(f"warning: {w}")
+    if any("source preparation failed" in w for w in warnings):
+        print(f"Scan {result.get('scan_id')} failed: could not prepare the "
+              "source. Give a GitHub URL or a .zip file.", file=sys.stderr)
+        return 1
+    sev, cat, files = _scan_summary(findings)
+    print(f"Scan {result.get('scan_id')} complete: "
+          f"{result.get('files_scanned', files)} files scanned, "
+          f"{len(findings)} findings")
+    print("By severity: " + ", ".join(
+        f"{s}: {sev.get(s, 0)}"
+        for s in ("Critical", "High", "Medium", "Low")))
+    if cat:
+        print("By category: " + ", ".join(f"{c}: {n}" for c, n in sorted(cat.items())))
+    print("Top 10 findings:")
+    order = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3}
+    top = sorted(findings, key=lambda f: (order.get(f.severity, 9), f.file, f.line))[:10]
+    if not top:
+        print("  (none)")
+    for f in top:
+        print(f"  {f.file}:{f.line} {f.rule_id} [{f.severity}] {f.message}")
+    if args.work_dir:
+        print(f"Working copy: {Path(args.work_dir) / 'work'}")
+        print("Apply a safe fix with:")
+        print(f"  python -m codescope apply --scan {result.get('scan_id')} "
+              f"--finding N --db {args.db} --work-dir {Path(args.work_dir) / 'work'}")
+    return 0
+
+
+def cmd_serve(args) -> int:
+    """Launch the Streamlit dashboard for app.py."""
+    app_path = Path(__file__).resolve().parent / "app.py"
+    if not app_path.exists():
+        print(f"dashboard not found: {app_path}", file=sys.stderr)
+        return 2
+    print(f"Starting CodeScope dashboard at http://localhost:{args.port}")
+    print("Press Ctrl+C to stop.")
+    cmd = [sys.executable, "-m", "streamlit", "run", str(app_path),
+           "--server.port", str(args.port), "--server.headless", "true"]
+    try:
+        proc = subprocess.run(cmd)
+        return proc.returncode
+    except FileNotFoundError:
+        print("streamlit is not installed. Install it with: "
+              "pip install streamlit", file=sys.stderr)
+        return 2
+
+
+def _resolve_work_dir(args, scan_id):
+    """Work out the working-copy root for a stored scan."""
+    if getattr(args, "work_dir", None):
+        return Path(args.work_dir)
+    # Best effort: a scan record may carry its working directory.
+    store = _import_store()
+    if not isinstance(store, tuple):
+        try:
+            import sqlite3
+            conn = sqlite3.connect(str(args.db))
+            try:
+                record = store.get_scan(conn, scan_id)
+            finally:
+                conn.close()
+            if isinstance(record, dict):
+                for key in ("work_dir", "work_root", "working_copy", "root"):
+                    if record.get(key):
+                        return Path(record[key])
+                if record.get("source") and Path(record["source"]).is_dir():
+                    return Path(record["source"])
+        except Exception:
+            pass
+    return None
+
+
+def cmd_apply(args) -> int:
+    """Apply the safe fix for one finding from a stored scan."""
+    from . import fixer
+
+    try:
+        findings = _load_findings_from_db(args.db, args.scan)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"cannot apply fix: {exc}", file=sys.stderr)
+        return 2
+    if not findings:
+        print(f"scan {args.scan} has no findings stored.", file=sys.stderr)
+        return 2
+    if args.finding < 0 or args.finding >= len(findings):
+        print(f"finding {args.finding} is out of range: scan {args.scan} "
+              f"has {len(findings)} findings (0-{len(findings) - 1}).",
+              file=sys.stderr)
+        return 2
+    finding = findings[args.finding]
+    print(f"Finding {args.finding}: {finding.file}:{finding.line} "
+          f"{finding.rule_id} [{finding.severity}] {finding.message}")
+    if not finding.safe_fix:
+        print("Refused: this finding has no safe mechanical fix.")
+        print("Manual fix only — suggestion: "
+              + (finding.fix or "see the finding message."))
+        return 1
+    preview = fixer.preview_fix(args.work_dir or ".", finding)
+    if preview:
+        print("Proposed change:")
+        print(preview)
+    work_dir = _resolve_work_dir(args, args.scan)
+    if work_dir is None:
+        print("Cannot apply: the working-copy directory is unknown. "
+              "Pass --work-dir PATH pointing at the scanned working copy.",
+              file=sys.stderr)
+        return 2
+    ok = fixer.apply_safe_fix(work_dir, finding)
+    if not ok:
+        print("Fix was not applied (see the reason above).")
+        return 1
+    print("Fix applied to the working copy.")
+    print("Verify it with a re-scan:")
+    print(f"  python -m codescope rescan --scan {args.scan} --db {args.db} "
+          f"--work-dir {work_dir}")
+    return 0
+
+
+def _zip_working_copy(work_dir: Path) -> Path:
+    """Zip a working copy to a temp file so scanner.scan can re-scan it.
+
+    scanner.scan only accepts a GitHub URL or a .zip (input.prepare_source),
+    so the modified working copy is re-scanned via a temporary ZIP.
+    The original project is never touched; only the working copy is zipped.
+    """
+    import tempfile
+    import zipfile
+
+    tmp = tempfile.NamedTemporaryFile(suffix=".zip", delete=False)
+    tmp.close()
+    with zipfile.ZipFile(tmp.name, "w", zipfile.ZIP_DEFLATED) as zf:
+        for path in sorted(work_dir.rglob("*")):
+            if path.is_file():
+                zf.write(path, path.relative_to(work_dir).as_posix())
+    return Path(tmp.name)
+
+
+def cmd_rescan(args) -> int:
+    """Re-scan the working copy and compare with a previous scan."""
+    from . import fixer
+
+    scanner = _import_scanner()
+    if isinstance(scanner, tuple):
+        _, exc = scanner
+        print(f"scanner module not ready: {exc}", file=sys.stderr)
+        return 2
+    work_dir = _resolve_work_dir(args, args.scan)
+    if work_dir is None and getattr(args, "work_dir", None):
+        work_dir = Path(args.work_dir)
+    if work_dir is None:
+        print("Cannot re-scan: the working-copy directory is unknown. "
+              "Pass --work-dir PATH.", file=sys.stderr)
+        return 2
+    if not work_dir.is_dir():
+        print(f"Cannot re-scan: working copy not found: {work_dir}",
+              file=sys.stderr)
+        return 2
+    zip_path = _zip_working_copy(work_dir)
+    try:
+        result = scanner.scan(str(zip_path), db_path=args.db,
+                              work_root=args.work_dir)
+    except Exception as exc:
+        print(f"re-scan failed: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        zip_path.unlink(missing_ok=True)
+    after_id = result.get("scan_id")
+    try:
+        comparison = fixer.rescan_compare(args.db, args.scan, after_id)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"cannot compare scans: {exc}", file=sys.stderr)
+        return 2
+    print(f"Re-scan {after_id} complete: "
+          f"{comparison['resolved']} resolved, "
+          f"{comparison['remaining']} remaining "
+          f"(of {comparison['resolved'] + comparison['remaining']} "
+          f"findings in scan {args.scan}).")
+    for f in comparison["resolved_findings"]:
+        print(f"  resolved: {f.get('file')}:{f.get('line')} {f.get('rule_id')}")
+    for f in comparison["remaining_findings"]:
+        print(f"  remaining: {f.get('file')}:{f.get('line')} {f.get('rule_id')}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the CodeScope argument parser."""
+    parser = argparse.ArgumentParser(
+        prog="codescope",
+        description="CodeScope — whole-project code analyzer "
+                    "(static analysis only, never executes scanned code).")
+    sub = parser.add_subparsers(dest="command")
+
+    p_scan = sub.add_parser("scan", help="Scan a GitHub URL or ZIP file.")
+    p_scan.add_argument("source", help="GitHub repository URL or path to a .zip file")
+    p_scan.add_argument("--db", default=DEFAULT_DB,
+                        help=f"SQLite database path (default: {DEFAULT_DB})")
+    p_scan.add_argument("--work-dir", default=None,
+                        help="Directory for the working copy")
+    p_scan.set_defaults(func=cmd_scan)
+
+    p_serve = sub.add_parser("serve", help="Launch the Streamlit dashboard.")
+    p_serve.add_argument("--port", type=int, default=DEFAULT_PORT,
+                         help=f"Port to serve on (default: {DEFAULT_PORT})")
+    p_serve.set_defaults(func=cmd_serve)
+
+    p_apply = sub.add_parser("apply", help="Apply one safe fix from a stored scan.")
+    p_apply.add_argument("--scan", type=int, required=True,
+                         help="Scan ID the finding belongs to")
+    p_apply.add_argument("--finding", type=int, required=True,
+                         help="Index of the finding in that scan (0-based)")
+    p_apply.add_argument("--db", default=DEFAULT_DB,
+                         help=f"SQLite database path (default: {DEFAULT_DB})")
+    p_apply.add_argument("--work-dir", default=None,
+                         help="Working-copy directory the fix applies to")
+    p_apply.set_defaults(func=cmd_apply)
+
+    p_rescan = sub.add_parser("rescan", help="Re-scan a working copy and compare with a previous scan.")
+    p_rescan.add_argument("--scan", type=int, required=True,
+                          help="Earlier scan ID to compare against")
+    p_rescan.add_argument("--db", default=DEFAULT_DB,
+                          help=f"SQLite database path (default: {DEFAULT_DB})")
+    p_rescan.add_argument("--work-dir", default=None,
+                          help="Working-copy directory to re-scan")
+    p_rescan.set_defaults(func=cmd_rescan)
+
+    return parser
+
+
+def main(argv=None) -> int:
+    """CLI entry point (called from __main__.py)."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "func", None):
+        parser.print_help()
+        return 0
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
