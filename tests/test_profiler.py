@@ -85,7 +85,9 @@ def test_scan_emits_performance_report(tmp_path):
     assert perf["totals"]["files"] == result["files_scanned"]
     assert perf["totals"]["findings"] == len(result["findings"])
     assert perf["cache"]["hits"] == 0
-    assert perf["cache"]["misses"] == 0
+    # Phase 4: a cold scan genuinely misses — every file is read and
+    # parsed, and the misses are now counted (was 0/0: no cache yet).
+    assert perf["cache"]["misses"] == result["files_scanned"]
     names = [s["name"] for s in perf["stages"]]
     # Every required stage is present.
     for required in (

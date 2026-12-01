@@ -90,6 +90,14 @@ def cmd_scan(args) -> int:
             "total_duration_ms")
         print(f"Performance report: {result['performance_path']}"
               + (f" ({total_ms / 1000:.1f}s total)" if total_ms else ""))
+    cache = result.get("cache") or {}
+    if cache.get("warm_reuse"):
+        print(f"Cache: no changes since scan {cache['warm_reuse_scan_id']} "
+              "— cached results reused.")
+    elif cache:
+        print(f"Cache: {cache.get('reused', 0)} files reused, "
+              f"{cache.get('analyzed', 0)} freshly analyzed "
+              f"(hit rate {cache.get('hit_rate')})")
     if cat:
         print("By category: " + ", ".join(f"{c}: {n}" for c, n in sorted(cat.items())))
     print("Top 10 findings:")
@@ -205,29 +213,14 @@ def cmd_apply(args) -> int:
     return 0
 
 
-def _zip_working_copy(work_dir: Path) -> Path:
-    """Zip a working copy to a temp file so scanner.scan can re-scan it.
-
-    scanner.scan only accepts a GitHub URL or a .zip (input.prepare_source),
-    so the modified working copy is re-scanned via a temporary ZIP.
-    The original project is never touched; only the working copy is zipped.
-    """
-    import tempfile
-    import zipfile
-
-    tmp = tempfile.NamedTemporaryFile(suffix=".zip", delete=False)
-    tmp.close()
-    with zipfile.ZipFile(tmp.name, "w", zipfile.ZIP_DEFLATED) as zf:
-        for path in sorted(work_dir.rglob("*")):
-            if path.is_file():
-                zf.write(path, path.relative_to(work_dir).as_posix())
-    return Path(tmp.name)
-
-
 def cmd_rescan(args) -> int:
-    """Re-scan the working copy and compare with a previous scan."""
-    from . import fixer
+    """Re-scan the working copy incrementally and compare with a previous scan.
 
+    Changed files are re-analysed, unchanged files reuse their cached
+    records, and cross-file rules + external tools re-run project-wide
+    (see scanner.rescan). A full re-analysis is available with --full.
+    The working copy is scanned directly — no ZIP round-trip.
+    """
     scanner = _import_scanner()
     if isinstance(scanner, tuple):
         _, exc = scanner
@@ -244,33 +237,30 @@ def cmd_rescan(args) -> int:
         print(f"Cannot re-scan: working copy not found: {work_dir}",
               file=sys.stderr)
         return 2
-    zip_path = _zip_working_copy(work_dir)
     try:
-        # NOTE (integration fix 2026-12-01): do NOT pass the working copy
-        # as work_root here. scanner.scan extracts a ZIP into
-        # <work_root>/work, so passing the working copy itself extracted
-        # the re-scan copy INTO the working copy (work/work/...) — the
-        # first re-scan looked fine (8 files) but the next one zipped
-        # the nested copy too and reported 16 files / 80 findings.
-        # work_root=None uses a fresh temp dir, so the working copy
-        # stays exactly as it was.
-        result = scanner.scan(str(zip_path), db_path=args.db)
+        result = scanner.rescan(args.db, args.scan, work_dir,
+                                use_cache=not args.full)
+    except ValueError as exc:
+        print(f"cannot re-scan: {exc}", file=sys.stderr)
+        return 2
     except Exception as exc:
         print(f"re-scan failed: {exc}", file=sys.stderr)
         return 1
-    finally:
-        zip_path.unlink(missing_ok=True)
-    after_id = result.get("scan_id")
-    try:
-        comparison = fixer.rescan_compare(args.db, args.scan, after_id)
-    except (FileNotFoundError, ValueError) as exc:
-        print(f"cannot compare scans: {exc}", file=sys.stderr)
-        return 2
-    print(f"Re-scan {after_id} complete: "
+    comparison = result["comparison"]
+    cache = result.get("cache") or {}
+    print(f"Re-scan {result['after_scan_id']} complete: "
           f"{comparison['resolved']} resolved, "
           f"{comparison['remaining']} remaining "
           f"(of {comparison['resolved'] + comparison['remaining']} "
           f"findings in scan {args.scan}).")
+    if cache.get("warm_reuse"):
+        print(f"  (no changes since scan {cache['warm_reuse_scan_id']} — "
+              "cached results reused)")
+    else:
+        print(f"  cache: {cache.get('reused', 0)} files reused, "
+              f"{cache.get('analyzed', 0)} freshly analyzed, "
+              f"{cache.get('deleted', 0)} deleted, "
+              f"{len(cache.get('affected_files') or [])} affected files")
     for f in comparison["resolved_findings"]:
         print(f"  resolved: {f.get('file')}:{f.get('line')} {f.get('rule_id')}")
     for f in comparison["remaining_findings"]:
@@ -317,6 +307,8 @@ def build_parser() -> argparse.ArgumentParser:
                           help=f"SQLite database path (default: {DEFAULT_DB})")
     p_rescan.add_argument("--work-dir", default=None,
                           help="Working-copy directory to re-scan")
+    p_rescan.add_argument("--full", action="store_true",
+                          help="Force a full re-analysis (ignore the cache)")
     p_rescan.set_defaults(func=cmd_rescan)
 
     return parser

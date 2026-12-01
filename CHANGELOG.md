@@ -3,6 +3,124 @@
 History of the build, the test rounds, and the fixes. The README describes
 the project as it is now; this file records how it got there.
 
+## 2026-12-02 — Speed programme Phases 4, 11, 8 (persistent cache, incremental rescan, dependency caching)
+
+The scan database now holds a persistent content-hash cache
+(`codescope/cache.py`, new), the own-rules run incrementally on it,
+and the dependency checks reuse registry answers from a TTL cache.
+Sample counts are still 13 / 8 / 59 and the full suite is green
+(217 tests, 196 + 21 new in `tests/test_cache.py`).
+
+- **Phase 4 — persistent cache** (`codescope/cache.py`, new;
+  `codescope/store.py`; `codescope/scanner.py`). New tables
+  `cache_meta` / `file_cache` / `project_cache` / `registry_cache`
+  (`CREATE TABLE IF NOT EXISTS` + `cache_schema_version` = 1; old
+  databases migrate in `init_db` without losing scan history).
+  Per-file entries key `(project_id, rel, content_hash, config_fp,
+  versions_fp)` hold the compact symbol record + that file's SYNTAX
+  / B-rule findings (never ASTs, never source, never the cross-file
+  R3 messages). Project identity: GitHub URL as written, local dir
+  resolved path, ZIP content hash (names + CRC32s + sizes). A
+  byte-identical project reuses a previous scan's findings wholesale
+  via `scans.reused_from_scan_id` — finding rows are never copied.
+  Invalidation is by key: any content / path / parser / analyzer /
+  rule / config / tool-version / vulnerability-DB change is a miss
+  (the versions fingerprint hashes the analyzer sources and the
+  Trivy/OSV DB directories). The profiler's `cache` counters are
+  wired to real hits/misses (same report schema). Scan results
+  carry `cache` (hits, misses, hit rate, analyzed, reused, deleted,
+  affected files, warm reuse) and `file_states`
+  (freshly_analyzed / reused_from_cache / partially_revalidated /
+  skipped / failed); the API job status carries the `cache`
+  summary. The scanner's own outputs (`perf-scan-*.json`, the scan
+  DB) are excluded from the project fingerprint and the rule lists.
+- **Phase 11 — incremental rescan** (`codescope/scanner.py`,
+  `codescope/cli.py`, `codescope/server.py`). New
+  `scanner.rescan(db, previous_scan_id, work_dir, use_cache=True)`:
+  the working copy is scanned directly (the old ZIP round-trip is
+  gone — it changed the project identity on every rescan), changed
+  files are re-analysed, unchanged files load cached records,
+  deleted/renamed files are purged, cross-file rules (R1–R10, B4)
+  and the external tools always re-run project-wide, and the result
+  is diffed with `fixer.rescan_compare` (Resolved vs Unresolved).
+  The affected set (importers via `reverse_imports`, callers via
+  `name_callers`) is reported, never used to narrow anything.
+  `codescope rescan` gains `--full` (full re-analysis, cache still
+  refreshed). Two accuracy bugs found by the parity tests and fixed
+  here: (1) the Phase 6 per-file records were lossy — a table
+  rebuilt from them lost R9's `package_imports` and R7/R8's
+  `config_keys` / `db_tables` / `has_config` / `has_schema`
+  (`symbol_table.py` now records them per file and
+  `rebuild_derived` unions them); (2) Python `is_local` was computed
+  from the partial file list in an incremental build, so an import
+  of an unchanged file read as non-local and broke R3's wrapper
+  check — `rebuild_derived` now recomputes it from the finished
+  file list. `rules.py` splits into `run_per_file_rules` (SYNTAX +
+  B1–B6, cacheable) and `run_cross_file_rules` (R1–R10 + B4, always
+  re-run); `run_all` is the same two halves in sequence.
+- **Phase 8 — dependency & network caching** (`codescope/future.py`,
+  `codescope/config.py`). Registry lookups dedupe identical
+  `(ecosystem, package)` pairs within a stage; the persistent TTL
+  cache (`registry_cache`, key `(ecosystem, package, version)`,
+  24 h TTL, failures never cached, expired entries deleted on
+  read) is consulted first; a manifest change purges the cached
+  answers of removed dependencies; endoflife.date uses the same
+  TTL cache. HTTP uses a per-thread pooled `HTTPSConnection` with
+  bounded retries (3, exponential backoff from 1 s) and honours the
+  egress proxy (connection opens TO the proxy, `set_tunnel` names
+  the registry — the first pooled version had this backwards and
+  every lookup failed; caught live and covered by a test). Caps
+  (8 workers, 4 per registry) and the 180 s stage budget are
+  unchanged; an offline registry still degrades gracefully.
+- **Environment note.** The five system tools (trivy, gitleaks,
+  biome, jscpd, osv-scanner) had been wiped from `/usr/local/bin`
+  by a VM replacement since the Phase 3/5/6 verification; they were
+  reinstalled from `repro/install-tools.sh` at the pinned versions
+  (trivy 0.76.2, gitleaks 8.30.1, biome 2.6.9, jscpd 5.4.3,
+  osv-scanner 2.7.1) before the benchmarks.
+- **Benchmarks** (`repro/bench-v3.py`, `repro/bench-run.py`;
+  results in `repro/perf/bench-v3/`, per-scan perf JSONs also under
+  `repro/perf/synth-big-v3/` and `repro/perf/synth-huge-v3/`): cold
+  / warm / 1-file / 1% / 10% / deleted / renamed / manifest-change
+  on synth-big (3,033 files) and synth-huge (10,101 files), each
+  mutated scenario checked for exact finding parity against a clean
+  full scan (`--no-cache`, fresh DB). ALL 12 mutated scenarios
+  parity TRUE (finding-key sets identical, counts in brackets).
+  Worker-2 cold baselines: big 127.2 s, huge 242.9 s.
+  synth-big (42,764 findings): cold 170.0 s, warm 2.2 s (3,033
+  reused), 1-file 81.1 s (3,032 reused / 1 analyzed), 1% 79.9 s
+  (3,003 / 30), 10% 88.8 s (2,730 / 303, 42,790 findings),
+  deleted 97.8 s (3,003 / 0, 42,370), renamed 92.0 s (2,973 / 30,
+  42,355), manifest 85.8 s (3,002 / 1, 42,355). synth-huge
+  (129,542 findings): cold 234.7 s, warm 11.1 s (10,103 reused),
+  1-file 164.8 s (10,102 / 1), 1% 149.1 s (10,002 / 101), 10%
+  182.2 s (9,093 / 1,010, 129,620), deleted 175.5 s (10,002 / 0,
+  128,412), renamed 177.8 s (9,902 / 100, 128,509), manifest
+  178.7 s (10,001 / 1, 128,509). Peak RSS: big 441–560 MiB, huge
+  2,303–2,623 MiB. Notes: (a) cold scans are NOT faster than a
+  full scan — they do strictly more work (cache writes cost 0.66 s
+  on big cold; the big-cold 170 s vs the same-day clean full scans'
+  107–118 s is tool/registry run-to-run variance: Semgrep 98 s vs
+  74 s baseline, registry thread-time 3× the later scans'); the win
+  is warm (58× big, 22× huge) and partials. (b) Partial scans are
+  tool-bound: any changed project re-runs all external tools
+  (Semgrep ~70–112 s), so a 1-file change still costs 81 s / 165 s.
+  (c) The first benchmark run was discarded: a commit-per-file bug
+  (178 s cache_store) and an O(n²) `file_record` (143.6 s) were
+  found and fixed mid-run, and a VM replacement killed the clean
+  re-run mid-way — it was resumed from the intact state
+  (`repro/resume-huge-v3.py`). (d) A mid-run code edit proved the
+  versions fingerprint works: it invalidated the whole cache on
+  the next scan (parity still exact).
+- **Still slow / unfinished.** The external tools are the floor for
+  any changed project (Semgrep ~74 s big / ~141 s huge); partial
+  scans save the parse + own-rules time only. Peak RSS is unchanged
+  (560 MiB big, 2,610 MiB huge) — the parse context still holds
+  every AST + text until the rules finish and the R3 messages still
+  total 1.74 GB on huge; the streaming / SQLite-findings fix belongs
+  to the later phases. `scan_usage` still re-reads every source file
+  on every scan.
+
 ## 2026-12-01 — Speed programme Phases 3, 5, 6 (in-scan) + hot fixes R3/R4/B4/F1
 
 Single-pass discovery, parse-once with a shared scan context, the

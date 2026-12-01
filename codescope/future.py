@@ -16,6 +16,8 @@ import logging
 import re
 import shutil
 import subprocess
+import threading
+import time
 import tomllib
 import urllib.error
 import urllib.request
@@ -23,7 +25,14 @@ import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from .config import DEPRECATED_PACKAGES, NETWORK_TIMEOUT, REGISTRY_STAGE_BUDGET_SECONDS
+from .config import (
+    DEPRECATED_PACKAGES,
+    NETWORK_TIMEOUT,
+    REGISTRY_CACHE_TTL_SECONDS,
+    REGISTRY_MAX_RETRIES,
+    REGISTRY_RETRY_BACKOFF_SECONDS,
+    REGISTRY_STAGE_BUDGET_SECONDS,
+)
 from .models import Finding
 
 logger = logging.getLogger(__name__)
@@ -580,15 +589,125 @@ def is_used(pkg: str, files: list[Path], root: Path) -> bool:
 # Registry / EOL lookups — all fail OPEN (return None, log a warning)
 # ---------------------------------------------------------------------------
 
-def _http_get_json(url: str, timeout: int = NETWORK_TIMEOUT) -> dict | list | None:
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "CodeScope/0.1"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8", errors="replace"))
-    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError,
-            json.JSONDecodeError, OSError) as exc:
-        logger.warning("registry lookup failed for %s: %s", url, exc)
+def _proxy_config() -> tuple[str, int, str | None] | None:
+    """Egress-proxy config from the environment, or None.
+
+    This VM reaches the internet only through an egress proxy
+    (``https_proxy`` / ``http_proxy``, with credentials in the URL).
+    :func:`urllib.request.urlopen` honours those variables; a raw
+    ``http.client`` connection does NOT — connecting directly fails
+    with an SSL error and every registry lookup silently fails open.
+    Returns ``(proxy_host, proxy_port, proxy_authorization_header)``.
+    """
+    import base64
+    import os
+    import urllib.parse
+
+    raw = (os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY")
+           or os.environ.get("http_proxy") or os.environ.get("HTTP_PROXY"))
+    if not raw:
         return None
+    parsed = urllib.parse.urlparse(raw)
+    if not parsed.hostname:
+        return None
+    auth = None
+    if parsed.username:
+        import urllib.parse as _up
+
+        user = _up.unquote(parsed.username)
+        password = _up.unquote(parsed.password or "")
+        auth = "Basic " + base64.b64encode(
+            f"{user}:{password}".encode("utf-8")).decode("ascii")
+    return (parsed.hostname, parsed.port or 3128, auth)
+
+
+def _http_get_json(url: str, timeout: int = NETWORK_TIMEOUT) -> dict | list | None:
+    """GET JSON with connection reuse + bounded exponential-backoff retries.
+
+    Connections are pooled per worker thread and host (``threading.local``:
+    each pool thread keeps its own ``HTTPSConnection`` per host, so
+    parallel lookups to the same registry genuinely overlap while a
+    connection is still reused across that thread's lookups instead
+    of a fresh TLS handshake per package). A dropped connection is
+    discarded and the request retried on a fresh one. Retries are
+    bounded (``REGISTRY_MAX_RETRIES``, backoff
+    ``REGISTRY_RETRY_BACKOFF_SECONDS * 2**attempt``); a 404 returns
+    None at once (the package does not exist — retrying cannot help),
+    and a lookup that still fails returns None — fail open, as
+    before. Never raises for a registry problem.
+    """
+    import http.client
+    import urllib.parse
+
+    parsed = urllib.parse.urlparse(url)
+    host = parsed.netloc
+    path = parsed.path or "/"
+    if parsed.query:
+        path += "?" + parsed.query
+    tls = _THREAD_LOCAL
+    conns = getattr(tls, "conns", None)
+    if conns is None:
+        conns = tls.conns = {}
+    proxy = _proxy_config()
+    attempts = REGISTRY_MAX_RETRIES + 1
+    last_exc: Exception | None = None
+    for attempt in range(attempts):
+        conn = conns.get(host)
+        if conn is None:
+            if proxy is not None:
+                # The constructor host is the PROXY; set_tunnel names
+                # the destination (http.client docs: "the host passed
+                # to the constructor is used as a proxy server that
+                # relays all communication to the endpoint passed to
+                # set_tunnel"). Reversing them connects straight to
+                # the registry, which this sandbox blocks.
+                conn = http.client.HTTPSConnection(
+                    proxy[0], proxy[1], timeout=timeout)
+                headers = {}
+                if proxy[2]:
+                    headers["Proxy-Authorization"] = proxy[2]
+                conn.set_tunnel(host, 443,
+                                headers=headers or None)
+            else:
+                conn = http.client.HTTPSConnection(host, timeout=timeout)
+            conns[host] = conn
+        try:
+            conn.request("GET", path,
+                         headers={"User-Agent": "CodeScope/0.1"})
+            resp = conn.getresponse()
+            body = resp.read()
+            if resp.status == 404:
+                return None
+            if resp.status in (429, 500, 502, 503, 504):
+                raise urllib.error.HTTPError(
+                    url, resp.status, resp.reason, None, None)
+            if resp.status != 200:
+                return None
+            return json.loads(body.decode("utf-8", errors="replace"))
+        except (urllib.error.HTTPError, http.client.HTTPException,
+                TimeoutError, OSError,
+                json.JSONDecodeError) as exc:
+            last_exc = exc
+            # A failed connection is unusable — drop it so the retry
+            # (if any) opens a fresh one.
+            try:
+                conn.close()
+            except OSError:
+                pass
+            conns.pop(host, None)
+            if attempt + 1 >= attempts:
+                break
+            # 404s return above; everything else is worth one more try.
+            if isinstance(exc, json.JSONDecodeError):
+                break
+            delay = min(REGISTRY_RETRY_BACKOFF_SECONDS * (2 ** attempt), 10.0)
+            time.sleep(delay)
+    logger.warning("registry lookup failed for %s: %s", url, last_exc)
+    return None
+
+
+# Thread-local pooled HTTPS connections (see _http_get_json).
+_THREAD_LOCAL = threading.local()
 
 
 def pypi_info(pkg: str) -> dict | None:
@@ -873,7 +992,7 @@ def _registry_lookup_for(dep: Dependency):
     return None, None
 
 
-def lookup_registries_parallel(deps, profiler=None):
+def lookup_registries_parallel(deps, profiler=None, cache=None):
     """Look up every dependency's registry info in parallel.
 
     Returns ``(infos, incomplete, budget_skipped)`` where ``infos``
@@ -889,8 +1008,19 @@ def lookup_registries_parallel(deps, profiler=None):
     ecosystem, with a ``lookups`` count and an ``incomplete`` count
     (recorded from the main thread — the profiler's buckets are not
     thread-safe to update from workers).
+
+    Deduplication (Phase 8): the same package listed in several
+    manifests (or twice in one) is looked up ONCE per stage — the
+    result is shared across every dependency row for it. With
+    *cache* (a :class:`codescope.cache.Cache`) a lookup first
+    consults the persistent TTL cache keyed by
+    ``(ecosystem, package, version)``; a fresh entry means no
+    network call at all, and a successful fresh lookup is stored
+    (failures are never cached — an offline registry must not poison
+    later scans). A registry that is offline degrades gracefully:
+    its lookups return None and are reported incomplete, never
+    blocking the scan.
     """
-    import threading
     import time as _time
     from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 
@@ -902,22 +1032,49 @@ def lookup_registries_parallel(deps, profiler=None):
     incomplete = 0
     budget_skipped = 0
     timings: dict[str, list] = {}
-
-    def _run(i: int, dep: Dependency):
+    # (ecosystem, package) -> [dep indices sharing this lookup].
+    # The version is part of the cache key, not of the lookup: the
+    # registry answer (latest version, deprecation, last release)
+    # does not depend on the pinned version, so rows pinning
+    # different versions of the same package share one lookup, while
+    # the persistent cache still keys each stored answer by the
+    # (ecosystem, package, version) triple the spec requires.
+    groups: dict[tuple[str, str], list[int]] = {}
+    group_order: list[tuple[str, str]] = []
+    for i, dep in enumerate(deps):
         lookup, eco = _registry_lookup_for(dep)
         if lookup is None:
-            return i, None, eco, 0.0
+            continue
+        key = (eco, dep.name)
+        if key not in groups:
+            groups[key] = []
+            group_order.append(key)
+        groups[key].append(i)
+
+    def _run(key: tuple[str, str]):
+        eco, name = key
+        indices = groups[key]
+        # Persistent TTL cache first (one representative version —
+        # the first row's pin — for the lookup; every row's own
+        # version is still the key its answer is stored under).
+        if cache is not None:
+            cached = cache.registry_lookup(eco, name, deps[indices[0]].version)
+            if cached is not None:
+                return key, cached, eco, 0.0, True
+        lookup, _eco = _registry_lookup_for(deps[indices[0]])
         t0 = _time.monotonic()
         with semaphores[eco]:
-            result = lookup(dep.name)
-        return i, result, eco, (_time.monotonic() - t0) * 1000.0
+            result = lookup(name)
+        elapsed = (_time.monotonic() - t0) * 1000.0
+        if cache is not None and result is not None:
+            for i in indices:
+                cache.registry_store(eco, name, deps[i].version, result)
+        return key, result, eco, elapsed, False
 
     deadline = _time.monotonic() + REGISTRY_STAGE_BUDGET_SECONDS
     with ThreadPoolExecutor(max_workers=_REGISTRY_MAX_WORKERS) as pool:
         futures = {
-            pool.submit(_run, i, dep): i
-            for i, dep in enumerate(deps)
-            if _registry_lookup_for(dep)[0] is not None
+            pool.submit(_run, key): key for key in group_order
         }
         pending = set(futures)
         while pending:
@@ -928,29 +1085,32 @@ def lookup_registries_parallel(deps, profiler=None):
                                  return_when=FIRST_COMPLETED)
             for fut in done:
                 try:
-                    i, result, eco, elapsed = fut.result()
+                    key, result, eco, elapsed, _from_cache = fut.result()
                 except Exception as exc:  # lookup raised: fail open
                     logger.warning("registry lookup failed: %s", exc)
-                    i = futures[fut]
-                    _lookup, eco = _registry_lookup_for(deps[i])
-                    result, elapsed = None, 0.0
-                infos[i] = result
-                timings.setdefault(eco, []).append((elapsed, result is None))
+                    key = futures[fut]
+                    result, eco, elapsed = None, key[0], 0.0
+                for i in groups[key]:
+                    infos[i] = result
+                timings.setdefault(eco, []).append(
+                    (elapsed, result is None, len(groups[key])))
         for fut in pending:
             fut.cancel()
-            budget_skipped += 1
+            budget_skipped += len(groups[futures[fut]])
     for eco, entries in timings.items():
-        incomplete += sum(1 for _elapsed, failed in entries if failed)
+        # ``incomplete`` counts dependencies (not groups): the warning
+        # reports "incomplete for X of N dependencies".
+        incomplete += sum(n for _e, failed, n in entries if failed)
         if profiler is not None:
             profiler.add(f"dependency_registry_{eco}",
-                         sum(e for e, _f in entries),
+                         sum(e for e, _f, _n in entries),
                          lookups=len(entries),
-                         incomplete=sum(1 for _e, f in entries if f))
+                         incomplete=sum(n for _e, f, n in entries if f))
     return infos, incomplete, budget_skipped
 
 
 def check_dependencies(root, files, profiler=None, warnings=None,
-                       manifest_paths=None) -> list[Finding]:
+                       manifest_paths=None, cache=None, project_id=None) -> list[Finding]:
     """Check every manifest dependency; return F1 findings.
 
     ``root`` is the working-copy root (Path or str); ``files`` is the list of
@@ -968,6 +1128,12 @@ def check_dependencies(root, files, profiler=None, warnings=None,
     budget reached): the outdated / stale checks could not run for
     those dependencies, and the scan degrades gracefully instead of
     blocking. Passing no list changes nothing about the findings.
+    *cache* (optional :class:`codescope.cache.Cache`, Phase 8) is the
+    persistent TTL registry cache: fresh entries are reused without
+    a network call, successful lookups are stored. With *project_id*
+    given, a manifest change also purges the cached registry answers
+    of dependencies that are no longer listed, and the current
+    dependency set is recorded for the next scan.
     """
     root = Path(root)
     findings: list[Finding] = []
@@ -981,6 +1147,26 @@ def check_dependencies(root, files, profiler=None, warnings=None,
     if not deps:
         return findings
 
+    # Manifest-change invalidation (Phase 8): dependencies removed
+    # from every manifest since the last scan of this project lose
+    # their cached registry answers — a removed package's stale
+    # "latest version" must not survive its removal.
+    if cache is not None and project_id is not None:
+        current = {
+            (_registry_lookup_for(dep)[1] or "unknown", dep.name)
+            for dep in deps
+        }
+        previous = cache.manifest_deps(project_id)
+        if previous is not None:
+            removed = previous - current
+            if removed:
+                by_eco: dict[str, set[str]] = {}
+                for eco, name in removed:
+                    by_eco.setdefault(eco, set()).add(name)
+                for eco, names in by_eco.items():
+                    cache.registry_purge_packages(eco, names)
+        cache.store_manifest_deps(project_id, current)
+
     # Manifest files are excluded from the usage search: a package name
     # in its own manifest line is not usage in code (see is_used()).
     source_files = [Path(f) for f in files
@@ -992,7 +1178,7 @@ def check_dependencies(root, files, profiler=None, warnings=None,
     # overall stage budget (was one blocking lookup per dependency,
     # in turn).
     infos, incomplete, budget_skipped = lookup_registries_parallel(
-        deps, profiler=profiler)
+        deps, profiler=profiler, cache=cache)
     if (incomplete or budget_skipped) and warnings is not None:
         warnings.append(
             f"Dependency registry checks incomplete for "
@@ -1013,7 +1199,7 @@ def check_dependencies(root, files, profiler=None, warnings=None,
             runtime = detect_runtime_versions(root, manifest_paths=manifest_paths)
             st.meta["runtimes"] = len(runtime)
     for product, release, manifest_rel in runtime:
-        info = eol_info(product, release)
+        info = _eol_info_cached(product, release, cache=cache)
         if info and info["is_eol"]:
             findings.append(Finding(
                 tool="codescope", rule_id="F1", category="future-error",
@@ -1026,6 +1212,22 @@ def check_dependencies(root, files, profiler=None, warnings=None,
                 safe_fix=False,
             ))
     return findings
+
+
+def _eol_info_cached(product: str, release: str, cache=None) -> dict | None:
+    """endoflife.date lookup, via the TTL registry cache when given.
+
+    Cached under ecosystem ``"eol"`` (same TTL as the registries);
+    failures are never cached.
+    """
+    if cache is not None:
+        cached = cache.registry_lookup("eol", product, release)
+        if cached is not None:
+            return cached
+    info = eol_info(product, release)
+    if cache is not None and info is not None:
+        cache.registry_store("eol", product, release, info)
+    return info
 
 
 def _check_one(root: Path, dep: Dependency, files: list[Path],

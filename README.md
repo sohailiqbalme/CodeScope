@@ -109,8 +109,10 @@ python -m codescope apply --scan 1 --finding 9 --db /tmp/demo.db \
     --work-dir /tmp/demo-work/work
 
 # Re-scan the working copy and compare with the earlier scan
+# (incremental: only changed files are re-analysed; --full forces
+# a complete re-analysis)
 python -m codescope rescan --scan 1 --db /tmp/demo.db \
-    --work-dir /tmp/demo-work/work
+    --work-dir /tmp/demo-work/work [--full]
 ```
 
 A scan prints the file count, total findings, a breakdown by severity and
@@ -119,6 +121,18 @@ category, and the top 10 findings. Findings are stored in SQLite
 never to the original project — and only mechanical, safe fixes are
 offered (Ruff `--fix`, Biome `--write`, patch/minor dependency bumps).
 Everything else comes with a manual-fix suggestion.
+
+Scans are cached in the same SQLite database: a file whose content
+has not changed is not re-read or re-parsed — its symbol record and
+per-file findings are reused — and a project with no changes at all
+reuses the previous scan's findings wholesale. Cross-file rules and
+the external tools always re-run on a changed project, so a re-scan
+finds exactly what a fresh full scan would find. Any change to the
+code, the configuration, the tool versions or the vulnerability
+database invalidates the affected cache entries. The scan output
+reports how many files were reused vs freshly analyzed, and the
+performance report (`perf-scan-<id>.json`, next to the database)
+carries the cache hit rate.
 
 ## Web app and API
 

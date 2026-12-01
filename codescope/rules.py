@@ -1469,33 +1469,18 @@ def rule_b4_missing_import(table: SymbolTable,
 # ---------------------------------------------------------------------------
 
 
-def run_all(root: str | Path, files, table: SymbolTable,
-            profiler=None, context=None, rule_errors=None) -> list[Finding]:
-    """Run every own rule (R1-R10, B1-B6, SYNTAX) and return the findings.
+def run_per_file_rules(root: str | Path, files, table: SymbolTable,
+                       profiler=None, context=None,
+                       rule_errors=None) -> list[Finding]:
+    """SYNTAX + B1/B2/B3/B5/B6 only — the rules that depend on one file.
 
-    *root* is the project root, *files* are paths relative to it (as
-    returned by :func:`codescope.input.discover_files`), and *table* is
-    the finished whole-project symbol table from
-    :func:`codescope.symbol_table.build`.
-
-    *profiler* (optional :class:`codescope.profiler.ScanProfiler`)
-    records one timed stage per rule (``rule_syntax``, ``rule_r1`` …
-    ``rule_r10``, ``rule_b1_b2_b3_b5_b6``, ``rule_b4``) plus a
-    ``rules_dedup_sort`` stage, each with its finding count. Passing
-    no profiler changes nothing about the findings.
-
-    *context* (optional :class:`codescope.scan_context.ScanContext`,
-    Phase 5) is the shared single-pass parse context: SYNTAX and
-    the B-rules run on its stored trees instead of re-reading and
-    re-parsing every file.
-
-    Rule isolation (Phase 3, Hot Fix 2): every rule runs in its own
-    guard. A rule that raises (the old R4 RecursionError used to
-    discard EVERY own-rule finding) records its failure — in
-    *rule_errors* (a list the caller passes, appended with
-    ``(stage_name, exception)``) and, when a profiler is given, as
-    an ``error`` status on that rule's stage — and the scan
-    continues with the other rules' findings.
+    These are the cacheable own rules (Phase 4): with the finished
+    whole-project table assembled, a file's SYNTAX / B findings are
+    a pure function of that file's content (+ config / versions),
+    so they can be stored per file and reused. The caller passes
+    *files* = only the files to (re)analyse; the returned findings
+    carry those files only. ``rule_errors`` (optional list) collects
+    ``(stage_name, exception)`` per rule, as in :func:`run_all`.
     """
     root = Path(root)
     rel_files = [Path(f).as_posix() for f in files]
@@ -1524,6 +1509,48 @@ def run_all(root: str | Path, files, table: SymbolTable,
 
     findings.extend(_timed(
         "rule_syntax", lambda: rule_syntax(root, rel_files, context=context)))
+    findings.extend(_timed(
+        "rule_b1_b2_b3_b5_b6",
+        lambda: rule_b1_b2_b3_b5_b6(root, rel_files, table, context=context)))
+    return findings
+
+
+def run_cross_file_rules(table: SymbolTable, profiler=None,
+                         rule_errors=None) -> list[Finding]:
+    """R1–R10 + B4 — the rules that depend on the whole project.
+
+    These ALWAYS re-run, even on a warm / incremental scan (Phase 4
+    + Phase 11): their inputs change whenever any file changes, and
+    they are cheap after the Phase 3 fixes (R3 0.9 s on 3,033 files,
+    11 s on 10,101). Never cached, never narrowed to a subset of
+    files — narrowing them silently would break parity with a full
+    scan. ``rule_errors`` (optional list) collects
+    ``(stage_name, exception)`` per rule, as in :func:`run_all`.
+    """
+    findings: list[Finding] = []
+    if rule_errors is None:
+        rule_errors = []
+    rel_files = list(table.files)
+    resolver = ImportResolver(rel_files)
+
+    def _timed(name, fn):
+        if profiler is None:
+            try:
+                return fn()
+            except Exception as exc:
+                rule_errors.append((name, exc))
+                return []
+        with profiler.stage(name) as st:
+            try:
+                out = fn()
+            except Exception as exc:
+                st.status = "error"
+                st.meta["error"] = f"{type(exc).__name__}: {exc}"
+                rule_errors.append((name, exc))
+                return []
+            st.findings = len(out)
+            return out
+
     findings.extend(_timed("rule_r1", lambda: rule_r1_undefined_function(table)))
     findings.extend(_timed(
         "rule_r2", lambda: rule_r2_wrong_arg_count(table, resolver=resolver)))
@@ -1539,10 +1566,50 @@ def run_all(root: str | Path, files, table: SymbolTable,
     findings.extend(_timed("rule_r9", lambda: rule_r9_deprecated_package(table)))
     findings.extend(_timed("rule_r10", lambda: rule_r10_old_api_version(table)))
     findings.extend(_timed(
-        "rule_b1_b2_b3_b5_b6",
-        lambda: rule_b1_b2_b3_b5_b6(root, rel_files, table, context=context)))
-    findings.extend(_timed(
         "rule_b4", lambda: rule_b4_missing_import(table, resolver=resolver)))
+    return findings
+
+
+def run_all(root: str | Path, files, table: SymbolTable,
+            profiler=None, context=None, rule_errors=None) -> list[Finding]:
+    """Run every own rule (R1-R10, B1-B6, SYNTAX) and return the findings.
+
+    *root* is the project root, *files* are paths relative to it (as
+    returned by :func:`codescope.input.discover_files`), and *table* is
+    the finished whole-project symbol table from
+    :func:`codescope.symbol_table.build`.
+
+    *profiler* (optional :class:`codescope.profiler.ScanProfiler`)
+    records one timed stage per rule (``rule_syntax``, ``rule_r1`` …
+    ``rule_r10``, ``rule_b1_b2_b3_b5_b6``, ``rule_b4``) plus a
+    ``rules_dedup_sort`` stage, each with its finding count. Passing
+    no profiler changes nothing about the findings.
+
+    *context* (optional :class:`codescope.scan_context.ScanContext`,
+    Phase 5) is the shared single-pass parse context: SYNTAX and
+    the B-rules run on its stored trees instead of re-reading and
+    re-parsing every file.
+
+    Rule isolation (Phase 3, Hot Fix 2): every rule runs in its own
+    guard. A rule that raises (the old R4 RecursionError used to
+    discard EVERY own-rule finding) records its failure — in
+    *rule_errors* (a list the caller passes, appended with
+    ``(stage_name, exception)``) and, when a profiler is given, as
+    an ``error`` status on that rule's stage — and the scan
+    continues with the other rules' findings.
+
+    Implemented as :func:`run_per_file_rules` (SYNTAX + B1–B6, the
+    cacheable half) followed by :func:`run_cross_file_rules`
+    (R1–R10 + B4, always re-run) — same rules, same order of
+    findings after the final dedup + sort.
+    """
+    if rule_errors is None:
+        rule_errors = []
+    findings = run_per_file_rules(
+        root, files, table, profiler=profiler, context=context,
+        rule_errors=rule_errors)
+    findings.extend(run_cross_file_rules(
+        table, profiler=profiler, rule_errors=rule_errors))
     if profiler is None:
         findings = dedup_findings(findings)
         findings.sort(key=lambda f: (f.file, f.line, f.rule_id))

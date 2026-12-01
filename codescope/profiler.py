@@ -117,6 +117,13 @@ class ScanProfiler:
         self.fingerprinted_bytes = 0
         self.cache_hits = 0
         self.cache_misses = 0
+        # Set by the cache phase (scanner) when a scan actually used
+        # the cache; the report schema is unchanged — the same
+        # {hits, misses, note} keys, with real counts and a note that
+        # says what the counts cover.
+        self.cache_note = (
+            "no cache exists yet — every file is read and "
+            "parsed on every scan")
         self._total_files = 0
         self._total_bytes = 0
         self._total_findings = 0
@@ -264,8 +271,7 @@ class ScanProfiler:
             "cache": {
                 "hits": self.cache_hits,
                 "misses": self.cache_misses,
-                "note": "no cache exists yet — every file is read and "
-                        "parsed on every scan",
+                "note": self.cache_note,
             },
             "fingerprints": {
                 "files": len(self.fingerprints),

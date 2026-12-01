@@ -185,6 +185,35 @@ class SymbolTable:
     name_uses_by_file: dict[str, set[str]] = field(default_factory=dict)
     exported_by_file: dict[str, set[str]] = field(default_factory=dict)
     dunder_all_by_file: dict[str, set[str]] = field(default_factory=dict)
+    # --- Per-file attribution added by the cache phase (Phase 4) ---
+    # Without these, a table rebuilt from per-file records lost data
+    # the rules need: ``package_imports`` (R9 reads it), the config
+    # keys of a config.json and the tables of a *.sql file (R7/R8
+    # read ``config_keys`` / ``db_tables`` / ``has_config`` /
+    # ``has_schema``). The maps below make ``file_record`` lossless:
+    # ``config_keys_by_file[file]``, ``db_tables_by_file[file]`` and
+    # ``package_imports_by_file[file]`` ({package: [lines]}).
+    # ``js_fallback_files`` is per-file too (recorded on the record
+    # as a boolean). All are rebuilt by ``rebuild_derived``.
+    config_keys_by_file: dict[str, set[str]] = field(default_factory=dict)
+    db_tables_by_file: dict[str, set[str]] = field(default_factory=dict)
+    package_imports_by_file: dict[str, dict[str, list[int]]] = field(
+        default_factory=dict)
+    # --- Per-file indexes of the flat lists (Phase 4, perf) ---
+    # ``file_record`` used to scan the whole table once per file
+    # (every function's defs, every config / SQL / API use) — O(n^2)
+    # across a scan, 143.6 s of the huge cold scan's cache_store
+    # stage. These maps are rebuilt by ``rebuild_derived`` from the
+    # flat lists (the flats stay canonical; the maps are the index),
+    # so ``file_record`` and ``purge_file`` are O(file) instead.
+    functions_by_file: dict[str, list["FunctionDef"]] = field(
+        default_factory=dict)
+    config_uses_by_file: dict[str, list["ConfigUse"]] = field(
+        default_factory=dict)
+    sql_uses_by_file: dict[str, list["SqlUse"]] = field(
+        default_factory=dict)
+    api_uses_by_file: dict[str, list["ApiUse"]] = field(
+        default_factory=dict)
     # --- Reverse-dependency indexes (Phase 6) ---
     # ``reverse_imports[target]`` = files importing target (resolved
     # file paths, not module strings), so a changed definition
@@ -207,12 +236,13 @@ class SymbolTable:
         The global sets (``name_uses``, ``dunder_all``,
         ``exported_functions``, ``imported_original_names``) are NOT
         stored per record; they are rebuilt from the records by
-        :meth:`rebuild_derived`.
+        :meth:`rebuild_derived`. Reads only the per-file indexes
+        (rebuilt by :meth:`rebuild_derived`), so one record costs
+        O(file), never O(table) — see the ``*_by_file`` fields above.
         """
         functions = [
             _dataclass_dict(d)
-            for defs in self.functions.values()
-            for d in defs if d.file == rel
+            for d in self.functions_by_file.get(rel, [])
         ]
         return {
             "file": rel,
@@ -230,15 +260,29 @@ class SymbolTable:
             "exported": sorted(self.exported_by_file.get(rel, set())),
             "dunder_all": sorted(self.dunder_all_by_file.get(rel, set())),
             "config_uses": [
-                _dataclass_dict(u) for u in self.config_uses
-                if u.file == rel
+                _dataclass_dict(u)
+                for u in self.config_uses_by_file.get(rel, [])
             ],
             "sql_uses": [
-                _dataclass_dict(u) for u in self.sql_uses if u.file == rel
+                _dataclass_dict(u)
+                for u in self.sql_uses_by_file.get(rel, [])
             ],
             "api_uses": [
-                _dataclass_dict(u) for u in self.api_uses if u.file == rel
+                _dataclass_dict(u)
+                for u in self.api_uses_by_file.get(rel, [])
             ],
+            # Lossless extras (Phase 4): without these a table rebuilt
+            # from records lost R9's package imports and R7/R8's
+            # config keys / DB tables. Package imports come straight
+            # from the per-file map (this file's lines only).
+            "package_imports": {
+                pkg: sorted(lines)
+                for pkg, lines
+                in self.package_imports_by_file.get(rel, {}).items()
+            },
+            "config_keys": sorted(self.config_keys_by_file.get(rel, set())),
+            "db_tables": sorted(self.db_tables_by_file.get(rel, set())),
+            "js_fallback": rel in self.js_fallback_files,
         }
 
     def load_file_record(self, record: dict, rebuild: bool = True) -> None:
@@ -274,6 +318,17 @@ class SymbolTable:
             self.sql_uses.append(SqlUse(**raw))
         for raw in record.get("api_uses", []):
             self.api_uses.append(ApiUse(**raw))
+        if record.get("package_imports"):
+            self.package_imports_by_file[rel] = {
+                pkg: sorted(lines)
+                for pkg, lines in record["package_imports"].items()
+            }
+        if record.get("config_keys"):
+            self.config_keys_by_file[rel] = set(record["config_keys"])
+        if record.get("db_tables"):
+            self.db_tables_by_file[rel] = set(record["db_tables"])
+        if record.get("js_fallback") and rel not in self.js_fallback_files:
+            self.js_fallback_files.append(rel)
         if rel not in self.files:
             self.files.append(rel)
         if rel not in self.all_files:
@@ -293,9 +348,18 @@ class SymbolTable:
         indexes are rebuilt at once; a bulk loader should pass
         ``rebuild=False`` and call :meth:`rebuild_derived` once.
         """
-        for defs in self.functions.values():
-            defs[:] = [d for d in defs if d.file != rel]
-        self.functions = {k: v for k, v in self.functions.items() if v}
+        # Definitions leave by the per-file index (O(file)); the old
+        # code scanned every function's defs for every purge, which
+        # made a bulk record load O(n^2) — each load purges first.
+        for d in self.functions_by_file.pop(rel, []):
+            defs = self.functions.get(d.name)
+            if defs:
+                defs[:] = [x for x in defs if x is not d]
+                if not defs:
+                    del self.functions[d.name]
+        self.config_uses_by_file.pop(rel, None)
+        self.sql_uses_by_file.pop(rel, None)
+        self.api_uses_by_file.pop(rel, None)
         self.imports.pop(rel, None)
         self.calls.pop(rel, None)
         self.variables.pop(rel, None)
@@ -305,6 +369,11 @@ class SymbolTable:
         self.config_uses[:] = [u for u in self.config_uses if u.file != rel]
         self.sql_uses[:] = [u for u in self.sql_uses if u.file != rel]
         self.api_uses[:] = [u for u in self.api_uses if u.file != rel]
+        self.package_imports_by_file.pop(rel, None)
+        self.config_keys_by_file.pop(rel, None)
+        self.db_tables_by_file.pop(rel, None)
+        if rel in self.js_fallback_files:
+            self.js_fallback_files.remove(rel)
         # Package-import entries are (file, line) pairs.
         self.package_imports = {
             k: [(f, ln) for f, ln in v if f != rel]
@@ -327,12 +396,91 @@ class SymbolTable:
         resolved from the import records. Called once at the end of
         :func:`build` and after any bulk record load / purge.
         """
+        # Per-file indexes of the flat lists (Phase 4, perf): the
+        # flats stay canonical; the maps are rebuilt here so every
+        # path that mutates the flats (build, record load, purge)
+        # gets fresh indexes for free, and ``file_record`` stays
+        # O(file). Rebuilding is O(table) once, not once per file.
+        self.functions_by_file = {}
+        for defs in self.functions.values():
+            for d in defs:
+                self.functions_by_file.setdefault(d.file, []).append(d)
+        self.config_uses_by_file = {}
+        for u in self.config_uses:
+            self.config_uses_by_file.setdefault(u.file, []).append(u)
+        self.sql_uses_by_file = {}
+        for u in self.sql_uses:
+            self.sql_uses_by_file.setdefault(u.file, []).append(u)
+        self.api_uses_by_file = {}
+        for u in self.api_uses:
+            self.api_uses_by_file.setdefault(u.file, []).append(u)
         self.name_uses = set().union(*self.name_uses_by_file.values()) \
             if self.name_uses_by_file else set()
         self.dunder_all = set().union(*self.dunder_all_by_file.values()) \
             if self.dunder_all_by_file else set()
         self.exported_functions = set().union(*self.exported_by_file.values()) \
             if self.exported_by_file else set()
+        # Lossless rebuild (Phase 4): config keys and DB tables are
+        # the unions of their per-file maps, and the has_* flags
+        # follow the file list (a config.json / *.sql file present
+        # means the R7 / R8 preconditions hold — the same condition
+        # _collect_config_and_tables uses). Package imports are
+        # rebuilt from the per-file map when records were loaded;
+        # in a fresh build the collectors filled package_imports
+        # directly and the per-file map is derived from it instead
+        # (so rebuild_derived never wipes a fresh build's data).
+        self.config_keys = set().union(*self.config_keys_by_file.values()) \
+            if self.config_keys_by_file else set()
+        self.db_tables = set().union(*self.db_tables_by_file.values()) \
+            if self.db_tables_by_file else set()
+        if self.package_imports_by_file:
+            rebuilt_pkg: dict[str, list[tuple[str, int]]] = {}
+            for rel, per_pkg in self.package_imports_by_file.items():
+                for pkg, lines in per_pkg.items():
+                    rebuilt_pkg.setdefault(pkg, []).extend(
+                        (rel, ln) for ln in lines)
+            self.package_imports = rebuilt_pkg
+        else:
+            derived: dict[str, dict[str, list[int]]] = {}
+            for pkg, pairs in self.package_imports.items():
+                for rel, ln in pairs:
+                    derived.setdefault(rel, {}).setdefault(pkg, []).append(ln)
+            self.package_imports_by_file = derived
+        self.has_config = any(
+            Path(f).name == "config.json" for f in self.files)
+        self.has_schema = any(
+            Path(f).suffix.lower() == ".sql" for f in self.files)
+        # Import locality (Phase 4): ``is_local`` is a function of
+        # the WHOLE file list, not of the files one ``build()`` call
+        # happened to collect. An incremental build sees only the
+        # changed files, so an import of an unchanged file would
+        # wrongly read as non-local there (a fresh full build
+        # resolves it from the full list) — breaking R3's wrapper
+        # check, R4 and B4 on the incremental path. Recompute it
+        # here, from the finished file list, on every rebuild. JS
+        # imports are path-based (``./`` / ``/``) and list-independent,
+        # so only Python imports are recomputed.
+        local_stems = {
+            Path(f).stem for f in self.files
+            if Path(f).suffix.lower() == ".py"
+        }
+        local_packages = {
+            Path(f).parent.as_posix() for f in self.files
+            if Path(f).name == "__init__.py"
+        }
+        local_packages |= {
+            Path(f).stem for f in self.files
+            if Path(f).suffix.lower() == ".py"
+        }
+        for imports in self.imports.values():
+            for imp in imports:
+                if Path(imp.file).suffix.lower() != ".py":
+                    continue
+                if imp.module.startswith(".") or imp.level > 0:
+                    imp.is_local = True
+                else:
+                    imp.is_local = _is_local_module(
+                        imp.module, local_stems, local_packages)
         # The file lists stay in discovery (sorted POSIX) order even
         # after a record is loaded back in at the end.
         self.files.sort()
@@ -1783,15 +1931,22 @@ def _collect_config_and_tables(table: SymbolTable, root: Path, files: list[str],
             except ValueError:
                 continue
             if isinstance(data, dict):
-                table.config_keys.update(str(k) for k in data.keys())
+                keys = {str(k) for k in data.keys()}
+                table.config_keys.update(keys)
+                # Per-file attribution (Phase 4): the cache persists
+                # per-file records, so the keys must be recoverable
+                # from the record of this file alone.
+                table.config_keys_by_file[rel] = keys
     for rel in files:
         if Path(rel).suffix.lower() == ".sql":
             table.has_schema = True
             text = _text(rel)
             if text is None:
                 continue
-            for match in _CREATE_TABLE_RE.finditer(text):
-                table.db_tables.add(match.group(2))
+            tables = {match.group(2)
+                      for match in _CREATE_TABLE_RE.finditer(text)}
+            table.db_tables.update(tables)
+            table.db_tables_by_file[rel] = tables
 
 
 # ---------------------------------------------------------------------------

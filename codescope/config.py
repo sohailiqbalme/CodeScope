@@ -47,6 +47,25 @@ NETWORK_TIMEOUT = 10
 # deadline are skipped and reported incomplete, never blocking the
 # scan. Per-lookup timeouts (NETWORK_TIMEOUT / npm 15 s) still apply.
 REGISTRY_STAGE_BUDGET_SECONDS = 180
+# Persistent registry cache (Phase 8): how long a registry answer
+# (latest version / deprecation / last release) is trusted before it
+# is re-fetched. The cache lives in the scan SQLite DB and survives
+# restarts; a manifest change purges entries for dependencies that
+# are no longer listed. Security findings are never served from a
+# stale cache entry past its TTL.
+REGISTRY_CACHE_TTL_SECONDS = 24 * 3600
+# Bounded retries for one registry lookup, with exponential backoff
+# (delay = REGISTRY_RETRY_BACKOFF_SECONDS * 2**attempt, capped by the
+# per-lookup timeout). A lookup that still fails returns None — fail
+# open, as before — and the scan degrades gracefully.
+REGISTRY_MAX_RETRIES = 3
+REGISTRY_RETRY_BACKOFF_SECONDS = 1.0
+# Cache size caps (Phase 4): oldest entries are evicted first, so a
+# long-lived database cannot grow without bound. A per-file cache
+# entry is a compact symbol record + per-file findings (never ASTs,
+# never full source, never the bloated cross-file R3 messages).
+FILE_CACHE_MAX_ENTRIES = 200000
+REGISTRY_CACHE_MAX_ENTRIES = 10000
 MAX_ZIP_MB = 200
 MAX_FILES = 5000
 

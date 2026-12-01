@@ -274,6 +274,10 @@ def _job_status(job: dict) -> dict:
         "performance_path": snapshot.get("performance_path"),
         "warnings": list(snapshot["warnings"]),
         "error": snapshot["error"],
+        # Phase 4 cache summary for the finished scan (hit rate,
+        # analyzed vs reused counts, warm-reuse flag) — set by
+        # _run_scan / rescan_job from the scan result.
+        "cache": snapshot.get("cache"),
     }
 
 
@@ -357,6 +361,7 @@ def _run_scan(job_id: str) -> None:
 
     job["scan_id"] = result.get("scan_id")
     job["performance_path"] = result.get("performance_path")
+    job["cache"] = result.get("cache")
     job["files_scanned"] = result.get("files_scanned", 0)
     job["files_total"] = result.get("files_total", 0)
     job["findings_so_far"] = len(result.get("findings") or [])
@@ -747,9 +752,13 @@ async def apply_finding(job_id: str, payload: ApplyRequest):
 
 @app.post("/api/scans/{job_id}/rescan")
 async def rescan_job(job_id: str):
-    """Re-scan the working copy and compare with the previous scan."""
-    from .cli import _zip_working_copy
+    """Re-scan the working copy incrementally and compare with the previous scan.
 
+    The working copy is scanned directly (Phase 11 — no ZIP
+    round-trip, so the project identity and cache entries survive),
+    changed files are re-analysed, unchanged files reuse their
+    cached records, and cross-file rules + tools re-run project-wide.
+    """
     job = _get_job(job_id)
     if isinstance(job, JSONResponse):
         return job
@@ -769,15 +778,17 @@ async def rescan_job(job_id: str):
             409,
         )
     before_scan_id = job["scan_id"]
-    zip_path = _zip_working_copy(work)
     try:
-        # A fresh temp work root: the re-scan copy must not land inside
-        # the working copy (see cli.cmd_rescan for the nesting bug this
-        # avoids). Runs synchronously; a re-scan takes about as long as
-        # the original scan.
-        result = scanner.scan(str(zip_path), db_path=str(db_path()))
-    finally:
-        zip_path.unlink(missing_ok=True)
+        # Runs synchronously; a re-scan takes about as long as the
+        # original scan (less the cached files' parse time).
+        result = scanner.rescan(str(db_path()), before_scan_id, work)
+    except ValueError as exc:
+        return _err(
+            "rescan_failed",
+            f"The re-scan could not start: {exc}",
+            "Try the re-scan again.",
+            500,
+        )
     if any(str(w).startswith("source preparation failed")
            for w in (result.get("warnings") or [])):
         return _err(
@@ -787,8 +798,7 @@ async def rescan_job(job_id: str):
             500,
         )
     after_scan_id = result.get("scan_id")
-    comparison = fixer.rescan_compare(
-        str(db_path()), before_scan_id, after_scan_id)
+    comparison = result["comparison"]
     # The job now points at the re-scan, so a second apply/rescan
     # still works against the same working copy.
     job["scan_id"] = after_scan_id
@@ -796,6 +806,7 @@ async def rescan_job(job_id: str):
     job["files_total"] = result.get("files_total", 0)
     job["findings_so_far"] = len(result.get("findings") or [])
     job["warnings"] = list(result.get("warnings") or [])
+    job["cache"] = result.get("cache")
     return {
         "before_scan_id": before_scan_id,
         "after_scan_id": after_scan_id,
@@ -803,6 +814,7 @@ async def rescan_job(job_id: str):
         "remaining": comparison["remaining"],
         "resolved_findings": comparison["resolved_findings"],
         "remaining_findings": comparison["remaining_findings"],
+        "cache": result.get("cache"),
     }
 
 

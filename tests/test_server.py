@@ -201,8 +201,10 @@ def done_job(tmp_path_factory):
                 "job_id", "source", "source_type", "status", "stage",
                 "stages", "stage_index", "files_scanned", "files_total",
                 "findings_so_far", "elapsed_seconds", "performance_path",
-                "warnings", "error",
+                "warnings", "error", "cache",
             }, body
+            # Phase 4: the job status carries the cache summary (hit
+            # rate, analyzed vs reused) — None until the scan finishes.
             assert body["stages"] == [
                 "Fetching project", "Discovering files", "Parsing code",
                 "Running own rules", "Checking dependencies",

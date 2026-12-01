@@ -352,9 +352,21 @@ def _load_scan_findings(db_path, scan_id):
         if not {"file", "line", "rule_id"} <= set(selected):
             raise ValueError("findings table is missing file/line/rule_id "
                              "columns")
+        # A warm-reuse scan (Phase 4) stores no finding rows of its
+        # own — its scan row points at the scan whose findings it
+        # reused. Follow the pointer so comparisons and fix-applying
+        # see the real findings.
+        scan_cols = {r[1] for r in conn.execute("PRAGMA table_info(scans)")}
+        effective_scan_id = scan_id
+        if "reused_from_scan_id" in scan_cols:
+            row = conn.execute(
+                "SELECT reused_from_scan_id FROM scans WHERE id = ?",
+                (scan_id,)).fetchone()
+            if row and row[0] is not None:
+                effective_scan_id = row[0]
         rows = conn.execute(
             f"SELECT {', '.join(selected)} FROM findings WHERE scan_id = ?",
-            (scan_id,)).fetchall()
+            (effective_scan_id,)).fetchall()
         return [dict(zip(selected, row)) for row in rows]
     finally:
         conn.close()

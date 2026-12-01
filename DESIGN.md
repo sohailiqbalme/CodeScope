@@ -481,8 +481,11 @@ and total seconds; the API job status carries `"performance_path"`
 `{scan_id, source, started_at, finished_at, total_duration_ms,
 peak_rss_kib, totals: {files, bytes, findings}, cache: {hits,
 misses, note}, fingerprints: {files, bytes}, stages: [...]}`.
-`cache` is 0 / 0 today — no cache exists yet; the counters are the
-readout a later cache phase will move. A failed or cancelled scan
+`cache` is wired to the real counters since Phase 4 (2026-12-02):
+a cold scan reports genuine misses (one per file), a warm scan
+reports hits — the same ``{hits, misses, note}`` keys, the note now
+says what the counts cover (file cache + registry cache + reused /
+freshly analyzed counts). A failed or cancelled scan
 still writes a partial report (stages completed so far). Passing
 your own profiler to `scan()` (or to `run_all` / `build` /
 `check_dependencies` / `run_all` / `discover_files` individually)
@@ -602,9 +605,15 @@ JSON-serialisable, no ASTs:
 `rebuild_derived()` at the end); `purge_file(rel, rebuild=True)`
 drops a deleted / renamed file and its derived index entries —
 in-memory handling only, the persistent handling comes with the
-cache phase. `rebuild_derived()` recomputes every derived set and
+cache phase (see "Persistent cache + incremental rescan").
+`rebuild_derived()` recomputes every derived set and
 index from the per-file data (including `imported_original_names`,
-derived from the import records).
+derived from the import records, plus — Phase 4 — the config keys,
+DB tables and package imports from their per-file maps, and Python
+`is_local` from the finished file list). The record shape gained
+lossless extras in Phase 4 (``package_imports``, ``config_keys``,
+``db_tables``, ``js_fallback``) — see the cache section; records
+written before that load fine (missing keys read as empty).
 
 **Rule isolation (the accuracy bug this phase fixed).** Before this
 phase the rules ran in one unguarded block in `scanner.scan`, so
@@ -634,6 +643,164 @@ incomplete checks as a warning — a registry being offline never
 blocks a scan. Behaviour is unchanged: a Future Error fires only
 when a package is deprecated AND actually used.
 
+## Persistent cache + incremental rescan (speed programme, Phases 4/11/8, 2026-12-02)
+
+`codescope/cache.py` — the cache lives in the existing scan SQLite
+DB (``store.py``: ``cache_meta``, ``file_cache``, ``project_cache``,
+``registry_cache``, all ``CREATE TABLE IF NOT EXISTS`` + a
+``cache_schema_version`` = 1 record; old databases are migrated by
+``init_db`` / ``ensure_cache_tables`` without losing scan history).
+It survives restarts: SQLite, not memory.
+
+**Project identity.** ``project_id_for_source``: GitHub URL as
+written; local directory = resolved absolute path; ZIP = content
+hash of its entries (names + CRC32s + sizes — timestamps ignored,
+so re-zipping the same content keeps the identity). Two different
+projects never share entries; a re-scan of the same project hits.
+``rescan`` inherits the previous scan's project identity from
+``project_cache``, so a re-scan hits even when the original scan
+came from a ZIP.
+
+**Per-file cache (``file_cache``).** Key
+``(project_id, rel, content_hash, config_fp, versions_fp)``; value
+is the compact per-file symbol record (``SymbolTable.file_record``)
+plus that file's own-rule findings (SYNTAX + B1–B6). A hit means the
+file is NOT re-read or re-parsed. ``config_fp`` hashes the banned /
+deprecated lists, tool versions and cache version;
+``versions_fp`` hashes the parser / analyzer / rule / normalizer /
+tool module sources, tool versions, the vulnerability-DB fingerprint
+(``~/.cache/trivy/db`` + ``~/.cache/osv-scanner`` listing) and the
+cache version — ANY code, config, tool or DB change is a miss, never
+a stale hit. Cap ``FILE_CACHE_MAX_ENTRIES`` = 200,000 per project,
+LRU eviction (``last_used``).
+
+**What is NEVER cached.** Cross-file rules (R1–R10, B4) always
+re-run project-wide (cheap after Phase 3, and their inputs change
+whenever any file changes). External tools always re-run on a changed
+project — a tool finding for one file can depend on another file
+(jscpd duplication, Semgrep taint), so per-file tool caching is not
+sound. The long R3 finding messages are never stored in the
+per-file cache (they are cross-file findings; on synth-huge they
+total 1.74 GB). Only a byte-identical whole project reuses tool
+findings, via the whole-scan entry below.
+
+**Whole-scan reuse (``project_cache``).** The fingerprint covers
+EVERY non-excluded file in the working copy (``fingerprint_project``)
+— not just the rule-run list, because the tools read docs, lockfiles
+and workflow YAML too — plus config / versions. On a hit the new scan
+row points at the old scan via ``scans.reused_from_scan_id`` and
+``store.get_scan`` / ``fixer._load_scan_findings`` follow the
+pointer: finding rows are NEVER copied (a copy would duplicate the
+1.74 GB of R3 messages per warm scan on synth-huge). The scanner's
+own outputs (``perf-scan-*.json``, the scan DB itself when it lives
+inside the project) are excluded from the fingerprint and from the
+rule-run lists, or a previous scan's own report would invalidate
+every re-scan.
+
+**Result states.** Every scan result carries ``cache`` (hits,
+misses, registry hits/misses, hit rate, analyzed, reused, deleted,
+affected_files, project_id, warm_reuse, warm_reuse_scan_id) and
+``file_states`` mapping each file to ``freshly_analyzed`` /
+``reused_from_cache`` / ``partially_revalidated`` (record reused,
+cross-file findings recomputed — every reused file on a changed
+project) / ``skipped`` / ``failed``. The profiler's ``cache``
+counters are wired to the same numbers (same report schema — the
+``cache: {hits, misses, note}`` keys are unchanged; the note now
+says what the counts cover). The API job status carries the
+``cache`` summary (null until the scan finishes).
+
+**Incremental rescan (Phase 11).** ``scanner.rescan(db_path,
+previous_scan_id, work_dir, use_cache=True)`` — the CLI
+(``codescope rescan [--full]``) and ``POST
+/api/scans/{job_id}/rescan`` both use it; the working copy is
+scanned directly (the old ZIP round-trip changed the project
+identity on every rescan and is gone). Changed/new files are
+re-analysed; unchanged files load their cached records
+(``load_file_record`` + one ``rebuild_derived``); deleted/renamed
+files are purged from the table and the cache; the affected set
+(importers via ``reverse_imports`` + callers via ``name_callers``
+of anything a changed file defines) is reported, never used to
+narrow anything — the cross-file rules and the tools re-run
+project-wide regardless. The result is diffed against the previous
+scan with ``fixer.rescan_compare`` (Resolved vs Unresolved).
+``--full`` / ``use_cache=False`` forces a full re-analysis (still
+refreshing the cache) — the fallback when incremental validation is
+not sound. Ground-truth invariant: incremental findings must match
+a clean full scan under identical config / tool versions / rulesets
+/ vuln-DB snapshots (proven by the parity tests in
+``tests/test_cache.py`` and the synth benchmarks, not asserted).
+
+**Lossless records (Phase 4 fix in ``symbol_table.py``).** The
+Phase 6 records were lossy: a table rebuilt from them lost R9's
+``package_imports`` and R7/R8's ``config_keys`` / ``db_tables`` /
+``has_config`` / ``has_schema``. ``file_record`` now also carries
+``package_imports`` (this file's lines per package),
+``config_keys``, ``db_tables`` and ``js_fallback``; the table keeps
+the per-file maps (``config_keys_by_file``, ``db_tables_by_file``,
+``package_imports_by_file``) and ``rebuild_derived`` unions them.
+``rebuild_derived`` also recomputes Python ``is_local`` from the
+FINISHED file list: a partial build sees only changed files, so an
+import of an unchanged file wrongly read as non-local (which broke
+R3's wrapper check on the incremental path — found by the parity
+tests). JS ``is_local`` is path-based and untouched.
+
+**Cache write performance (two traps found by benchmarking).**
+(1) ``Cache.store_file`` / ``lookup_file`` committed after EVERY
+file: one fsync per file cost 178 s for 3,033 files on synth-big —
+the cache_store stage was slower than the scan it sped up. Bulk
+callers now pass ``commit=False`` and call ``flush()`` once at the
+end (one commit + one eviction check); single callers keep the
+default per-call commit. (2) ``file_record`` scanned the whole
+table once per file (every function's defs, every config / SQL /
+API use, every package) — O(n²), 143.6 s of the huge cold scan's
+cache_store stage — and ``purge_file`` did the same per loaded
+record, which made a huge 1-file rescan (211.6 s) slower than a
+clean full scan (173.3 s). The table now keeps per-file indexes
+(``functions_by_file``, ``config_uses_by_file``,
+``sql_uses_by_file``, ``api_uses_by_file``), rebuilt by
+``rebuild_derived`` from the flat lists (the flats stay canonical;
+the indexes are derived), so ``file_record`` and ``purge_file``
+are O(file). ``tests/test_cache.py::test_file_record_matches_brute_force``
+pins the indexed record byte-identical to a brute-force
+recomputation. A code change mid-benchmark proved the versions
+fingerprint works: editing ``symbol_table.py`` between two huge
+scans invalidated the whole cache on the next scan (parity still
+exact, just slower) — that is the intended behaviour, not a bug.
+
+**Dependency & network caching (Phase 8, ``future.py``).**
+``lookup_registries_parallel`` dedupes identical
+``(ecosystem, package)`` lookups within a stage (same package in
+several manifests is fetched once); the persistent TTL cache
+(``registry_cache``, key ``(ecosystem, package, version)``,
+``REGISTRY_CACHE_TTL_SECONDS`` = 24 h, cap 10,000 entries) is
+consulted first and stores successful lookups only (a failed lookup
+is never cached — an offline registry must not poison later scans);
+expired entries are deleted on read. A manifest change purges the
+cached registry answers of dependencies no longer listed
+(``check_dependencies`` compares the project's dependency set with
+the stored one). The endoflife.date lookup goes through the same
+TTL cache (ecosystem ``"eol"``). HTTP uses a per-thread pooled
+``HTTPSConnection`` per host with bounded retries (``REGISTRY_MAX_RETRIES``
+= 3, exponential backoff ``REGISTRY_RETRY_BACKOFF_SECONDS`` = 1.0)
+and honours the egress proxy: the connection opens TO the proxy and
+``set_tunnel`` names the registry host (reversing them connects
+straight to the registry, which this sandbox blocks — caught live,
+see the proxy test in ``tests/test_cache.py``). Per-registry caps (4)
+and the 8-worker pool and the 180 s stage budget are unchanged; an
+offline registry still degrades gracefully (incomplete checks
+reported as a warning, never blocking).
+
+**Still slow / not done (honest).** The external tools are the floor
+for any changed project (Semgrep alone is ~74 s on synth-big, ~141 s
+on synth-huge) — partial scans save the parse + own-rules time only.
+Peak RSS is UNCHANGED by the cache (560 MiB big, 2,610 MiB huge):
+the parse context still holds every AST + text until the rules
+finish, and the R3 messages still total 1.74 GB on huge — the
+streaming / SQLite-findings fix belongs to the later worker phases.
+``scan_usage`` still re-reads every source file on every scan
+(4.7 s on huge). The registry stage's first cold lookup is still
+network-bound (subsequent scans hit the TTL cache).
+
 ## HTTP API (codescope/server.py, `python -m codescope serve`)
 
 Base: `http://127.0.0.1:8000`. Every error, every endpoint, has the
@@ -657,7 +824,9 @@ shape `{"error": "<code>", "detail": "<plain words>",
   source_type, status (queued|running|done|failed|cancelled|
   cancelling), stage, stages (all 8 names, in order), stage_index,
   files_scanned, files_total, findings_so_far, elapsed_seconds,
-  warnings[], error (null or {error, detail, what_to_do})}`.
+  warnings[], error (null or {error, detail, what_to_do}), cache
+  (null until the scan finishes, then the Phase 4 cache summary:
+  hits, misses, hit rate, analyzed, reused, warm_reuse)}`.
 - `GET /api/scans/{job_id}/results` — only when done (else 409).
   Full results loaded from the SQLite store (store.get_scan), so they
   survive a server restart: `{job_id, scan_id, source, source_type,
@@ -673,12 +842,15 @@ shape `{"error": "<code>", "detail": "<plain words>",
   out of range -> 404, no safe fix -> `{applied: false, reason:
   "This finding has no safe automatic fix..."}`, no working copy
   -> 409.
-- `POST /api/scans/{job_id}/rescan` — zips the working copy, runs
-  scanner.scan into a fresh temp work root, compares with
-  fixer.rescan_compare. Returns `{before_scan_id, after_scan_id,
-  resolved, remaining, resolved_findings, remaining_findings}` and
-  the job's scan_id moves to the re-scan, so a second apply/rescan
-  still works. No working copy -> 409.
+- `POST /api/scans/{job_id}/rescan` — scans the working copy
+  directly with the incremental path (Phase 11:
+  ``scanner.rescan`` — changed files re-analysed, unchanged files
+  reused from cache, cross-file rules + tools re-run project-wide;
+  no ZIP round-trip) and compares with fixer.rescan_compare.
+  Returns `{before_scan_id, after_scan_id, resolved, remaining,
+  resolved_findings, remaining_findings, cache}` and the job's
+  scan_id moves to the re-scan, so a second apply/rescan still
+  works. No working copy -> 409.
 - `POST /api/scans/{job_id}/cancel` — sets the cancel flag; status
   becomes "cancelling", then "cancelled" once the scan thread
   notices. Done/failed/cancelled jobs -> 409.
@@ -717,6 +889,10 @@ DEPRECATED_PACKAGES = {"moment": "date-fns", "request": "node-fetch / axios",
   "node-sass": "sass", "nose": "pytest", "pycrypto": "pycryptodome",
   "collections.Mapping": "collections.abc.Mapping"}
 TOOL_TIMEOUT = 300, NETWORK_TIMEOUT = 10, MAX_ZIP_MB = 200, MAX_FILES = 5000.
+REGISTRY_STAGE_BUDGET_SECONDS = 180 (overall registry stage budget),
+REGISTRY_CACHE_TTL_SECONDS = 86400 (24 h), REGISTRY_MAX_RETRIES = 3,
+REGISTRY_RETRY_BACKOFF_SECONDS = 1.0, FILE_CACHE_MAX_ENTRIES = 200000,
+REGISTRY_CACHE_MAX_ENTRIES = 10000.
 Pinned tool versions (setup agent records actual installed versions in README):
 semgrep, ruff, biome, lizard, jscpd, osv-scanner, trivy, gitleaks — record in
 `codescope/config.py` TOOL_VERSIONS after install; if a tool cannot install,
