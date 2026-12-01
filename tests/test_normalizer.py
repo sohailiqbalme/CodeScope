@@ -39,3 +39,106 @@ def test_ruff_json_parses(tmp_path):
 def test_lizard_bad_input_returns_empty(tmp_path):
     """Lizard's CSV parser returns [] on garbage instead of raising."""
     assert normalizer.normalize("lizard", "not,a,valid,row\n", tmp_path) == []
+
+
+# --- Regression tests for the 2026-12-01 over-flagging fixes ---
+
+
+def _biome_raw(path: str, category: str, severity: str, line: int) -> str:
+    """One Biome diagnostic in the real 2.6.9 --reporter=json shape."""
+    return json.dumps({"diagnostics": [{
+        "severity": severity,
+        "message": f"{category} finding",
+        "category": category,
+        "location": {
+            "path": path,
+            "start": {"line": line, "column": 1},
+            "end": {"line": line, "column": 2},
+        },
+    }]})
+
+
+def test_biome_format_on_docs_dropped(tmp_path):
+    """Biome: a formatting finding on README/docs/svg/yaml is noise —
+    it is dropped, not reported."""
+    for doc in ("README.md", "docs/guide.md", "logo.svg", "config.yml", "page.html"):
+        findings = normalizer.normalize(
+            "biome", _biome_raw(str(tmp_path / doc), "format", "error", 1), tmp_path)
+        assert findings == [], f"Biome format on {doc} was not dropped"
+
+
+def test_biome_format_on_js_downgraded_to_low(tmp_path):
+    """Biome: a formatting finding on a real code file is kept but
+    downgraded to Low — formatting is not a Critical code error."""
+    findings = normalizer.normalize(
+        "biome", _biome_raw(str(tmp_path / "app.js"), "format", "error", 5), tmp_path)
+    assert len(findings) == 1
+    assert findings[0].severity == "Low"
+    assert findings[0].file == "app.js"
+    assert findings[0].line == 5
+
+
+def test_biome_real_lint_on_js_kept(tmp_path):
+    """Biome: a real lint finding on a code file is kept as reported —
+    the docs/format filter must not hide real lint."""
+    findings = normalizer.normalize(
+        "biome",
+        _biome_raw(str(tmp_path / "app.ts"), "lint/suspicious/noExplicitAny", "warning", 9),
+        tmp_path,
+    )
+    assert len(findings) == 1
+    assert findings[0].rule_id == "lint/suspicious/noExplicitAny"
+    assert findings[0].severity == "Medium"
+    assert findings[0].file == "app.ts"
+
+
+def _jscpd_raw(first: str, second: str, lines: int = 10) -> str:
+    """One jscpd duplicate in the real JSON shape."""
+    return json.dumps({"duplicates": [{
+        "firstFile": {"name": first, "start": 1},
+        "secondFile": {"name": second, "start": 5},
+        "lines": lines,
+        "tokens": 50,
+    }]})
+
+
+def test_jscpd_test_file_duplicate_dropped(tmp_path):
+    """jscpd: duplication between test files is normal setup code —
+    it is dropped."""
+    findings = normalizer.normalize(
+        "jscpd",
+        _jscpd_raw(str(tmp_path / "tests/test_a.py"), str(tmp_path / "tests/test_b.py")),
+        tmp_path,
+    )
+    assert findings == []
+
+
+def test_jscpd_docs_duplicate_dropped(tmp_path):
+    """jscpd: duplication in .po translation files and docs is not a
+    code problem — it is dropped."""
+    findings = normalizer.normalize(
+        "jscpd",
+        _jscpd_raw(str(tmp_path / "docs/a.po"), str(tmp_path / "docs/b.po")),
+        tmp_path,
+    )
+    assert findings == []
+    findings = normalizer.normalize(
+        "jscpd",
+        _jscpd_raw(str(tmp_path / "docs/a.md"), str(tmp_path / "docs/b.md")),
+        tmp_path,
+    )
+    assert findings == []
+
+
+def test_jscpd_src_duplicate_kept(tmp_path):
+    """jscpd: duplication between two real source files is still
+    reported — the filter must not hide real duplication."""
+    findings = normalizer.normalize(
+        "jscpd",
+        _jscpd_raw(str(tmp_path / "src/a.py"), str(tmp_path / "src/b.py"), lines=12),
+        tmp_path,
+    )
+    assert len(findings) == 1
+    assert findings[0].rule_id == "jscpd-duplicate"
+    assert findings[0].file == "src/a.py"
+    assert "src/b.py" in findings[0].message

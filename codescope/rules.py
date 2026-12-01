@@ -139,9 +139,17 @@ def _defined_names(table: SymbolTable) -> set[str]:
 
 
 def _imported_names(table: SymbolTable, file: str) -> set[str]:
-    """Names brought into *file* by its import statements."""
+    """Names brought into *file* by its import statements.
+
+    Both the module's top level (``import os`` brings in ``os``) and
+    the individual binding names (``from x import helper`` and
+    ``import {helper} from 'x'`` bring in ``helper``). The binding
+    names matter: without them every imported helper looked like an
+    undefined function (R1) or dead code (R5).
+    """
     names: set[str] = set()
     for imp in table.imports.get(file, []):
+        names.update(imp.names)
         if "." in imp.module:
             names.add(imp.module.split(".")[-1])
         elif imp.module:
@@ -231,22 +239,107 @@ def rule_r2_wrong_arg_count(table: SymbolTable) -> list[Finding]:
     return findings
 
 
-def rule_r3_duplicate_definition(table: SymbolTable) -> list[Finding]:
-    """R3: the same function is defined in two or more files."""
-    findings: list[Finding] = []
-    for name, defs in sorted(table.functions.items()):
-        files = sorted({d.file for d in defs})
-        if len(files) < 2:
+def _js_local_target(importer_file: str, module: str,
+                     files: list[str]) -> str | None:
+    """Resolve a JS/TS relative import to the file it points at, or None."""
+    if not module.startswith("."):
+        return None
+    base = Path(importer_file).parent
+    stem = (base / module).as_posix()
+    file_set = set(files)
+    for cand in (
+        stem,  # module already has an extension, e.g. './utils.js'
+        f"{stem}.js", f"{stem}.jsx", f"{stem}.ts", f"{stem}.tsx",
+        f"{stem}/index.js", f"{stem}/index.ts",
+        f"{stem}.d.ts",
+    ):
+        if cand in file_set:
+            return cand
+    return None
+
+
+def _import_components(table: SymbolTable, files: list[str]) -> dict[str, int]:
+    """Connected components of the project's local-import graph.
+
+    Two files are in the same component when one imports the other
+    (directly or through other project files). Files that never import
+    each other — separate example programs, separate test files — are
+    in different components, so a name defined in both cannot collide.
+    Returns {file: component_id}.
+    """
+    file_set = set(files)
+    neighbours: dict[str, set[str]] = {f: set() for f in files}
+    for file in files:
+        for imp in table.imports.get(file, []):
+            target = None
+            if _is_python(file):
+                if imp.is_local:
+                    target = _resolve_local_import(file, imp, table, files)
+            elif _is_js(file):
+                target = _js_local_target(file, imp.module, files)
+            if target is not None and target in file_set and target != file:
+                neighbours[file].add(target)
+                neighbours[target].add(file)
+    component: dict[str, int] = {}
+    next_id = 0
+    for start in files:
+        if start in component:
             continue
-        ordered = sorted(defs, key=lambda d: (d.file, d.line))
-        for extra in ordered[1:]:
-            findings.append(_finding(
-                "R3", "warning", "Medium", extra.file, extra.line,
-                f"Function '{name}' is defined in more than one file: "
-                f"{', '.join(files)}. One definition hides the other.",
-                fix=f"Keep one definition of '{name}' and import it "
-                    f"where it is needed.",
-            ))
+        stack = [start]
+        component[start] = next_id
+        while stack:
+            node = stack.pop()
+            for other in neighbours.get(node, ()):
+                if other not in component:
+                    component[other] = next_id
+                    stack.append(other)
+        next_id += 1
+    return component
+
+
+def rule_r3_duplicate_definition(table: SymbolTable) -> list[Finding]:
+    """R3: the same top-level function is defined twice where the two
+    definitions can actually collide.
+
+    A name repeated in different files is normal, not an error, when
+    the files never import each other (separate example programs,
+    separate test files) — and a method named ``__init__`` or ``close``
+    in one class is a different function from the same name in another
+    class. So R3 only fires when:
+    - the definitions are top-level (not methods inside a class), and
+      not dunder names, and
+    - at least two of the defining files are in the same connected
+      component of the local-import graph (one imports the other, or
+      both are imported by the same file), so one definition can
+      actually hide the other.
+    """
+    findings: list[Finding] = []
+    files = list(table.files)
+    component = _import_components(table, files)
+    for name, defs in sorted(table.functions.items()):
+        if name.startswith("__") and name.endswith("__"):
+            continue
+        top_level = [d for d in defs if not d.is_method and not d.is_nested]
+        if len(top_level) < 2:
+            continue
+        by_component: dict[int, list] = {}
+        for funcdef in top_level:
+            by_component.setdefault(
+                component.get(funcdef.file, -1), []).append(funcdef)
+        for comp_files in by_component.values():
+            if len({d.file for d in comp_files}) < 2:
+                continue
+            ordered = sorted(comp_files, key=lambda d: (d.file, d.line))
+            files_involved = sorted({d.file for d in ordered})
+            for extra in ordered[1:]:
+                findings.append(_finding(
+                    "R3", "warning", "Medium", extra.file, extra.line,
+                    f"Function '{name}' is defined in more than one file "
+                    f"that import each other: {', '.join(files_involved)}. "
+                    f"One definition hides the other.",
+                    fix=f"Keep one definition of '{name}' and import it "
+                        f"where it is needed.",
+                ))
     return findings
 
 
@@ -331,17 +424,29 @@ def rule_r4_circular_import(table: SymbolTable) -> list[Finding]:
 
 
 def rule_r5_dead_function(table: SymbolTable) -> list[Finding]:
-    """R5: a function defined in the project is never called anywhere.
+    """R5: a top-level function defined in the project is never called
+    anywhere — and is not part of the project's public surface.
 
-    Entry-point names (main, setup, ...), dunder names, test functions,
-    functions with decorators (framework entry points) and exported
-    JavaScript functions are skipped. A call counts whether it is bare
-    (``name(...)``) or a method call (``obj.name(...)``).
+    Only top-level functions are checked: a method belongs to its
+    class, and its callers may be outside the project. A function is
+    NOT dead when it is:
+    - decorated (framework / CLI entry points such as @click.command),
+    - imported by name from another file of the project (public API),
+    - listed in a module-level ``__all__``,
+    - an entry-point name (main, setup, ...), a test function, a
+      dunder name, or exported from a JS/TS module,
+    - defined in a test file.
+    A call counts whether it is bare (``name(...)``) or a method call
+    (``obj.name(...)``).
     """
     called: set[str] = set()
     for sites in table.calls.values():
         for site in sites:
             called.add(site.name)
+    imported_anywhere: set[str] = set()
+    for imports in table.imports.values():
+        for imp in imports:
+            imported_anywhere.update(imp.names)
     findings: list[Finding] = []
     for name, defs in sorted(table.functions.items()):
         if name in called:
@@ -352,7 +457,13 @@ def rule_r5_dead_function(table: SymbolTable) -> list[Finding]:
             continue
         if name in table.exported_functions:
             continue
+        if name in imported_anywhere:
+            continue
+        if name in table.dunder_all:
+            continue
         for funcdef in defs:
+            if funcdef.is_method or funcdef.is_nested or funcdef.decorated:
+                continue
             if Path(funcdef.file).name.startswith("test_") or funcdef.file.endswith("_test.py"):
                 continue
             findings.append(_finding(
@@ -800,19 +911,31 @@ def rule_b1_b2_b3_b5_b6(root: Path, files: list[str],
 def rule_b4_missing_import(table: SymbolTable) -> list[Finding]:
     """B4: an imported local file does not exist in the project.
 
-    Stdlib modules, modules installed in this environment and files that
-    exist in the project are fine. Relative imports are resolved against
-    the importing file's folder.
+    Only unconditional top-level imports are checked. An import is
+    NOT flagged when it is guarded — inside ``try`` / ``except``,
+    inside an ``if`` (``if TYPE_CHECKING:``, version checks, server
+    choice), or inside a function or method body (lazy import, e.g.
+    a server adapter that is only loaded when that server is chosen).
+    Stdlib modules, modules installed in this environment, files that
+    exist in the project, and modules whose dotted path matches a
+    project file by suffix (``complex.cli`` -> ``.../complex/cli.py``)
+    are fine. Relative imports are resolved against the importing
+    file's folder.
     """
     findings: list[Finding] = []
     stdlib = set(getattr(sys, "stdlib_module_names", set()))
+    file_set = set(table.files)
     for file, imports in table.imports.items():
         if not _is_python(file):
             continue
         for imp in imports:
-            if imp.is_local:
+            if imp.guarded:
                 continue
             if imp.module.startswith("."):
+                # Relative imports are marked is_local whether or not
+                # they resolve, so they must be checked before the
+                # is_local skip below (otherwise a bad relative import
+                # could never be flagged).
                 target = _resolve_local_import(file, imp, table, table.files)
                 if target is None:
                     findings.append(_finding(
@@ -822,10 +945,25 @@ def rule_b4_missing_import(table: SymbolTable) -> list[Finding]:
                         fix="Fix the relative import path.",
                     ))
                 continue
+            if imp.is_local:
+                continue
             if not imp.module:
                 continue
             top = imp.module.split(".")[0]
             if top in stdlib:
+                continue
+            # A dotted path that matches a project file by suffix is a
+            # package import that works when its parent is on sys.path:
+            # 'complex.cli' -> 'examples/complex/complex/cli.py',
+            # 'testserver.server' -> 'tests/testserver/server.py'.
+            stem = imp.module.replace(".", "/")
+            if any(
+                f == f"{stem}.py"
+                or f.endswith(f"/{stem}.py")
+                or f == f"{stem}/__init__.py"
+                or f.endswith(f"/{stem}/__init__.py")
+                for f in file_set
+            ):
                 continue
             try:
                 found = importlib.util.find_spec(top) is not None

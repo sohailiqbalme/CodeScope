@@ -214,6 +214,12 @@ def _parse_biome(data: dict, root: Path) -> list[Finding]:
     fields — the old parser read those, so every Biome finding came
     out with line 0 and the rule id as its message. The span fallback
     is kept only for older/other shapes.
+
+    Noise control (measured on 5 real projects, 2026-12-01): Biome
+    also lints documentation, so its findings on .md/.svg/.yaml/.yml/
+    .html files are dropped, and pure formatting findings ("format")
+    are downgraded to Low — formatting a README is not a Critical
+    code error. Real lint findings on code files are kept as reported.
     """
     findings: list[Finding] = []
     for diag in data.get("diagnostics") or []:
@@ -227,6 +233,9 @@ def _parse_biome(data: dict, root: Path) -> list[Finding]:
             path = loc["path"].get("file") or ""
         elif isinstance(loc.get("path"), str):
             path = loc["path"]
+        rel_path = _rel(path, root)
+        if Path(rel_path).suffix.lower() in {".md", ".svg", ".yaml", ".yml", ".html"}:
+            continue  # documentation / assets, not code
         start = loc.get("start") or {}
         if isinstance(start, dict):
             try:
@@ -249,10 +258,12 @@ def _parse_biome(data: dict, root: Path) -> list[Finding]:
             except (TypeError, ValueError, IndexError):
                 line = 0
         severity = map_severity(diag.get("severity"))
+        if rule_id == "format":
+            severity = "Low"  # formatting is not a Critical code error
         findings.append(Finding(
             tool="biome", rule_id=rule_id,
             category="error" if severity in ("Critical", "High") else "warning",
-            severity=severity, file=_rel(path, root), line=line, col=col,
+            severity=severity, file=rel_path, line=line, col=col,
             message=diag.get("message") or diag.get("description") or rule_id,
             fix="Run `biome check --write` to apply safe fixes.",
             safe_fix=False,
@@ -345,19 +356,60 @@ def _parse_lizard(raw_stdout: str, root: Path) -> list[Finding]:
     return _parse_lizard_csv(text, root)
 
 
+# Duplication is only meaningful between code files. jscpd scans
+# everything — translation files (.po), docs (.md/.rst) and test files
+# produced 927 of bottle's 1,676 findings, drowning the real errors.
+_CODE_EXTENSIONS = {
+    ".py", ".js", ".jsx", ".ts", ".tsx", ".java", ".go", ".c", ".h",
+    ".cpp", ".cc", ".cs", ".rb", ".php", ".swift", ".kt", ".scala", ".rs",
+}
+
+
+def _is_test_file(rel_path: str) -> bool:
+    """True for test files: test_*.py, *_test.py, *.test.js, test/ dirs."""
+    parts = Path(rel_path).parts
+    if any(part in {"test", "tests", "spec", "__tests__"} for part in parts):
+        return True
+    name = Path(rel_path).name
+    return (
+        name.startswith("test_")
+        or name.endswith("_test.py")
+        or ".test." in name
+        or ".spec." in name
+    )
+
+
 def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
+    """Parse jscpd duplicates, keeping only code-to-code duplication.
+
+    A duplicate is kept only when BOTH files are code files and
+    neither is a test file: duplicated test setup and duplicated
+    documentation are normal, and duplicated translation strings
+    (.po files) are not a code problem at all. The runner keeps
+    --min-tokens 20 (the default 50 hides small-project duplication
+    entirely); the normalizer filter is what stops the flood.
+    """
     findings: list[Finding] = []
     for dup in data.get("duplicates") or []:
         first = dup.get("firstFile") or {}
         second = dup.get("secondFile") or {}
+        first_rel = _rel(first.get("name"), root)
+        second_rel = _rel(second.get("name"), root)
+        if (
+            Path(first_rel).suffix.lower() not in _CODE_EXTENSIONS
+            or Path(second_rel).suffix.lower() not in _CODE_EXTENSIONS
+            or _is_test_file(first_rel)
+            or _is_test_file(second_rel)
+        ):
+            continue
         lines = dup.get("lines")
         findings.append(Finding(
             tool="jscpd", rule_id="jscpd-duplicate", category="duplication",
             severity="Medium",
-            file=_rel(first.get("name"), root),
+            file=first_rel,
             line=int(first.get("start") or 0), col=0,
             message=f"Duplicated code ({lines} lines) also appears in "
-                    f"{_rel(second.get('name'), root)}"
+                    f"{second_rel}"
                     + (f" (line {second.get('start')})" if second.get("start") else "")
                     + ".",
             fix="Extract the duplicated block into a shared function.",

@@ -41,6 +41,13 @@ class FunctionDef:
     # calls) construction from DESIGN.md still works):
     has_varargs: bool = False  # True if the def takes *args or **kwargs
     min_args: int = 0  # number of required positional parameters
+    # Extra shape info for the cross-file rules (all defaulted):
+    is_method: bool = False  # True if defined inside a class body
+    # True if defined inside another function. A nested function is an
+    # implementation detail of its enclosing function: it can never
+    # collide across files (R3) and is not project-level dead code (R5).
+    is_nested: bool = False
+    decorated: bool = False  # True if the def has any decorator
 
 
 @dataclass
@@ -51,6 +58,9 @@ class Import:
     file: str  # file that contains the import, relative POSIX path
     line: int
     is_local: bool = False  # True if it imports another file of this project
+    # Extra shape info (defaulted):
+    guarded: bool = False  # True if inside try/if/function (optional import)
+    names: list[str] = field(default_factory=list)  # binding names it brings in
 
 
 @dataclass
@@ -113,6 +123,7 @@ class SymbolTable:
     has_schema: bool = False  # True when a *.sql / migration file exists
     files: list[str] = field(default_factory=list)  # relative POSIX paths
     js_fallback_files: list[str] = field(default_factory=list)
+    dunder_all: set[str] = field(default_factory=set)  # names in __all__
 
 
 # ---------------------------------------------------------------------------
@@ -195,6 +206,14 @@ class _PythonCollector(ast.NodeVisitor):
         self.file = file
         self._function_stack: list[FunctionDef] = []
         self._defined: set[str] = set()
+        self._class_depth = 0  # >0 while visiting inside a class body
+        # >0 while visiting inside a function body, a class body, an
+        # `if` branch or a `try` block: imports there are conditional /
+        # lazy (optional), not unconditional top-level imports.
+        self._guard_depth = 0
+
+    def _is_guarded(self) -> bool:
+        return self._guard_depth > 0
 
     # -- bookkeeping ------------------------------------------------------
     def _define(self, name: str):
@@ -245,6 +264,9 @@ class _PythonCollector(ast.NodeVisitor):
             calls=[],
             has_varargs=has_varargs,
             min_args=required_positional,
+            is_method=self._class_depth > 0,
+            is_nested=bool(self._function_stack),
+            decorated=bool(node.decorator_list),
         )
         self.table.functions.setdefault(node.name, []).append(funcdef)
         for decorator in node.decorator_list:
@@ -257,8 +279,12 @@ class _PythonCollector(ast.NodeVisitor):
         if node.returns is not None:
             self.visit(node.returns)
         self._function_stack.append(funcdef)
-        for stmt in node.body:
-            self.visit(stmt)
+        self._guard_depth += 1
+        try:
+            for stmt in node.body:
+                self.visit(stmt)
+        finally:
+            self._guard_depth -= 1
         self._function_stack.pop()
 
     visit_AsyncFunctionDef = visit_FunctionDef
@@ -269,8 +295,41 @@ class _PythonCollector(ast.NodeVisitor):
             self.visit(decorator)
         for base in node.bases:
             self.visit(base)
-        for stmt in node.body:
-            self.visit(stmt)
+        self._class_depth += 1
+        self._guard_depth += 1
+        try:
+            for stmt in node.body:
+                self.visit(stmt)
+        finally:
+            self._guard_depth -= 1
+            self._class_depth -= 1
+
+    def visit_If(self, node: ast.If):
+        self.visit(node.test)
+        self._guard_depth += 1
+        try:
+            for stmt in node.body:
+                self.visit(stmt)
+            for stmt in node.orelse:
+                self.visit(stmt)
+        finally:
+            self._guard_depth -= 1
+
+    def visit_Try(self, node: ast.Try):
+        self._guard_depth += 1
+        try:
+            for stmt in node.body:
+                self.visit(stmt)
+            for handler in node.handlers:
+                self.visit(handler)
+            for stmt in node.orelse:
+                self.visit(stmt)
+            for stmt in node.finalbody:
+                self.visit(stmt)
+        finally:
+            self._guard_depth -= 1
+
+    visit_TryStar = visit_Try
 
     def visit_Lambda(self, node: ast.Lambda):
         for arg in node.args.args + node.args.kwonlyargs:
@@ -283,7 +342,9 @@ class _PythonCollector(ast.NodeVisitor):
             bound = alias.asname or alias.name.split(".")[0]
             self._define(bound)
             self.table.imports.setdefault(self.file, []).append(
-                Import(module=alias.name, file=self.file, line=node.lineno)
+                Import(module=alias.name, file=self.file, line=node.lineno,
+                       guarded=self._is_guarded(),
+                       names=[alias.asname or alias.name.split(".")[0]])
             )
             top = alias.name.split(".")[0]
             self.table.package_imports.setdefault(top, []).append(
@@ -292,10 +353,16 @@ class _PythonCollector(ast.NodeVisitor):
 
     def visit_ImportFrom(self, node: ast.ImportFrom):
         module = node.module or ""
+        names: list[str] = []
         for alias in node.names:
-            self._define(alias.asname or alias.name)
+            if alias.name == "*":
+                continue
+            bound = alias.asname or alias.name
+            self._define(bound)
+            names.append(bound)
         self.table.imports.setdefault(self.file, []).append(
-            Import(module=module, file=self.file, line=node.lineno)
+            Import(module=module, file=self.file, line=node.lineno,
+                   guarded=self._is_guarded(), names=names)
         )
         if module:
             top = module.split(".")[0]
@@ -306,6 +373,17 @@ class _PythonCollector(ast.NodeVisitor):
     # -- assignments / other bindings --------------------------------------
     def visit_Assign(self, node: ast.Assign):
         self.visit(node.value)
+        # Module-level `__all__ = ["name", ...]` lists the public API.
+        if not self._function_stack and self._class_depth == 0:
+            for target in node.targets:
+                if (
+                    isinstance(target, ast.Name)
+                    and target.id == "__all__"
+                    and isinstance(node.value, (ast.List, ast.Tuple))
+                ):
+                    for elt in node.value.elts:
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                            self.table.dunder_all.add(elt.value)
         for target in node.targets:
             for name in _target_names(target):
                 self._define(name)
@@ -423,6 +501,7 @@ _JS_GLOBALS = {
     "RegExp", "Error", "parseInt", "parseFloat", "isNaN", "isFinite",
     "alert", "localStorage", "sessionStorage", "navigator", "location",
     "history", "globalThis", "__dirname", "__filename",
+    "structuredClone",
 }
 
 
@@ -438,8 +517,9 @@ def _collect_js_regex(table: SymbolTable, file: str, text: str):
     for match in re.finditer(r"\bfunction\s*\*?\s+([A-Za-z_$][\w$]*)\s*\(", text):
         name = match.group(1)
         line = text.count("\n", 0, match.start()) + 1
-        _add_js_function(table, file, name, line, text, match.end())
+        params = _add_js_function(table, file, name, line, text, match.end())
         defined.add(name)
+        defined.update(params)
     for match in re.finditer(
         r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?"
         r"(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>",
@@ -447,8 +527,9 @@ def _collect_js_regex(table: SymbolTable, file: str, text: str):
     ):
         name = match.group(1)
         line = text.count("\n", 0, match.start()) + 1
-        _add_js_function(table, file, name, line, text, match.end())
+        params = _add_js_function(table, file, name, line, text, match.end())
         defined.add(name)
+        defined.update(params)
     for match in re.finditer(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\b", text):
         defined.add(match.group(1))
     for match in re.finditer(r"\bexport\s+(?:default\s+)?function\s+([A-Za-z_$][\w$]*)", text):
@@ -487,6 +568,8 @@ def _collect_js_regex(table: SymbolTable, file: str, text: str):
                      arg_count=None, is_attribute=True)
         )
     _collect_js_imports_and_strings(table, file, text)
+    for imp in table.imports.get(file, []):
+        defined.update(imp.names)
     table.variables[file] = defined | _JS_GLOBALS
 
 
@@ -521,6 +604,40 @@ def _add_js_function(table, file, name, line, text, after_paren):
         FunctionDef(name=name, file=file, line=line, params=params,
                     calls=[], has_varargs=False, min_args=len(params))
     )
+    return params
+
+
+_JS_IMPORT_BINDINGS_RE = re.compile(
+    r"""import\s+(?:type\s+)?(?:([A-Za-z_$][\w$]*)\s*,?\s*)?"""
+    r"""(?:\*\s+as\s+([A-Za-z_$][\w$]*))?(?:\{([^}]*)\})?"""
+)
+
+
+def _js_import_binding_names(statement_text: str) -> list[str]:
+    """Binding names an import statement brings into scope.
+
+    ``import def, {a, b as c} from 'm'`` binds ``def``, ``a`` and ``c``.
+    Type-only imports (``import type ...``) bind type names, which are
+    also returned — calling one as a value is a separate problem.
+    """
+    match = _JS_IMPORT_BINDINGS_RE.search(statement_text)
+    if not match:
+        return []
+    names: list[str] = []
+    if match.group(1):
+        names.append(match.group(1))
+    if match.group(2):
+        names.append(match.group(2))
+    if match.group(3):
+        for part in match.group(3).split(","):
+            part = part.strip()
+            if not part:
+                continue
+            if " as " in part:
+                names.append(part.split(" as ", 1)[1].strip())
+            else:
+                names.append(part)
+    return names
 
 
 def _collect_js_imports_and_strings(table: SymbolTable, file: str, text: str):
@@ -528,7 +645,8 @@ def _collect_js_imports_and_strings(table: SymbolTable, file: str, text: str):
         r"""import\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]""", text
     ):
         _record_js_import(table, file, match.group(1),
-                          text.count("\n", 0, match.start()) + 1)
+                          text.count("\n", 0, match.start()) + 1,
+                          names=_js_import_binding_names(match.group(0)))
     for match in re.finditer(r"""require\(\s*['"]([^'"]+)['"]\s*\)""", text):
         _record_js_import(table, file, match.group(1),
                           text.count("\n", 0, match.start()) + 1)
@@ -538,10 +656,12 @@ def _collect_js_imports_and_strings(table: SymbolTable, file: str, text: str):
         _scan_string_for_sql_and_api(value, file, line, table)
 
 
-def _record_js_import(table: SymbolTable, file: str, module: str, line: int):
+def _record_js_import(table: SymbolTable, file: str, module: str, line: int,
+                      names: list[str] | None = None):
     is_local = module.startswith(".") or module.startswith("/")
     table.imports.setdefault(file, []).append(
-        Import(module=module, file=file, line=line, is_local=is_local)
+        Import(module=module, file=file, line=line, is_local=is_local,
+               names=list(names or []))
     )
     if not is_local:
         if module.startswith("@"):
@@ -560,9 +680,18 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str):
         table.js_fallback_files.append(file)
         return
     defined: set[str] = set()
+    # Tree-sitter offsets are BYTE offsets into the UTF-8 encoding, but
+    # `text` is a str (character offsets). Slicing the str by byte
+    # offsets silently returns shifted garbage for any file with a
+    # non-ASCII character before the node (an emoji in a test file made
+    # every later name wrong: 'document.createElement' came out as
+    # 'ateElement(fixture)),\n'). Slice the bytes and decode instead.
+    text_bytes = text.encode("utf-8", errors="replace")
 
     def node_text(node) -> str:
-        return text[node.start_byte:node.end_byte]
+        return text_bytes[node.start_byte:node.end_byte].decode(
+            "utf-8", errors="replace"
+        )
 
     def walk(node, current_func: FunctionDef | None = None):
         ntype = node.type
@@ -570,31 +699,35 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str):
             name_node = node.child_by_field_name("name")
             if name_node is not None:
                 name = node_text(name_node)
-                params = _ts_params(node, text)
+                params = _ts_params(node, text_bytes)
                 funcdef = FunctionDef(
                     name=name, file=file,
                     line=node.start_point[0] + 1, params=params, calls=[],
                     has_varargs=False, min_args=len(params),
+                    is_nested=current_func is not None,
                 )
                 table.functions.setdefault(name, []).append(funcdef)
                 defined.add(name)
+                defined.update(params)
                 current_func = funcdef
         elif ntype in ("variable_declarator",):
             name_node = node.child_by_field_name("name")
             value_node = node.child_by_field_name("value")
-            if name_node is not None:
+            if name_node is not None and name_node.type == "identifier":
                 defined.add(node_text(name_node))
                 if value_node is not None and value_node.type in (
                     "arrow_function", "function_expression", "function"
                 ):
                     name = node_text(name_node)
-                    params = _ts_params(value_node, text)
+                    params = _ts_params(value_node, text_bytes)
                     funcdef = FunctionDef(
                         name=name, file=file,
                         line=node.start_point[0] + 1, params=params, calls=[],
                         has_varargs=False, min_args=len(params),
+                        is_nested=current_func is not None,
                     )
                     table.functions.setdefault(name, []).append(funcdef)
+                    defined.update(params)
                     current_func = funcdef
         elif ntype == "call_expression":
             func_node = node.child_by_field_name("function")
@@ -634,11 +767,21 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str):
                         ))
                         if current_func is not None:
                             current_func.calls.append(name)
+        elif ntype in ("arrow_function", "function_expression", "function"):
+            # A bare callback (e.g. arr.every(x => x(v))): its parameters
+            # are defined names, even though the function itself has no
+            # name and is not the value of a variable declarator. (The
+            # declarator branch above handles named arrows; this branch
+            # catches callbacks passed straight to another call.)
+            defined.update(_ts_params(node, text_bytes))
         elif ntype == "import_statement":
             src = node.child_by_field_name("source")
             if src is not None:
                 module = node_text(src).strip("\"'")
-                _record_js_import(table, file, module, node.start_point[0] + 1)
+                names = _js_import_binding_names(node_text(node))
+                _record_js_import(table, file, module,
+                                  node.start_point[0] + 1, names=names)
+                defined.update(names)
         elif ntype == "export_statement":
             text_of = node_text(node)
             for m in re.finditer(r"function\s+([A-Za-z_$][\w$]*)", text_of):
@@ -655,22 +798,47 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str):
     table.variables[file] = defined | _JS_GLOBALS
 
 
-def _ts_params(func_node, text: str) -> list[str]:
+def _ts_params(func_node, text_bytes: bytes) -> list[str]:
+    """Parameter names of a Tree-sitter function node.
+
+    ``text_bytes`` is the UTF-8 bytes of the file: Tree-sitter offsets
+    are byte offsets (see _collect_js_tree_sitter).
+    """
     params_node = func_node.child_by_field_name("parameters")
     if params_node is None:
+        # A bare single parameter has no parameters node at all:
+        # `x => x(v)` — the identifier is a direct child of the
+        # arrow function (see the tree dump in the callback-parameter
+        # regression test).
+        for child in func_node.children:
+            if child.type == "identifier":
+                return [text_bytes[child.start_byte:child.end_byte].decode(
+                    "utf-8", errors="replace"
+                )]
         return []
     params: list[str] = []
+
+    def ident_text(node) -> str:
+        return text_bytes[node.start_byte:node.end_byte].decode(
+            "utf-8", errors="replace"
+        )
+
+    if params_node.type == "identifier":
+        # A bare single parameter with no parentheses: x => x(v).
+        # The parameters field IS the identifier, not a parameters node.
+        return [ident_text(params_node)]
+
     for child in params_node.children:
         if child.type == "identifier":
-            params.append(text[child.start_byte:child.end_byte])
-        elif child.type == "required_parameter":
+            params.append(ident_text(child))
+        elif child.type in ("required_parameter", "optional_parameter"):
             ident = child.child_by_field_name("pattern")
             if ident is not None:
-                params.append(text[ident.start_byte:ident.end_byte])
-        elif child.type == "optional_parameter":
+                params.append(ident_text(ident))
+        elif child.type == "rest_pattern":
             ident = child.child_by_field_name("pattern")
             if ident is not None:
-                params.append(text[ident.start_byte:ident.end_byte])
+                params.append(ident_text(ident))
     return params
 
 
