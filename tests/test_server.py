@@ -5,7 +5,6 @@ is pointed at it), never the repo's codescope.db. Only one full scan
 runs here (sample-python, ~10 s); the error-case tests use the job it
 produces, and the end-to-end test does the apply + re-scan last.
 """
-import io
 import time
 import zipfile
 from pathlib import Path

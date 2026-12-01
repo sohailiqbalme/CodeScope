@@ -113,6 +113,54 @@ async function parseErrorBody(res: Response): Promise<ApiErrorBody> {
   }
 }
 
+/** The API (and the whole CodeScope codebase) spells severities with a
+ *  capital letter — 'Critical', 'High', 'Medium', 'Low' — and reports
+ *  totals as {"total": N}. The UI uses lowercase severities and
+ *  totals.findings, so normalize at this boundary: every response that
+ *  carries findings goes through here before any component sees it.
+ *  (Caught by the real-backend paint check: the results screen showed
+ *  0 for every severity because by_severity['high'] is undefined when
+ *  the server sent 'High'.) */
+function normalizeSeverity(raw: unknown): Severity {
+  const s = String(raw ?? '').toLowerCase();
+  if (s === 'critical' || s === 'high' || s === 'medium' || s === 'low') return s;
+  return 'low';
+}
+
+function normalizeFinding(raw: Record<string, unknown>): Finding {
+  return {
+    ...(raw as unknown as Finding),
+    severity: normalizeSeverity(raw.severity),
+  };
+}
+
+function normalizeResults(raw: Record<string, unknown>): ScanResults {
+  const bySeverity: Record<string, number> = {};
+  for (const [k, v] of Object.entries(
+    (raw.by_severity as Record<string, number> | undefined) ?? {},
+  )) {
+    bySeverity[k.toLowerCase()] = v;
+  }
+  const totals = raw.totals as Record<string, number> | undefined;
+  const findings = ((raw.findings as Record<string, unknown>[]) ?? []).map(normalizeFinding);
+  return {
+    ...(raw as unknown as ScanResults),
+    totals: { findings: totals?.total ?? totals?.findings ?? findings.length },
+    by_severity: bySeverity,
+    findings,
+  };
+}
+
+function normalizeRescan(raw: Record<string, unknown>): RescanResponse {
+  const norm = (list: unknown) =>
+    ((list as Record<string, unknown>[]) ?? []).map(normalizeFinding);
+  return {
+    ...(raw as unknown as RescanResponse),
+    resolved_findings: norm(raw.resolved_findings),
+    remaining_findings: norm(raw.remaining_findings),
+  };
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let res: Response;
   try {
@@ -169,8 +217,11 @@ export const api = {
     return request(`/api/scans/${encodeURIComponent(jobId)}`);
   },
 
-  getResults(jobId: string): Promise<ScanResults> {
-    return request(`/api/scans/${encodeURIComponent(jobId)}/results`);
+  async getResults(jobId: string): Promise<ScanResults> {
+    const raw = await request<Record<string, unknown>>(
+      `/api/scans/${encodeURIComponent(jobId)}/results`,
+    );
+    return normalizeResults(raw);
   },
 
   applyFix(jobId: string, findingIndex: number): Promise<ApplyResponse> {
@@ -181,8 +232,12 @@ export const api = {
     });
   },
 
-  rescan(jobId: string): Promise<RescanResponse> {
-    return request(`/api/scans/${encodeURIComponent(jobId)}/rescan`, { method: 'POST' });
+  async rescan(jobId: string): Promise<RescanResponse> {
+    const raw = await request<Record<string, unknown>>(
+      `/api/scans/${encodeURIComponent(jobId)}/rescan`,
+      { method: 'POST' },
+    );
+    return normalizeRescan(raw);
   },
 
   cancel(jobId: string): Promise<{ status: string }> {
