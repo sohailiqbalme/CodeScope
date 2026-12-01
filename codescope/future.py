@@ -284,10 +284,9 @@ def parse_cargo(path: Path) -> list[Dependency]:
     """Parse Cargo.toml dependency tables (``name = "1.2"`` or
     ``name = { version = "1.2", ... }``).
 
-    No crates.io registry client exists yet, so these dependencies
-    get the deprecated-list check only (a listed deprecated crate
-    that is used still fires High); outdated/stale checks fail open
-    until a crates.io lookup is added.
+    Outdated/stale checks use the crates.io registry client
+    (``crates_info``); a listed deprecated crate that is used still
+    fires High via the deprecated-list check.
     """
     deps: list[Dependency] = []
     data = _load_toml(path)
@@ -303,8 +302,8 @@ _GEM_RE = re.compile(r"""^\s*gem\s+['"]([^'"]+)['"]\s*(?:,\s*['"]([^'"]+)['"])?"
 def parse_gemfile(path: Path) -> list[Dependency]:
     """Parse a Gemfile (``gem 'name', '~> 1.2'`` lines).
 
-    Same status as Cargo.toml: deprecated-list check only, no
-    RubyGems registry client yet, so outdated/stale checks fail open.
+    Outdated/stale checks use the RubyGems registry client
+    (``rubygems_info``).
     """
     deps: list[Dependency] = []
     try:
@@ -326,8 +325,9 @@ def parse_gemfile(path: Path) -> list[Dependency]:
 
 def parse_composer(path: Path) -> list[Dependency]:
     """Parse composer.json ``require`` + ``require-dev`` (same shape
-    as package.json). Same status as Cargo.toml: deprecated-list
-    check only, no Packagist registry client yet.
+    as package.json). Outdated/stale checks use the Packagist
+    registry client (``packagist_info``); an abandoned package fires
+    the deprecated check.
     """
     deps: list[Dependency] = []
     try:
@@ -378,13 +378,22 @@ def _find_manifests(root: Path, name: str) -> list[Path]:
 
 
 def parse_manifests(root: Path) -> list[Dependency]:
-    """Parse every recognised manifest under root (any depth)."""
+    """Parse every recognised manifest under root (any depth).
+
+    A manifest inside a vendored tree (e.g. ``vendor/foo/Cargo.toml``)
+    belongs to the vendored library, not to this project, so it is
+    skipped — its dependencies are not this project's F1 findings.
+    """
+    from .vendored import is_vendored
+
     root = Path(root)
     deps: list[Dependency] = []
     for name, parser in _MANIFEST_PARSERS.items():
         for path in _find_manifests(root, name):
-            new_deps = parser(path)
             rel = path.relative_to(root).as_posix()
+            if is_vendored(root, rel):
+                continue
+            new_deps = parser(path)
             for dep in new_deps:
                 dep.rel = rel
             deps.extend(new_deps)
@@ -451,7 +460,7 @@ def is_used(pkg: str, files: list[Path], root: Path) -> bool:
 # Registry / EOL lookups — all fail OPEN (return None, log a warning)
 # ---------------------------------------------------------------------------
 
-def _http_get_json(url: str, timeout: int = NETWORK_TIMEOUT) -> dict | None:
+def _http_get_json(url: str, timeout: int = NETWORK_TIMEOUT) -> dict | list | None:
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "CodeScope/0.1"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -526,6 +535,98 @@ def npm_info(pkg: str) -> dict | None:
     }
 
 
+def crates_info(pkg: str) -> dict | None:
+    """crates.io: latest stable version + last release date.
+
+    Free public API, no auth (``GET /api/v1/crates/{name}``). One
+    call per crate; ``max_stable_version`` skips prereleases.
+    Yanked status needs a second per-version call, so it is not
+    checked here — the outdated/stale checks below are the ones
+    that fire for Cargo dependencies.
+    """
+    data = _http_get_json(f"https://crates.io/api/v1/crates/{_norm(pkg)}")
+    if not isinstance(data, dict):
+        return None
+    crate = data.get("crate") or {}
+    latest = crate.get("max_stable_version") or crate.get("max_version")
+    return {
+        "latest": latest,
+        "yanked": False,
+        "last_release": crate.get("updated_at"),
+    }
+
+
+def rubygems_info(pkg: str) -> dict | None:
+    """RubyGems versions API: newest non-prerelease version + date.
+
+    Free public API, no auth (``GET /api/v1/versions/{gem}.json``).
+    The list comes newest-first; prereleases are skipped. Gem names
+    keep their underscores (``_norm`` would mangle them into dashes),
+    so the name is used as written, lowercased only.
+    """
+    data = _http_get_json(
+        f"https://rubygems.org/api/v1/versions/{pkg.lower()}.json")
+    if not isinstance(data, list):
+        return None
+    for entry in data:
+        if not isinstance(entry, dict) or entry.get("prerelease"):
+            continue
+        number = entry.get("number")
+        if number:
+            return {
+                "latest": str(number),
+                "yanked": False,
+                "last_release": entry.get("created_at"),
+            }
+    return None
+
+
+def packagist_info(pkg: str) -> dict | None:
+    """Packagist p2 API: newest stable version + date; abandoned flag.
+
+    Free public API, no auth (``GET /p2/{vendor}/{package}.json``).
+    The versions list comes newest-first; ``dev-*`` and other
+    non-numeric versions are skipped, and ``version_normalized``
+    (``4.16.0.0``) is used when present. An ``abandoned`` value
+    (a replacement package name, or true) is reported as
+    ``deprecated`` so the deprecated check below can fire on it.
+    """
+    data = _http_get_json(f"https://repo.packagist.org/p2/{pkg.lower()}.json")
+    if not isinstance(data, dict):
+        return None
+    versions = (data.get("packages") or {}).get(pkg.lower()) or []
+    for entry in versions:
+        if not isinstance(entry, dict):
+            continue
+        # Prefer the plain version ("4.16.0") over the normalised one
+        # ("4.16.0.0") for the message; either works for comparison.
+        version = entry.get("version") or entry.get("version_normalized")
+        if not version:
+            continue
+        version = str(version)
+        if version.startswith("dev-"):
+            continue
+        if not re.match(r"^v?\d+(\.\d+)*$", version):
+            version = entry.get("version_normalized") or ""
+            version = str(version)
+            if not re.match(r"^v?\d+(\.\d+)*$", version):
+                continue
+        info: dict = {
+            "latest": version.lstrip("v"),
+            "yanked": False,
+            "last_release": entry.get("time"),
+        }
+        abandoned = entry.get("abandoned")
+        if abandoned:
+            if isinstance(abandoned, str):
+                info["deprecated"] = (
+                    f"Package abandoned; use {abandoned} instead.")
+            else:
+                info["deprecated"] = "Package abandoned."
+        return info
+    return None
+
+
 def _parse_date(value: str | None) -> date | None:
     if not value:
         return None
@@ -546,6 +647,9 @@ def _is_stale(last_release: str | None) -> bool:
 def _version_tuple(version: str | None) -> tuple[int, ...]:
     if not version:
         return ()
+    # Packagist (and some crates) tag versions with a leading "v"
+    # ("v4.16.0"); the "v" is not part of the number.
+    version = str(version).lstrip("vV")
     parts = []
     for piece in re.split(r"[.\-+_]", version):
         m = re.match(r"(\d+)", piece)
@@ -656,16 +760,19 @@ def _check_one(root: Path, dep: Dependency, files: list[Path]) -> list[Finding]:
     deprecated_msg: str | None = None
     if dep.manifest == "package.json":
         info = npm_info(name)
-        if info and info.get("deprecated"):
-            deprecated_msg = str(info["deprecated"])
     elif dep.manifest in ("requirements.txt", "pyproject.toml"):
         info = pypi_info(name)
-    # pom.xml / go.mod / Cargo.toml / Gemfile / composer.json: registry
-    # lookup is best effort via PyPI name only when the name looks like
-    # a PyPI package; otherwise skip (fail open). No crates.io,
-    # RubyGems or Packagist client exists yet, so outdated/stale
-    # checks for Rust/Ruby/PHP dependencies fail open — only the
+    elif dep.manifest == "Cargo.toml":
+        info = crates_info(name)
+    elif dep.manifest == "Gemfile":
+        info = rubygems_info(name)
+    elif dep.manifest == "composer.json":
+        info = packagist_info(name)
+    # pom.xml / go.mod: no registry client yet, so outdated/stale
+    # checks for Java/Go dependencies fail open — only the
     # deprecated-list check above can fire for them.
+    if info and info.get("deprecated"):
+        deprecated_msg = str(info["deprecated"])
 
     latest = info.get("latest") if info else None
     yanked = bool(info.get("yanked")) if info else False
@@ -688,12 +795,16 @@ def _check_one(root: Path, dep: Dependency, files: list[Path]) -> list[Finding]:
                 safe_fix=False,
             ))
         else:
-            # Listed but never imported: at most a Low warning.
+            # Listed but never imported: at most a Low warning. The
+            # registry note still belongs in the message — it is the
+            # reason the package is deprecated (e.g. abandoned on
+            # Packagist), not just a name on a list.
             findings.append(Finding(
                 tool="codescope", rule_id="F1", category="future-error",
                 severity="Low", file=dep.rel, line=dep.line, col=0,
                 message=f"Deprecated package '{name}' is listed but never "
-                        f"imported in the scanned code.",
+                        f"imported in the scanned code."
+                        + (f" Registry note: {deprecated_msg}" if deprecated_msg else ""),
                 fix=f"Remove '{name}' from {dep.rel}, or replace it with "
                     f"{replacement or 'a maintained alternative'} if it is used.",
                 safe_fix=False,

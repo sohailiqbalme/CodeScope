@@ -14,6 +14,7 @@ import zipfile
 from pathlib import Path, PurePosixPath
 
 from .config import EXCLUDE_DIRS, MANIFEST_FILES, MAX_FILES, MAX_ZIP_MB, SOURCE_EXTENSIONS
+from .vendored import is_vendored
 
 # File types that are not in SOURCE_EXTENSIONS but that later stages need:
 # *.sql for the database-table check (R8) and *.json for config keys (R7).
@@ -175,14 +176,23 @@ def _is_source_file(path: Path) -> bool:
     return suffix in SOURCE_EXTENSIONS or suffix in _EXTRA_EXTENSIONS
 
 
-def discover_files(root: str | Path) -> list[Path]:
+def discover_files(root: str | Path, include_vendored: bool = False) -> list[Path]:
     """List the project's source files as paths relative to *root*.
 
     Walks the whole tree, skipping every directory in EXCLUDE_DIRS, and
     keeps source files (SOURCE_EXTENSIONS), dependency manifests
     (MANIFEST_FILES), plus ``*.sql`` and ``*.json`` files that the
-    config-key (R7) and database-table (R8) rules need. Returned paths
-    are relative to *root*, in POSIX style, sorted for stable output.
+    config-key (R7) and database-table (R8) rules need. Vendored /
+    generated third-party files (``vendor/`` trees, a copied library
+    like docopt.py, a generated file) are NOT the project's own code
+    and are skipped — see codescope.vendored — unless
+    *include_vendored* is True. The scanner passes the full list
+    (vendored included) to the symbol table as ``all_files`` so B4's
+    "does this module exist" check sees files that exist on disk
+    even when no rule runs on them: excluding a vendored file from
+    the rule run must not make an import of it read as missing.
+    Returned paths are relative to *root*, in POSIX style, sorted
+    for stable output.
     """
     root = Path(root)
     found: list[Path] = []
@@ -190,7 +200,10 @@ def discover_files(root: str | Path) -> list[Path]:
         for name in filenames:
             candidate = Path(dirpath) / name
             if _is_source_file(candidate):
-                found.append(candidate.relative_to(root))
+                rel = candidate.relative_to(root)
+                if not include_vendored and is_vendored(root, rel):
+                    continue
+                found.append(rel)
     found.sort(key=lambda p: p.as_posix())
     return found
 

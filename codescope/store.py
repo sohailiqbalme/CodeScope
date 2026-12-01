@@ -2,9 +2,15 @@
 
 Tables (DESIGN.md):
   scans(id, source, source_type, started_at, finished_at, status,
-        files_scanned, total_findings)
+        files_scanned, files_total, total_findings)
   findings(id, scan_id, tool, rule_id, category, severity, file, line,
            col, message, fix, safe_fix, status)
+
+``files_scanned`` is the number of source + manifest files the own
+rules analysed; ``files_total`` is every file in the working copy
+(except caches/venvs/.git) — the files the external tools can report
+on. The two numbers differ by design (see scanner.scan): a scan
+must not imply a file was checked when it was not.
 
 All queries are parameterised. Timestamps are ISO-8601 UTC.
 """
@@ -25,6 +31,7 @@ CREATE TABLE IF NOT EXISTS scans (
     finished_at TEXT,
     status TEXT NOT NULL DEFAULT 'running',
     files_scanned INTEGER NOT NULL DEFAULT 0,
+    files_total INTEGER NOT NULL DEFAULT 0,
     total_findings INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS findings (
@@ -51,6 +58,20 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _ensure_files_total(conn: sqlite3.Connection) -> None:
+    """Add the files_total column if this database predates it.
+
+    Some callers open a database with plain sqlite3.connect (no
+    init_db), so the migration cannot live in init_db alone.
+    """
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(scans)")]
+    if "files_total" not in cols:
+        conn.execute(
+            "ALTER TABLE scans ADD COLUMN files_total INTEGER NOT NULL DEFAULT 0"
+        )
+        conn.commit()
+
+
 def init_db(path) -> sqlite3.Connection:
     """Create the database (and tables) if missing; return the connection."""
     path = Path(path)
@@ -59,6 +80,9 @@ def init_db(path) -> sqlite3.Connection:
     conn = sqlite3.connect(str(path))
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(SCHEMA)
+    # Migration for databases created before files_total existed
+    # (fix round 3, 2026-12-01): add the column if it is missing.
+    _ensure_files_total(conn)
     conn.commit()
     return conn
 
@@ -95,19 +119,33 @@ def save_findings(conn: sqlite3.Connection, scan_id: int,
     conn.commit()
 
 
-def set_files_scanned(conn: sqlite3.Connection, scan_id: int, count: int) -> None:
-    """Record how many files a scan covered."""
-    conn.execute(
-        "UPDATE scans SET files_scanned = ? WHERE id = ?", (count, scan_id)
-    )
+def set_files_scanned(conn: sqlite3.Connection, scan_id: int, count: int,
+                      files_total: int | None = None) -> None:
+    """Record how many files a scan covered.
+
+    ``count`` is the source files the own rules analysed;
+    ``files_total`` (when given) is every file in the working copy
+    — the files the external tools can report on.
+    """
+    _ensure_files_total(conn)
+    if files_total is None:
+        conn.execute(
+            "UPDATE scans SET files_scanned = ? WHERE id = ?", (count, scan_id)
+        )
+    else:
+        conn.execute(
+            "UPDATE scans SET files_scanned = ?, files_total = ?"
+            " WHERE id = ?", (count, files_total, scan_id)
+        )
     conn.commit()
 
 
 def get_scan(conn: sqlite3.Connection, scan_id: int) -> dict | None:
     """Return one scan as a dict, with its findings list (dicts)."""
+    _ensure_files_total(conn)
     row = conn.execute(
         "SELECT id, source, source_type, started_at, finished_at, status,"
-        " files_scanned, total_findings FROM scans WHERE id = ?",
+        " files_scanned, files_total, total_findings FROM scans WHERE id = ?",
         (scan_id,),
     ).fetchone()
     if row is None:
@@ -115,7 +153,8 @@ def get_scan(conn: sqlite3.Connection, scan_id: int) -> dict | None:
     scan = {
         "id": row[0], "source": row[1], "source_type": row[2],
         "started_at": row[3], "finished_at": row[4], "status": row[5],
-        "files_scanned": row[6], "total_findings": row[7],
+        "files_scanned": row[6], "files_total": row[7],
+        "total_findings": row[8],
     }
     finding_rows = conn.execute(
         "SELECT tool, rule_id, category, severity, file, line, col,"
@@ -136,15 +175,17 @@ def get_scan(conn: sqlite3.Connection, scan_id: int) -> dict | None:
 
 def list_scans(conn: sqlite3.Connection) -> list[dict]:
     """Return scan summaries (no findings), newest first."""
+    _ensure_files_total(conn)
     rows = conn.execute(
         "SELECT id, source, source_type, started_at, finished_at, status,"
-        " files_scanned, total_findings FROM scans ORDER BY id DESC"
+        " files_scanned, files_total, total_findings FROM scans ORDER BY id DESC"
     ).fetchall()
     return [
         {
             "id": r[0], "source": r[1], "source_type": r[2],
             "started_at": r[3], "finished_at": r[4], "status": r[5],
-            "files_scanned": r[6], "total_findings": r[7],
+            "files_scanned": r[6], "files_total": r[7],
+            "total_findings": r[8],
         }
         for r in rows
     ]

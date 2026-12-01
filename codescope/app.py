@@ -141,6 +141,8 @@ def _load_scan(scan_id):
         f if isinstance(f, Finding) else Finding.from_dict(f) for f in findings]
     st.session_state["files_scanned"] = record.get("files_scanned", 0) \
         if isinstance(record, dict) else 0
+    st.session_state["files_total"] = record.get("files_total", 0) \
+        if isinstance(record, dict) else 0
     st.session_state["source"] = record.get("source", "") \
         if isinstance(record, dict) else ""
     st.session_state["before_scan_id"] = scan_id
@@ -196,6 +198,7 @@ else:
                 st.session_state["before_scan_id"] = result.get("scan_id")
                 st.session_state["findings"] = result.get("findings", [])
                 st.session_state["files_scanned"] = result.get("files_scanned", 0)
+                st.session_state["files_total"] = result.get("files_total", 0)
                 st.session_state["source"] = source
                 st.session_state["work_dir"] = str(Path(work_root) / "work")
                 st.session_state["comparison"] = None
@@ -203,7 +206,8 @@ else:
                 st.session_state["applied"] = set()
                 st.success(
                     f"Scan {result.get('scan_id')} complete: "
-                    f"{result.get('files_scanned', 0)} files, "
+                    f"{result.get('files_scanned', 0)} source files "
+                    f"(of {result.get('files_total', 0)} files in project), "
                     f"{len(result.get('findings', []))} findings.")
 
 # ---------------------------------------------------------------------- summary
@@ -217,8 +221,15 @@ if findings:
         by_cat[f.category] = by_cat.get(f.category, 0) + 1
     c1, c2, c3 = st.columns(3)
     c1.metric("Total findings", total)
-    c2.metric("Files scanned", st.session_state["files_scanned"])
+    c2.metric("Source files scanned", st.session_state["files_scanned"])
     c3.metric("Scan ID", str(st.session_state["scan_id"]))
+    st.write(
+        f"Files in project: {st.session_state.get('files_total', 0)}; "
+        f"files with findings: "
+        f"{len({f.file for f in findings if f.file})}. "
+        f"\"Source files scanned\" is the source + manifest files the "
+        f"own rules analysed; the tools also report on the other files "
+        f"in the project (lockfiles, workflow YAML, docs assets).")
     st.write("By severity: " + ", ".join(f"{s}: {by_sev[s]}" for s in SEVERITIES))
     st.write("By category: " + ", ".join(f"{c}: {n}" for c, n in sorted(by_cat.items())))
 else:

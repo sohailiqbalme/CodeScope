@@ -79,7 +79,9 @@ def cmd_scan(args) -> int:
         return 1
     sev, cat, files = _scan_summary(findings)
     print(f"Scan {result.get('scan_id')} complete: "
-          f"{result.get('files_scanned', files)} files scanned, "
+          f"{result.get('files_scanned', files)} source files scanned "
+          f"(of {result.get('files_total', '?')} files in project), "
+          f"findings in {result.get('files_with_findings', files)} files, "
           f"{len(findings)} findings")
     print("By severity: " + ", ".join(
         f"{s}: {sev.get(s, 0)}"

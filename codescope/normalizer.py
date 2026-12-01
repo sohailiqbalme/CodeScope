@@ -20,6 +20,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from .models import Finding
+from .vendored import is_vendored
 
 logger = logging.getLogger(__name__)
 
@@ -201,6 +202,12 @@ def _parse_ruff(data, root: Path) -> list[Finding]:
     return findings
 
 
+# Directories whose contents are documentation, not project source
+# (see _parse_biome): Biome findings on files under one of these
+# directories are dropped.
+_BIOME_DOC_DIRS = frozenset({"doc", "docs", "site"})
+
+
 def _parse_biome(data: dict, root: Path) -> list[Finding]:
     """Parse Biome 2.6.9 `--reporter=json` output (verified 2026-12-01).
 
@@ -231,6 +238,17 @@ def _parse_biome(data: dict, root: Path) -> list[Finding]:
     throughout, drowning its real findings. ``lint/correctness``,
     ``lint/suspicious``, ``lint/security``, ``lint/complexity`` and
     ``assist/*`` findings are kept as reported.
+
+    Documentation assets dropped too (measured on the same 12
+    projects, fix round 3): Biome also lints the JavaScript/CSS
+    that ships as documentation — commons-cli's 32 remaining
+    findings were all in ``src/site/resources/images/svg/`` (the
+    Maven-site diagram scripts), fmt's last one in ``doc/fmt.js``,
+    requests' two in ``docs/_static/custom.css``. A file under a
+    ``doc`` / ``docs`` / ``site`` directory is documentation, not
+    the project's source, so its lint is dropped. Real source and
+    test files (ky's ``source/`` and ``test/``, meow's, chalk's,
+    ``is``'s) sit in no such directory and are unaffected.
     """
     findings: list[Finding] = []
     for diag in data.get("diagnostics") or []:
@@ -251,6 +269,8 @@ def _parse_biome(data: dict, root: Path) -> list[Finding]:
         rel_path = _rel(path, root)
         if Path(rel_path).suffix.lower() in {".md", ".svg", ".yaml", ".yml", ".html"}:
             continue  # documentation / assets, not code
+        if set(Path(rel_path).parts) & _BIOME_DOC_DIRS:
+            continue  # documentation asset, not project source (see docstring)
         start = loc.get("start") or {}
         if isinstance(start, dict):
             try:
@@ -600,6 +620,14 @@ def normalize(tool_name: str, raw_stdout, root) -> list[Finding]:
 
     Never raises: bad JSON or an unknown tool returns [] (and logs).
     Lizard is the exception — its output is CSV/XML, parsed directly.
+
+    Findings on vendored / generated third-party files are dropped
+    here (see codescope.vendored): the external tools have no
+    uniform per-file exclude flag, so the normalizer is the single
+    choke point — a Ruff finding on fmt's vendored ``support/docopt.py``
+    or a Lizard finding on its vendored ``test/gtest/`` files never
+    reaches the report, whichever tool produced it. The own-rules
+    scan excludes the same files earlier, in input.discover_files.
     """
     root = Path(root)
     tool = (tool_name or "").lower().replace("-", "_")
@@ -607,18 +635,31 @@ def normalize(tool_name: str, raw_stdout, root) -> list[Finding]:
         tool = "osv"
     try:
         if tool == "lizard":
-            return _parse_lizard(raw_stdout or "", root)
-        data = _load_json(raw_stdout or "")
-        if data is None:
-            return []
-        parser = _PARSERS.get(tool)
-        if parser is None:
-            logger.warning("no normalizer for tool %r", tool_name)
-            return []
-        return parser(data, root)
+            findings = _parse_lizard(raw_stdout or "", root)
+        else:
+            data = _load_json(raw_stdout or "")
+            if data is None:
+                return []
+            parser = _PARSERS.get(tool)
+            if parser is None:
+                logger.warning("no normalizer for tool %r", tool_name)
+                return []
+            findings = parser(data, root)
     except Exception as exc:  # never let a parser crash the scan
         logger.warning("normalizer failed for %s: %s", tool_name, exc)
         return []
+    return [f for f in findings if not _is_vendored_finding(f, root)]
+
+
+def _is_vendored_finding(finding: Finding, root: Path) -> bool:
+    """True if a finding points at a vendored / generated file."""
+    if not finding.file:
+        return False
+    try:
+        return is_vendored(root, finding.file)
+    except Exception as exc:  # a detector failure must not drop findings
+        logger.warning("vendored check failed for %s: %s", finding.file, exc)
+        return False
 
 
 __all__ = ["normalize", "map_severity"]

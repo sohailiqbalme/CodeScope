@@ -291,19 +291,34 @@ def rule_r1_undefined_function(table: SymbolTable) -> list[Finding]:
     return findings
 
 
+def _max_args(funcdef) -> int:
+    """Maximum number of arguments a call to *funcdef* may pass.
+
+    The bound names in ``params`` are NOT the maximum: a destructured
+    parameter (``function f({a, b})``) binds two names but takes one
+    positional argument, so the maximum is the positional count
+    (plus Python keyword-only parameters, which are passable as
+    keywords). When no positional count was recorded, fall back to
+    len(params) — the old behaviour.
+    """
+    if funcdef.positional_count is None:
+        return len(funcdef.params)
+    return funcdef.positional_count + funcdef.kwonly_count
+
+
 def _arity_ok(site_arg_count: int, funcdef) -> bool:
     """True if *site_arg_count* fits the definition's arity."""
     if funcdef.has_varargs:
         return site_arg_count >= funcdef.min_args
-    return funcdef.min_args <= site_arg_count <= len(funcdef.params)
+    return funcdef.min_args <= site_arg_count <= _max_args(funcdef)
 
 
 def _arity_text(funcdef) -> str:
     if funcdef.has_varargs:
         return f"at least {funcdef.min_args}"
-    if funcdef.min_args == len(funcdef.params):
-        return f"{len(funcdef.params)}"
-    return f"{funcdef.min_args}-{len(funcdef.params)}"
+    if funcdef.min_args == _max_args(funcdef):
+        return f"{_max_args(funcdef)}"
+    return f"{funcdef.min_args}-{_max_args(funcdef)}"
 
 
 def rule_r2_wrong_arg_count(table: SymbolTable) -> list[Finding]:
@@ -359,7 +374,7 @@ def rule_r2_wrong_arg_count(table: SymbolTable) -> list[Finding]:
             ]
             if not reachable:
                 continue  # no import path: cannot be this definition
-            arities = {(d.min_args, len(d.params), d.has_varargs) for d in reachable}
+            arities = {(d.min_args, _max_args(d), d.has_varargs) for d in reachable}
             if len(arities) != 1:
                 continue  # several different definitions: ambiguous
             funcdef = reachable[0]
@@ -1201,7 +1216,7 @@ class _ScopeChecker(ast.NodeVisitor):
             if not ambiguous:
                 arg_count = len(node.args) + len(node.keywords)
             if defs and arg_count is not None:
-                arities = {(d.min_args, len(d.params), d.has_varargs) for d in defs}
+                arities = {(d.min_args, _max_args(d), d.has_varargs) for d in defs}
                 if len(arities) == 1:
                     funcdef = defs[0]
                     if not _arity_ok(arg_count, funcdef):
@@ -1330,7 +1345,12 @@ def rule_b4_missing_import(table: SymbolTable) -> list[Finding]:
     """
     findings: list[Finding] = []
     stdlib = set(getattr(sys, "stdlib_module_names", set()))
-    file_set = set(table.files)
+    # Existence is judged against every file on disk, vendored files
+    # included: a module that exists in the working copy (e.g. fmt's
+    # vendored support/docopt.py) is not missing just because no
+    # rule runs on it. ``all_files`` defaults to ``files``.
+    file_set = set(table.all_files) if table.all_files else set(table.files)
+    resolve_files = table.all_files or table.files
     for file, imports in table.imports.items():
         if not _is_python(file):
             continue
@@ -1358,7 +1378,7 @@ def rule_b4_missing_import(table: SymbolTable) -> list[Finding]:
                 # they resolve, so they must be checked before the
                 # is_local skip below (otherwise a bad relative import
                 # could never be flagged).
-                target = _resolve_local_import(file, imp, table, table.files)
+                target = _resolve_local_import(file, imp, table, resolve_files)
                 if target is None:
                     findings.append(_finding(
                         "B4", "error", "High", file, imp.line,

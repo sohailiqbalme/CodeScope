@@ -278,3 +278,52 @@ def test_biome_style_rules_dropped(tmp_path):
             "biome", _biome_raw(str(tmp_path / "app.ts"), rule, "warning", 3),
             tmp_path)
         assert findings == [], f"Biome style rule {rule} was not dropped"
+
+
+# --- Regression tests: fix round 3 (2026-12-01) ---
+
+
+def test_biome_docs_asset_files_dropped(tmp_path):
+    """Biome: findings on documentation assets are dropped — all 32
+    of commons-cli's remaining Biome findings were in
+    ``src/site/resources/images/svg/`` (Maven-site diagram scripts),
+    fmt's last one in ``doc/fmt.js``, requests' two in
+    ``docs/_static/custom.css``. Real source files are kept."""
+    for path in (
+        "src/site/resources/images/svg/diagrams.js",
+        "doc/fmt.js",
+        "docs/_static/custom.css",
+    ):
+        findings = normalizer.normalize(
+            "biome",
+            _biome_raw(str(tmp_path / path),
+                       "lint/correctness/noUnusedVariables", "warning", 3),
+            tmp_path)
+        assert findings == [], f"Biome finding on docs asset {path} was kept"
+    findings = normalizer.normalize(
+        "biome",
+        _biome_raw(str(tmp_path / "source/index.js"),
+                   "lint/correctness/noUnusedVariables", "warning", 3),
+        tmp_path)
+    assert len(findings) == 1, "Biome finding on real source was dropped"
+
+
+def test_lizard_kotlin_parses(tmp_path):
+    """Lizard: Kotlin IS supported in this setup (1.26.1 ships a
+    KotlinReader for .kt/.kts) — the turbine '0' was a true negative
+    (200 Kotlin functions, max CCN 10, threshold 15), not missing
+    support. A complex Kotlin function must produce a finding."""
+    csv_text = (
+        "38,18,151,1,38,"
+        '"complex@1-38@' + str(tmp_path / "Sample.kt") + '",'
+        '"' + str(tmp_path / "Sample.kt") + '",'
+        '"complex","complex x : Int",1,38\n'
+        "5,2,20,1,5,"
+        '"simple@1-5@' + str(tmp_path / "Sample.kt") + '",'
+        '"' + str(tmp_path / "Sample.kt") + '",'
+        '"simple","simple",1,5\n'
+    )
+    findings = normalizer.normalize("lizard", csv_text, tmp_path)
+    assert len(findings) == 1, f"expected one Kotlin CCN finding, got {findings}"
+    assert findings[0].file == "Sample.kt"
+    assert "18" in findings[0].message

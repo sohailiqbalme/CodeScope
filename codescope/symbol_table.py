@@ -41,6 +41,17 @@ class FunctionDef:
     # calls) construction from DESIGN.md still works):
     has_varargs: bool = False  # True if the def takes *args or **kwargs
     min_args: int = 0  # number of required positional parameters
+    # Positional arity, separate from the bound names in ``params``:
+    # a destructured parameter (``function f({a, b})``) binds TWO names
+    # but takes ONE positional argument, so counting the names as the
+    # maximum let a two-argument call slip through R2/B3 (a false
+    # negative only). ``positional_count`` counts each parameter once
+    # (a pattern counts as one); ``kwonly_count`` counts Python
+    # keyword-only parameters, which are passable as keywords but not
+    # positionally. None means "not recorded" — the rules then fall
+    # back to len(params), the old behaviour.
+    positional_count: int | None = None
+    kwonly_count: int = 0
     # Extra shape info for the cross-file rules (all defaulted):
     is_method: bool = False  # True if defined inside a class body
     # True if defined inside another function. A nested function is an
@@ -141,6 +152,12 @@ class SymbolTable:
     has_config: bool = False  # True when a config.json exists in the project
     has_schema: bool = False  # True when a *.sql / migration file exists
     files: list[str] = field(default_factory=list)  # relative POSIX paths
+    # Every source/manifest file in the working copy, vendored files
+    # included — used ONLY for B4's "does this module exist" check.
+    # No rule runs on a vendored file; the table's functions, imports
+    # and variables still come from ``files`` alone. Defaults to
+    # ``files`` when the caller does not pass it (tests, old callers).
+    all_files: list[str] = field(default_factory=list)
     js_fallback_files: list[str] = field(default_factory=list)
     dunder_all: set[str] = field(default_factory=set)  # names in __all__
     # Names loaded (read) anywhere in the project: bare ``name`` loads
@@ -319,6 +336,8 @@ class _PythonCollector(ast.NodeVisitor):
             calls=[],
             has_varargs=has_varargs,
             min_args=required_positional,
+            positional_count=len(args.posonlyargs + args.args),
+            kwonly_count=len(args.kwonlyargs),
             is_method=self._class_depth > 0,
             is_nested=bool(self._function_stack),
             decorated=bool(node.decorator_list),
@@ -657,12 +676,30 @@ def _collect_js_regex(table: SymbolTable, file: str, text: str):
         defined.update(params)
     for match in re.finditer(
         r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?"
-        r"(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>",
+        r"(?:\(([^)]*)\)|([A-Za-z_$][\w$]*))\s*=>",
         text,
     ):
         name = match.group(1)
         line = text.count("\n", 0, match.start()) + 1
-        params, _after = _add_js_function(table, file, name, line, text, match.end())
+        # The parameter list is captured by the regex itself: the old
+        # code re-scanned from just past `=>`, so it read the arrow
+        # BODY as the parameters (`const f = (a, b) => a + b` recorded
+        # `['a + b;']`). A parenthesised list is group 2, a bare
+        # single parameter (`x => ...`) is group 3.
+        if match.group(2) is not None:
+            raw_params = _split_js_params(match.group(2))
+        elif match.group(3):
+            raw_params = [match.group(3)]
+        else:
+            raw_params = []
+        params, min_args, has_varargs, positional_count = _js_param_info(
+            raw_params)
+        table.functions.setdefault(name, []).append(
+            FunctionDef(name=name, file=file, line=line, params=params,
+                        calls=[], has_varargs=has_varargs,
+                        min_args=min_args,
+                        positional_count=positional_count)
+        )
         defined.add(name)
         defined.update(params)
     for match in re.finditer(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\b", text):
@@ -717,8 +754,87 @@ def _collect_js_regex(table: SymbolTable, file: str, text: str):
     table.variables[file] = defined | _JS_GLOBALS
 
 
+def _split_js_params(text: str) -> list[str]:
+    """Split a JS parameter-list string on top-level commas.
+
+    Braces, brackets and nested parentheses do not split: a
+    destructured ``{a, b}`` or a default ``{x: 1}`` is one parameter,
+    not two. (The old splitter only tracked parentheses, so
+    ``function f({a, b}, c)`` became three "parameters".)
+    """
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = brace = bracket = 0
+    for ch in text:
+        if ch == "(":
+            depth += 1
+            buf.append(ch)
+        elif ch == ")":
+            depth -= 1
+            buf.append(ch)
+        elif ch == "{":
+            brace += 1
+            buf.append(ch)
+        elif ch == "}":
+            brace -= 1
+            buf.append(ch)
+        elif ch == "[":
+            bracket += 1
+            buf.append(ch)
+        elif ch == "]":
+            bracket -= 1
+            buf.append(ch)
+        elif ch == "," and depth == 0 and brace == 0 and bracket == 0:
+            parts.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        parts.append("".join(buf).strip())
+    return [p for p in parts if p]
+
+
+def _js_param_info(raw_params: list[str]) -> tuple[list[str], int, bool, int]:
+    """Bound names, required count, varargs flag and positional count
+    for a list of raw JS parameter strings.
+
+    A destructured parameter (``{a, b}`` / ``[x, y]``) binds several
+    names but takes ONE positional argument; a ``...rest`` parameter
+    takes any number and is never required; a parameter with a
+    default is optional too.
+    """
+    names: list[str] = []
+    positional_count = 0
+    has_varargs = any(p.startswith("...") for p in raw_params)
+    for raw in raw_params:
+        stripped = raw.strip()
+        if stripped.startswith("..."):
+            names.append(stripped[3:].split("=")[0].strip())
+            positional_count += 1
+        elif stripped.startswith(("{", "[")):
+            inner = stripped[1:]
+            depth2 = 1
+            for j, c in enumerate(inner):
+                if c in "{[":
+                    depth2 += 1
+                elif c in "}]":
+                    depth2 -= 1
+                    if depth2 == 0:
+                        inner = inner[:j]
+                        break
+            names.extend(_regex_destructure_names(inner))
+            positional_count += 1
+        else:
+            names.append(stripped.split("=")[0].strip())
+            positional_count += 1
+    min_args = sum(
+        1 for p in raw_params
+        if not p.startswith("...") and "=" not in p
+    )
+    return names, min_args, has_varargs, positional_count
+
+
 def _add_js_function(table, file, name, line, text, after_paren):
-    params: list[str] = []
     depth = 1  # after_paren is just past the opening "("
     buf: list[str] = []
     i = after_paren
@@ -726,40 +842,27 @@ def _add_js_function(table, file, name, line, text, after_paren):
         ch = text[i]
         if ch == "(":
             depth += 1
-            if depth > 1:
-                buf.append(ch)
+            buf.append(ch)
         elif ch == ")":
             depth -= 1
             if depth == 0:
                 break
             buf.append(ch)
-        elif ch == "," and depth == 1:
-            params.append("".join(buf).strip())
-            buf = []
         else:
-            if depth >= 1:
-                buf.append(ch)
+            buf.append(ch)
         i += 1
-    if buf:
-        params.append("".join(buf).strip())
-    raw_params = [p.strip() for p in params if p.strip()]
-    # A ``...rest`` parameter takes any number of extra arguments and
-    # is never required; a parameter with a default is optional too.
-    has_varargs = any(p.startswith("...") for p in raw_params)
-    params = [p.split("=")[0].strip().lstrip("...") for p in raw_params]
-    min_args = sum(
-        1 for p in raw_params
-        if not p.startswith("...") and "=" not in p
-    )
+    names, min_args, has_varargs, positional_count = _js_param_info(
+        _split_js_params("".join(buf)))
     table.functions.setdefault(name, []).append(
-        FunctionDef(name=name, file=file, line=line, params=params,
-                    calls=[], has_varargs=has_varargs, min_args=min_args)
+        FunctionDef(name=name, file=file, line=line, params=names,
+                    calls=[], has_varargs=has_varargs, min_args=min_args,
+                    positional_count=positional_count)
     )
     # Index just past the closing ")" of the parameter list, so a
     # caller can tell a body-less overload signature (``;`` follows)
     # from an implementation (``{`` follows). The loop breaks with
     # ``i`` on the closing paren itself.
-    return params, i + 1
+    return names, i + 1
 
 
 def _js_signature_has_no_body(text: str, after_paren: int) -> bool:
@@ -899,7 +1002,8 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str):
             name_node = node.child_by_field_name("name")
             if name_node is not None:
                 name = node_text(name_node)
-                params, min_args, has_varargs = _ts_params(node, text_bytes)
+                params, min_args, has_varargs, positional_count = _ts_params(
+                    node, text_bytes)
                 # A TypeScript overload signature has no body (no
                 # statement_block): it is one signature of the function,
                 # not a separate definition.
@@ -910,6 +1014,7 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str):
                     name=name, file=file,
                     line=node.start_point[0] + 1, params=params, calls=[],
                     has_varargs=has_varargs, min_args=min_args,
+                    positional_count=positional_count,
                     is_nested=current_func is not None,
                     is_overload=not has_body,
                 )
@@ -926,12 +1031,13 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str):
                     "arrow_function", "function_expression", "function"
                 ):
                     name = node_text(name_node)
-                    params, min_args, has_varargs = _ts_params(
+                    params, min_args, has_varargs, positional_count = _ts_params(
                         value_node, text_bytes)
                     funcdef = FunctionDef(
                         name=name, file=file,
                         line=node.start_point[0] + 1, params=params, calls=[],
                         has_varargs=has_varargs, min_args=min_args,
+                        positional_count=positional_count,
                         is_nested=current_func is not None,
                     )
                     table.functions.setdefault(name, []).append(funcdef)
@@ -1141,8 +1247,9 @@ def _ts_param_name(node, text_bytes: bytes) -> str | None:
     return None
 
 
-def _ts_params(func_node, text_bytes: bytes) -> tuple[list[str], int, bool]:
-    """Parameter names, required count and varargs flag of a function node.
+def _ts_params(func_node, text_bytes: bytes) -> tuple[list[str], int, bool, int]:
+    """Parameter names, required count, varargs flag and POSITIONAL
+    count of a function node.
 
     ``text_bytes`` is the UTF-8 bytes of the file: Tree-sitter offsets
     are byte offsets (see _collect_js_tree_sitter). Optional
@@ -1152,6 +1259,13 @@ def _ts_params(func_node, text_bytes: bytes) -> tuple[list[str], int, bool]:
     like ``assertPropertyKey(value)`` was flagged against a
     ``(value, message?)`` definition, and a ``(...strings)`` arrow was
     recorded with no parameters at all.
+
+    The positional count is the number of positional parameters the
+    function takes — each parameter counts once, however many names
+    it binds: ``function f({a, b})`` binds ``a`` and ``b`` but takes
+    ONE positional argument, so the count is 1 while ``params`` has
+    two entries. R2/B3 compare call argument counts against this,
+    not against len(params) (see FunctionDef.positional_count).
     """
     params_node = func_node.child_by_field_name("parameters")
     if params_node is None:
@@ -1163,11 +1277,12 @@ def _ts_params(func_node, text_bytes: bytes) -> tuple[list[str], int, bool]:
             if child.type == "identifier":
                 return [text_bytes[child.start_byte:child.end_byte].decode(
                     "utf-8", errors="replace"
-                )], 1, False
-        return [], 0, False
+                )], 1, False, 1
+        return [], 0, False, 0
     params: list[str] = []
     min_args = 0
     has_varargs = False
+    positional_count = 0
 
     def ident_text(node) -> str:
         return text_bytes[node.start_byte:node.end_byte].decode(
@@ -1177,17 +1292,19 @@ def _ts_params(func_node, text_bytes: bytes) -> tuple[list[str], int, bool]:
     if params_node.type == "identifier":
         # A bare single parameter with no parentheses: x => x(v).
         # The parameters field IS the identifier, not a parameters node.
-        return [ident_text(params_node)], 1, False
+        return [ident_text(params_node)], 1, False, 1
 
     for child in params_node.children:
         if child.type == "identifier":
             params.append(ident_text(child))
             min_args += 1
+            positional_count += 1
         elif child.type in ("object_pattern", "array_pattern"):
             # Destructured parameter: `function f({a, b})` binds `a`
             # and `b` and counts as one required positional parameter.
             params.extend(_ts_pattern_bindings(child, text_bytes))
             min_args += 1
+            positional_count += 1
         elif child.type == "required_parameter":
             pat = child.child_by_field_name("pattern")
             if pat is not None and pat.type in ("object_pattern", "array_pattern"):
@@ -1198,6 +1315,7 @@ def _ts_params(func_node, text_bytes: bytes) -> tuple[list[str], int, bool]:
                 if name is not None:
                     params.append(name)
                     min_args += 1
+            positional_count += 1
         elif child.type in ("optional_parameter", "assignment_pattern"):
             pat = child.child_by_field_name("pattern")
             if pat is not None and pat.type in ("object_pattern", "array_pattern"):
@@ -1207,12 +1325,14 @@ def _ts_params(func_node, text_bytes: bytes) -> tuple[list[str], int, bool]:
                 name = _ts_param_name(child, text_bytes)
                 if name is not None:
                     params.append(name)
+            positional_count += 1
         elif child.type == "rest_pattern":
             has_varargs = True
             name = _ts_param_name(child, text_bytes)
             if name is not None:
                 params.append(name)
-    return params, min_args, has_varargs
+            positional_count += 1
+    return params, min_args, has_varargs, positional_count
 
 
 # ---------------------------------------------------------------------------
@@ -1253,16 +1373,23 @@ def _read_text(root: Path, rel: str) -> str | None:
         return None
 
 
-def build(root: str | Path, files) -> SymbolTable:
+def build(root: str | Path, files, all_files=None) -> SymbolTable:
     """Build the whole-project symbol table for *files* under *root*.
 
     *files* are paths relative to *root* (as returned by
     :func:`codescope.input.discover_files`). Every file is collected
     first; only then do the rules check against the finished table.
+    *all_files* (optional) is the same listing with vendored files
+    included; it is stored as ``table.all_files`` for B4's module-
+    existence check only — no rule collects definitions from it.
     """
     root = Path(root)
     rel_files = [Path(f).as_posix() for f in files]
-    table = SymbolTable(files=rel_files)
+    table = SymbolTable(
+        files=rel_files,
+        all_files=[Path(f).as_posix() for f in all_files]
+        if all_files is not None else list(rel_files),
+    )
 
     local_stems = {
         Path(f).stem for f in rel_files if Path(f).suffix.lower() == ".py"

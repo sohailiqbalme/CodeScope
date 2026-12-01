@@ -531,6 +531,123 @@ def test_r2_js_rest_parameter_takes_any_count(tmp_path):
     assert not _rule_ids(findings, "R2"), f"R2 fired on a rest parameter: {findings}"
 
 
+def test_r2_js_destructured_parameter_max_is_one(tmp_path):
+    """R2 (JS): `function f({a, b})` binds two names but takes ONE
+    positional argument — a two-argument call is wrong, even though
+    the old code counted the two bound names as the maximum and let
+    it through (false negative)."""
+    _write(
+        tmp_path, "defs.js",
+        "export function show({title, body}) {\n"
+        "    return title;\n"
+        "}\n",
+    )
+    _write(
+        tmp_path, "main.js",
+        "import { show } from './defs.js';\n\n"
+        "show('a', 'b');\n",
+    )
+    findings = _run(tmp_path)
+    r2 = _rule_ids(findings, "R2", "main.js")
+    assert r2, "R2 did not fire on the 2-argument call to 1-positional show()"
+    assert "show" in r2[0].message
+    assert "1 argument" in r2[0].message
+
+
+def test_r2_js_destructured_parameter_correct_call_clean(tmp_path):
+    """R2 (JS): the matching one-argument call to a destructured
+    parameter — passing the object itself — is correct."""
+    _write(
+        tmp_path, "defs.js",
+        "export function show({title, body}) {\n"
+        "    return title;\n"
+        "}\n",
+    )
+    _write(
+        tmp_path, "main.js",
+        "import { show } from './defs.js';\n\n"
+        "show({title: 'x', body: 'y'});\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "R2"), f"R2 fired on a correct call: {findings}"
+
+
+def test_r2_python_kwonly_call_is_clean(tmp_path):
+    """R2 (Python): a keyword-only parameter is passable as a
+    keyword — `f(1, b=2)` against `def f(a, *, b)` is correct, even
+    though only one positional slot exists."""
+    _write(tmp_path, "defs.py", "def f(a, *, b):\n    return b\n")
+    _write(
+        tmp_path, "main.py",
+        "from defs import f\n\n\ndef main():\n    return f(1, b=2)\n\n\nmain()\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "R2"), f"R2 fired on a kwonly call: {findings}"
+
+
+def test_r2_python_kwonly_too_many_args_fires(tmp_path):
+    """R2 (Python): three arguments against `def f(a, *, b)` (two
+    passable in total) is still wrong."""
+    _write(tmp_path, "defs.py", "def f(a, *, b):\n    return b\n")
+    _write(
+        tmp_path, "main.py",
+        "from defs import f\n\n\ndef main():\n    return f(1, 2, 3)\n\n\nmain()\n",
+    )
+    findings = _run(tmp_path)
+    assert _rule_ids(findings, "R2", "main.py"), "R2 did not fire on f(1, 2, 3)"
+
+
+def test_b3_python_kwonly_call_is_clean(tmp_path):
+    """B3 (same file): `f(1, b=2)` against `def f(a, *, b)` in the
+    same file is correct."""
+    _write(
+        tmp_path, "a.py",
+        "def f(a, *, b):\n    return b\n\n\ndef main():\n    return f(1, b=2)\n\n\nmain()\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "B3"), f"B3 fired on a kwonly call: {findings}"
+
+
+def test_b3_python_kwonly_too_many_args_fires(tmp_path):
+    """B3 (same file): `f(1, 2, 3)` against `def f(a, *, b)` is
+    wrong (two passable in total)."""
+    _write(
+        tmp_path, "a.py",
+        "def f(a, *, b):\n    return b\n\n\ndef main():\n    return f(1, 2, 3)\n\n\nmain()\n",
+    )
+    findings = _run(tmp_path)
+    assert _rule_ids(findings, "B3", "a.py"), "B3 did not fire on f(1, 2, 3)"
+
+
+def test_js_regex_fallback_positional_counts(tmp_path):
+    """Symbol table (regex fallback, no Tree-sitter): destructured
+    and arrow parameters get the right positional count — the old
+    fallback split `f({a, b}, c)` into three parameters and read
+    an arrow's BODY as its parameters."""
+    from codescope.symbol_table import SymbolTable, _collect_js_regex
+
+    table = SymbolTable()
+    text = (
+        "export const join = (...parts) => parts.join(' ');\n"
+        "function show({title, body}) { return title; }\n"
+        "const f = (a, b) => a + b;\n"
+        "const g = x => x * 2;\n"
+        "const h = ({a, b}, c) => a;\n"
+    )
+    _collect_js_regex(table, "test.js", text)
+    got = {name: defs[0] for name, defs in table.functions.items()}
+    assert got["show"].params == ["title", "body"]
+    assert got["show"].positional_count == 1
+    assert got["join"].params == ["parts"]
+    assert got["join"].has_varargs is True
+    assert got["f"].params == ["a", "b"]
+    assert got["f"].positional_count == 2
+    assert got["g"].params == ["x"]
+    assert got["g"].positional_count == 1
+    assert got["h"].params == ["a", "b", "c"]
+    assert got["h"].positional_count == 2
+
+
 def test_r5_callback_reference_is_not_dead(tmp_path):
     """R5: a function passed as a callback, stored in a dict, or read
     as module.func is USED, even though it is never called directly
@@ -601,6 +718,32 @@ def test_b4_docs_conf_py_theme_not_flagged(tmp_path):
     )
     findings = _run(tmp_path)
     assert not _rule_ids(findings, "B4"), f"B4 fired on a docs theme import: {findings}"
+
+
+def test_b4_import_of_vendored_module_not_flagged(tmp_path):
+    """B4: excluding a vendored file from the rule run must not make
+    an import of it read as missing. fmt's release.py imports its
+    vendored support/docopt.py; after the vendored exclusion the
+    re-scan reported B4 'Module docopt ... does not exist' — the
+    file exists on disk, so B4 must resolve against every file in
+    the working copy (all_files), not just the files rules run on.
+    A genuinely missing import in the same project still fires."""
+    _write(tmp_path, "support/docopt.py",
+           "# Copyright (c) 2013 Vladimir Keleshev\n"
+           "# This file is a copy of the docopt library.\n"
+           "def docopt(doc):\n    return {}\n")
+    _write(tmp_path, "release.py",
+           "import docopt\nimport definitely_not_a_real_module_xyz\n\n\nprint(docopt.docopt('usage'))\n")
+    files = input_mod.discover_files(tmp_path)
+    assert [p.as_posix() for p in files] == ["release.py"], \
+        f"vendored file in rule run: {files}"
+    all_files = input_mod.discover_files(tmp_path, include_vendored=True)
+    table = symbol_table.build(tmp_path, files, all_files=all_files)
+    findings = rules.run_all(tmp_path, files, table)
+    b4 = _rule_ids(findings, "B4", "release.py")
+    assert all("definitely_not_a_real_module_xyz" in f.message for f in b4), \
+        f"B4 fired on the vendored docopt import: {findings}"
+    assert b4, "B4 did not fire on the genuinely missing import"
 
 
 def test_b1_js_dirname_is_a_known_global(tmp_path):

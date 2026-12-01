@@ -111,10 +111,18 @@ def _prepare_source(source: str, work_root: Path | None) -> tuple[Path, str, lis
     raise ValueError(f"source not found: {source}")
 
 
-def _discover_files(root: Path) -> list[Path]:
-    """Relative source + manifest files under root, skipping EXCLUDE_DIRS."""
+def _discover_files(root: Path, include_vendored: bool = False) -> list[Path]:
+    """Relative source + manifest files under root, skipping EXCLUDE_DIRS.
+
+    With *include_vendored* the vendored filter is off: the scanner
+    uses that list only as the symbol table's ``all_files`` (module
+    existence for B4), never as the rule-run file list.
+    """
     if input_mod is not None:
-        return [Path(p) for p in input_mod.discover_files(root)]
+        return [Path(p) for p in input_mod.discover_files(
+            root, include_vendored=include_vendored)]
+    from .vendored import is_vendored
+
     found: list[Path] = []
     manifest_names = MANIFEST_FILES
     for path in sorted(root.rglob("*")):
@@ -124,16 +132,79 @@ def _discover_files(root: Path) -> list[Path]:
             continue
         rel = path.relative_to(root)
         if path.suffix.lower() in SOURCE_EXTENSIONS or rel.name in manifest_names:
-            found.append(rel)
+            if include_vendored or not is_vendored(root, rel):
+                found.append(rel)
     return found
+
+
+def _count_all_files(root: Path) -> int:
+    """Every file in the working copy except EXCLUDE_DIRS.
+
+    This is the file universe the external tools can report on —
+    Semgrep scans workflow YAML, Trivy/OSV scan lockfiles, Gitleaks
+    scans everything — so it is the honest denominator next to
+    files_scanned (the source files the own rules analysed).
+    """
+    count = 0
+    for path in root.rglob("*"):
+        if not path.is_file():
+            continue
+        if any(part in EXCLUDE_DIRS for part in path.relative_to(root).parts):
+            continue
+        count += 1
+    return count
+
+
+def _warn_trivy_uv_lock(findings: list[Finding], warnings: list[str]) -> None:
+    """Warn when Trivy reports nothing on a uv.lock that OSV flags.
+
+    Verified 2026-12-01 (fix round 3): Trivy 0.76.2 with a current
+    vulnerability DB parses uv.lock and lists its packages, but
+    matches NO vulnerabilities against it — a minimal uv.lock with
+    urllib3 2.4.0 gives Trivy 0 while the same pin in
+    requirements.txt / Pipfile.lock gives 10 / 8, and OSV-Scanner
+    reports 98 on jinja's uv.lock. That is a tool difference, not a
+    CodeScope input problem (the file is fed to Trivy as-is), so
+    there is no code fix — but a bare "trivy 0" must not read as
+    "clean" when OSV found vulnerabilities in the same file.
+    """
+    osv_uv = sum(
+        1 for f in findings
+        if f.tool == "osv" and f.file.endswith("uv.lock")
+    )
+    trivy_uv = sum(
+        1 for f in findings
+        if f.tool == "trivy" and f.file.endswith("uv.lock")
+    )
+    if osv_uv and not trivy_uv:
+        warnings.append(
+            f"Trivy reports no vulnerabilities in uv.lock, but "
+            f"OSV-Scanner found {osv_uv} there. Trivy 0.76.2 parses "
+            f"uv.lock but matches no vulnerabilities against it "
+            f"(verified 2026-12-01, current vulnerability DB) — the "
+            f"OSV number is the one to trust for that file."
+        )
 
 
 def scan(source: str, db_path, work_root=None) -> dict:
     """Run a full scan and persist it. Returns the summary dict:
 
-    {scan_id, source, files_scanned, findings, counts, warnings}
+    {scan_id, source, files_scanned, files_total,
+     files_with_findings, findings, counts, warnings}
     where findings is a list of Finding objects and counts is
     {"severity": {...}, "category": {...}}.
+
+    The three file numbers mean different things, and the output
+    must not blur them (fix round 3, 2026-12-01 — the old output
+    said just "N files scanned" while tool findings could point at
+    files that count never included, e.g. sinatra's workflow YAML
+    or turbine's yarn.lock; a scan once reported "done" with 0
+    files scanned and 122 findings):
+    - files_scanned: source + manifest files the own rules
+      analysed (input.discover_files, minus vendored files).
+    - files_total: every file in the working copy except caches,
+      venvs and .git — the files the external tools can report on.
+    - files_with_findings: distinct files with at least one finding.
     """
     warnings: list[str] = []
     conn = store.init_db(db_path)
@@ -154,18 +225,29 @@ def scan(source: str, db_path, work_root=None) -> dict:
         conn.close()
         return {
             "scan_id": scan_id, "source": source, "files_scanned": 0,
+            "files_total": 0, "files_with_findings": 0,
             "findings": [], "counts": {"severity": {}, "category": {}},
             "warnings": warnings + [f"source preparation failed: {exc}"],
         }
 
+    # Fresh vendored state for this working copy (the detector caches
+    # per root; a long-lived process re-scanning the same directory
+    # must not reuse another scan's answer).
+    from .vendored import clear_cache as _clear_vendored_cache
+    _clear_vendored_cache()
+
     files = _discover_files(root)
-    store.set_files_scanned(conn, scan_id, len(files))
+    files_total = _count_all_files(root)
+    store.set_files_scanned(conn, scan_id, len(files), files_total)
     findings: list[Finding] = []
 
     # 1. Own rules (R1-R10, B1-B6, SYNTAX) — guarded, other wave's modules.
     if rules_mod is not None and symbol_table_mod is not None:
         try:
-            table = symbol_table_mod.build(root, files)
+            # all_files (vendored included) is only the module-
+            # existence list for B4; no rule runs on vendored files.
+            all_files = _discover_files(root, include_vendored=True)
+            table = symbol_table_mod.build(root, files, all_files=all_files)
             findings.extend(rules_mod.run_all(root, files, table))
         except Exception as exc:  # a rule bug must not kill the scan
             warnings.append(f"core rules failed: {exc}")
@@ -202,6 +284,7 @@ def scan(source: str, db_path, work_root=None) -> dict:
 
     # 4. Dedup, save, summarise.
     findings = dedup_findings(findings)
+    _warn_trivy_uv_lock(findings, warnings)
     store.save_findings(conn, scan_id, findings)
     conn.close()
 
@@ -213,6 +296,8 @@ def scan(source: str, db_path, work_root=None) -> dict:
         "scan_id": scan_id,
         "source": source,
         "files_scanned": len(files),
+        "files_total": files_total,
+        "files_with_findings": len({f.file for f in findings if f.file}),
         "findings": findings,
         "counts": counts,
         "warnings": warnings,

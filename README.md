@@ -53,10 +53,11 @@ analyzed; scan the source project. A ZIP with one top-level folder
 | Java, Go, C, C++, C#, Ruby, PHP, Rust, Kotlin | Not yet | Semgrep, Lizard, jscpd, Trivy, OSV-Scanner, Gitleaks (Ruff is Python-only, Biome is JS/TS-only) |
 
 Dependency checks (F1) cover Python (`requirements.txt`, `pyproject.toml`),
-JavaScript/TypeScript (`package.json`), Java (`pom.xml`) and Go (`go.mod`)
-fully. Rust (`Cargo.toml`), Ruby (`Gemfile`) and PHP (`composer.json`)
-manifests are parsed and checked against the deprecated list; their
-outdated checks have no registry client yet.
+JavaScript/TypeScript (`package.json`), Rust (`Cargo.toml` via crates.io),
+Ruby (`Gemfile` via RubyGems) and PHP (`composer.json` via Packagist) —
+outdated, deprecated and end-of-life checks against the public registries.
+Java (`pom.xml`) and Go (`go.mod`) manifests are parsed and checked against
+the deprecated list; their outdated checks have no registry client yet.
 
 ## External tools
 
@@ -160,7 +161,7 @@ file, and assert the clean file has none.
 
 ```bash
 .venv/bin/python -m pytest tests/ -q
-# 126 passed
+# 157 passed
 ```
 
 ## Limits
@@ -181,9 +182,18 @@ file, and assert the clean file has none.
   lookups.** If the network fails, those checks fail open (no finding,
   warning logged). Semgrep needs internet on its first run to fetch its
   ruleset; it is cached after that.
-- **"Files scanned" counts source files only.** External tools scan the
-  whole working copy, so their findings can point at files outside that
-  count (workflow files, lockfiles).
+- **"Files scanned" is three numbers.** A scan reports the source files
+  scanned (the files the own rules analysed, vendored files excluded),
+  the files in the project (everything except caches, venvs and `.git` —
+  the files the external tools can report on), and the files with
+  findings. External tools scan the whole working copy, so their
+  findings can point at files outside the source count (workflow files,
+  lockfiles).
+- **Vendored files are excluded.** Third-party code bundled in the
+  project (a `vendor/` tree, a copied library, a generated file) is not
+  scanned as the project's own code. Dependency manifests and lockfiles
+  are always checked — their vulnerability findings are the project's
+  own.
 
 ## History
 

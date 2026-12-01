@@ -15,6 +15,9 @@ from codescope import future, input as input_mod
 def _no_network(monkeypatch):
     monkeypatch.setattr(future, "pypi_info", lambda pkg: None)
     monkeypatch.setattr(future, "npm_info", lambda pkg: None)
+    monkeypatch.setattr(future, "crates_info", lambda pkg: None)
+    monkeypatch.setattr(future, "rubygems_info", lambda pkg: None)
+    monkeypatch.setattr(future, "packagist_info", lambda pkg: None)
 
 
 def _project(tmp_path: Path, manifest: str, code: dict):
@@ -184,7 +187,7 @@ def test_pyproject_deprecated_used_is_high(tmp_path):
 
 
 def test_cargo_clean_dependency_has_no_finding(tmp_path):
-    """F1: a normal Cargo.toml dependency with no registry client
+    """F1: a normal Cargo.toml dependency with no registry data
     produces no finding — the check fails open, it must not invent
     outdated warnings for a registry it cannot query."""
     (tmp_path / "Cargo.toml").write_text(
@@ -193,3 +196,116 @@ def test_cargo_clean_dependency_has_no_finding(tmp_path):
     files = input_mod.discover_files(tmp_path)
     findings = future.check_dependencies(tmp_path, files)
     assert [f for f in findings if "serde" in f.message] == []
+
+
+# --- Regression tests: registry clients (2026-12-01, fix round 3) ---
+# The clients themselves are stubbed here (no network in tests); the
+# live APIs were verified by hand against crates.io / RubyGems /
+# Packagist (see the multi-language test report).
+
+
+def _registry(monkeypatch, **clients):
+    """Stub registry clients with canned latest-version answers
+    (or None to simulate a failed lookup)."""
+    for name, answer in clients.items():
+        if answer is None:
+            monkeypatch.setattr(future, name, lambda pkg: None)
+        else:
+            monkeypatch.setattr(future, name, lambda pkg, a=answer: dict(a))
+
+
+def test_crates_outdated_fires(tmp_path, monkeypatch):
+    """F1: a Cargo dependency pinned behind the crates.io latest
+    version fires (ripgrep's 52 Cargo deps used to give 0 F1)."""
+    _registry(monkeypatch, crates_info={
+        "latest": "1.0.229", "yanked": False,
+        "last_release": "2026-07-18T23:05:13Z"})
+    (tmp_path / "Cargo.toml").write_text(
+        "[dependencies]\nserde = \"1.0\"\n", encoding="utf-8")
+    (tmp_path / "main.rs").write_text("use serde::Serialize;\n", encoding="utf-8")
+    files = input_mod.discover_files(tmp_path)
+    findings = future.check_dependencies(tmp_path, files)
+    f1 = [f for f in findings if f.rule_id == "F1" and "serde" in f.message]
+    assert len(f1) == 1
+    assert "1.0.229" in f1[0].message
+
+
+def test_crates_current_has_no_finding(tmp_path, monkeypatch):
+    """F1: a Cargo dependency already at the latest version is clean."""
+    _registry(monkeypatch, crates_info={
+        "latest": "1.0.229", "yanked": False,
+        "last_release": "2026-07-18T23:05:13Z"})
+    (tmp_path / "Cargo.toml").write_text(
+        "[dependencies]\nserde = \"1.0.229\"\n", encoding="utf-8")
+    (tmp_path / "main.rs").write_text("use serde::Serialize;\n", encoding="utf-8")
+    files = input_mod.discover_files(tmp_path)
+    findings = future.check_dependencies(tmp_path, files)
+    assert [f for f in findings if "serde" in f.message] == []
+
+
+def test_rubygems_outdated_fires(tmp_path, monkeypatch):
+    """F1: a Gemfile gem pinned behind the RubyGems latest fires."""
+    _registry(monkeypatch, rubygems_info={
+        "latest": "3.2.9", "yanked": False,
+        "last_release": "2026-11-20T23:14:58Z"})
+    (tmp_path / "Gemfile").write_text(
+        "gem 'rack', '~> 2.0'\n", encoding="utf-8")
+    (tmp_path / "app.rb").write_text("require 'rack'\n", encoding="utf-8")
+    files = input_mod.discover_files(tmp_path)
+    findings = future.check_dependencies(tmp_path, files)
+    f1 = [f for f in findings if f.rule_id == "F1" and "rack" in f.message]
+    assert len(f1) == 1
+    assert "3.2.9" in f1[0].message
+
+
+def test_packagist_outdated_and_abandoned(tmp_path, monkeypatch):
+    """F1: a composer dependency pinned behind the Packagist latest
+    fires; an abandoned package fires the deprecated check instead."""
+    _registry(monkeypatch, packagist_info={
+        "latest": "4.16.0", "yanked": False,
+        "last_release": "2026-11-29T20:38:12+00:00"})
+    (tmp_path / "composer.json").write_text(
+        '{"require": {"slim/slim": "^4.0"}}', encoding="utf-8")
+    (tmp_path / "index.php").write_text(
+        "<?php\nuse Slim\\App;\n", encoding="utf-8")
+    files = input_mod.discover_files(tmp_path)
+    findings = future.check_dependencies(tmp_path, files)
+    f1 = [f for f in findings if f.rule_id == "F1" and "slim/slim" in f.message]
+    assert len(f1) == 1
+    assert "4.16.0" in f1[0].message
+
+    _registry(monkeypatch, packagist_info={
+        "latest": "1.0.0", "yanked": False, "last_release": None,
+        "deprecated": "Package abandoned; use new/pkg instead."})
+    (tmp_path / "composer.json").write_text(
+        '{"require": {"old/pkg": "^1.0"}}', encoding="utf-8")
+    files = input_mod.discover_files(tmp_path)
+    findings = future.check_dependencies(tmp_path, files)
+    f1 = [f for f in findings if f.rule_id == "F1" and "old/pkg" in f.message]
+    assert len(f1) == 1
+    assert f1[0].severity == "Low"  # listed but never imported in code
+    assert "abandoned" in f1[0].message.lower()
+
+
+def test_registry_failure_fails_open(tmp_path, monkeypatch):
+    """F1: a registry lookup that returns None (network down, 404,
+    unknown package) produces no finding — never an invented one."""
+    _registry(monkeypatch, crates_info=None, rubygems_info=None,
+              packagist_info=None)
+    (tmp_path / "Cargo.toml").write_text(
+        "[dependencies]\nserde = \"1.0\"\n", encoding="utf-8")
+    (tmp_path / "Gemfile").write_text("gem 'rack', '~> 2.0'\n", encoding="utf-8")
+    (tmp_path / "composer.json").write_text(
+        '{"require": {"slim/slim": "^4.0"}}', encoding="utf-8")
+    files = input_mod.discover_files(tmp_path)
+    findings = future.check_dependencies(tmp_path, files)
+    assert [f for f in findings if f.rule_id == "F1"] == []
+
+
+def test_version_tuple_strips_leading_v(tmp_path):
+    """Packagist versions can carry a leading 'v' ('v4.16.0');
+    the 'v' is not part of the number."""
+    assert future._version_tuple("v4.16.0") == (4, 16, 0)
+    assert future._version_tuple("4.16.0") == (4, 16, 0)
+    assert future._major_behind("4.0", "4.16.0") is False
+    assert future._major_behind("3.0", "4.16.0") is True
