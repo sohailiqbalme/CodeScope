@@ -67,15 +67,14 @@ def test_biome_format_on_docs_dropped(tmp_path):
         assert findings == [], f"Biome format on {doc} was not dropped"
 
 
-def test_biome_format_on_js_downgraded_to_low(tmp_path):
-    """Biome: a formatting finding on a real code file is kept but
-    downgraded to Low — formatting is not a Critical code error."""
+def test_biome_format_on_js_dropped(tmp_path):
+    """Biome: a pure formatting finding on a real code file is dropped
+    entirely (2026-12-01 round 2) — it carries no line number and no
+    code-quality signal, and formatting is fixed mechanically by
+    `biome check --write`. Real lint is still kept (next test)."""
     findings = normalizer.normalize(
         "biome", _biome_raw(str(tmp_path / "app.js"), "format", "error", 5), tmp_path)
-    assert len(findings) == 1
-    assert findings[0].severity == "Low"
-    assert findings[0].file == "app.js"
-    assert findings[0].line == 5
+    assert findings == [], "Biome format on a code file was not dropped"
 
 
 def test_biome_real_lint_on_js_kept(tmp_path):
@@ -125,6 +124,17 @@ def test_jscpd_docs_duplicate_dropped(tmp_path):
     findings = normalizer.normalize(
         "jscpd",
         _jscpd_raw(str(tmp_path / "docs/a.md"), str(tmp_path / "docs/b.md")),
+        tmp_path,
+    )
+    assert findings == []
+
+
+def test_jscpd_same_file_duplicate_dropped(tmp_path):
+    """jscpd: duplication inside ONE file (repeated wrappers, platform
+    branches) is not a cross-file problem — it is dropped."""
+    findings = normalizer.normalize(
+        "jscpd",
+        _jscpd_raw(str(tmp_path / "src/a.py"), str(tmp_path / "src/a.py")),
         tmp_path,
     )
     assert findings == []

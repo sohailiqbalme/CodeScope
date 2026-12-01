@@ -217,15 +217,20 @@ def _parse_biome(data: dict, root: Path) -> list[Finding]:
 
     Noise control (measured on 5 real projects, 2026-12-01): Biome
     also lints documentation, so its findings on .md/.svg/.yaml/.yml/
-    .html files are dropped, and pure formatting findings ("format")
-    are downgraded to Low — formatting a README is not a Critical
-    code error. Real lint findings on code files are kept as reported.
+    .html files are dropped. Pure formatting findings ("format") are
+    dropped entirely: they carry no line number (line 0), one per
+    file, with only the generic message "Formatter would have
+    printed the following content" — no code-quality signal, and
+    formatting is fixed mechanically by `biome check --write`.
+    Real lint findings on code files are kept as reported.
     """
     findings: list[Finding] = []
     for diag in data.get("diagnostics") or []:
         category_field = diag.get("category") or ""
         code = diag.get("code") or ""
         rule_id = f"{category_field}/{code}" if code else (category_field or "biome")
+        if rule_id == "format":
+            continue  # pure formatting: no signal, dropped (see docstring)
         loc = diag.get("location") or {}
         path = ""
         line, col = 0, 0
@@ -258,8 +263,6 @@ def _parse_biome(data: dict, root: Path) -> list[Finding]:
             except (TypeError, ValueError, IndexError):
                 line = 0
         severity = map_severity(diag.get("severity"))
-        if rule_id == "format":
-            severity = "Low"  # formatting is not a Critical code error
         findings.append(Finding(
             tool="biome", rule_id=rule_id,
             category="error" if severity in ("Critical", "High") else "warning",
@@ -382,12 +385,17 @@ def _is_test_file(rel_path: str) -> bool:
 def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
     """Parse jscpd duplicates, keeping only code-to-code duplication.
 
-    A duplicate is kept only when BOTH files are code files and
-    neither is a test file: duplicated test setup and duplicated
-    documentation are normal, and duplicated translation strings
-    (.po files) are not a code problem at all. The runner keeps
-    --min-tokens 20 (the default 50 hides small-project duplication
-    entirely); the normalizer filter is what stops the flood.
+    A duplicate is kept only when BOTH files are code files, neither
+    is a test file, and the two files are DIFFERENT files: duplicated
+    test setup and duplicated documentation are normal, duplicated
+    translation strings (.po files) are not a code problem at all,
+    and duplication inside ONE file (repeated API wrappers, platform
+    if/else branches, repeated example blocks) is visible to its
+    author in one screen and is usually intentional — the
+    whole-project signal is the same code in two places that can
+    drift apart. The runner keeps --min-tokens 20 (the default 50
+    hides small-project duplication entirely); the normalizer filter
+    is what stops the flood.
     """
     findings: list[Finding] = []
     for dup in data.get("duplicates") or []:
@@ -395,6 +403,8 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
         second = dup.get("secondFile") or {}
         first_rel = _rel(first.get("name"), root)
         second_rel = _rel(second.get("name"), root)
+        if first_rel == second_rel:
+            continue  # same-file repetition, not cross-file duplication
         if (
             Path(first_rel).suffix.lower() not in _CODE_EXTENSIONS
             or Path(second_rel).suffix.lower() not in _CODE_EXTENSIONS

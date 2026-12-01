@@ -48,6 +48,10 @@ class FunctionDef:
     # collide across files (R3) and is not project-level dead code (R5).
     is_nested: bool = False
     decorated: bool = False  # True if the def has any decorator
+    # True for an @overload signature (or a TS overload signature with
+    # no body): one implementation with several signatures is not a
+    # duplicate definition (B2/R3 must not count the signatures).
+    is_overload: bool = False
 
 
 @dataclass
@@ -61,6 +65,13 @@ class Import:
     # Extra shape info (defaulted):
     guarded: bool = False  # True if inside try/if/function (optional import)
     names: list[str] = field(default_factory=list)  # binding names it brings in
+    # Original names before any ``as`` alias (``from x import f as g``
+    # imports ``f``). Empty for a plain ``import x`` (that brings in a
+    # module, not a function name) and for JS namespace imports.
+    source_names: list[str] = field(default_factory=list)
+    # Relative-import level (``from ..x import y`` has level 2); 0 for
+    # absolute imports and JS imports.
+    level: int = 0
 
 
 @dataclass
@@ -73,6 +84,14 @@ class CallSite:
     col: int = 0
     arg_count: int | None = None  # None when the count is ambiguous (*args)
     is_attribute: bool = False  # True for obj.name(...) calls
+    # True when the callee name is bound in the enclosing function at
+    # the call site (a parameter, a walrus/assignment target, a local
+    # variable): the call resolves to that local binding, NOT to any
+    # top-level definition of the same name elsewhere in the project.
+    # This is what stops R2 flagging pytest fixtures (``httpbin``),
+    # callbacks passed as parameters (``func``) and walrus-bound
+    # file methods (``tell``).
+    locally_bound: bool = False
 
 
 @dataclass
@@ -124,6 +143,18 @@ class SymbolTable:
     files: list[str] = field(default_factory=list)  # relative POSIX paths
     js_fallback_files: list[str] = field(default_factory=list)
     dunder_all: set[str] = field(default_factory=set)  # names in __all__
+    # Names loaded (read) anywhere in the project: bare ``name`` loads
+    # and attribute loads (``obj.name``). A function passed as a
+    # callback, stored in a dict, or assigned to a variable is USED
+    # even though it is never called directly — R5 must not call it
+    # dead. (Calls are a subset of loads; the two sets are kept
+    # separate so R5 can use both.)
+    name_uses: set[str] = field(default_factory=set)
+    # Original names imported anywhere, before any ``as`` alias:
+    # ``from ._types import is_prepared as _is_prepared`` imports
+    # ``is_prepared`` even though the binding in the importing file is
+    # ``_is_prepared`` — R5 must not call it dead.
+    imported_original_names: set[str] = field(default_factory=set)
 
 
 # ---------------------------------------------------------------------------
@@ -198,6 +229,18 @@ def _target_names(node) -> list[str]:
     return names
 
 
+def _is_overload_decorator(decorator_list) -> bool:
+    """True when one of the decorators is ``@overload`` (``typing`` /
+    ``typing_extensions``): the def is one signature of an overloaded
+    function, not a separate definition."""
+    for decorator in decorator_list:
+        if isinstance(decorator, ast.Name) and decorator.id == "overload":
+            return True
+        if isinstance(decorator, ast.Attribute) and decorator.attr == "overload":
+            return True
+    return False
+
+
 class _PythonCollector(ast.NodeVisitor):
     """Walk one Python file and fill the shared SymbolTable."""
 
@@ -211,6 +254,12 @@ class _PythonCollector(ast.NodeVisitor):
         # `if` branch or a `try` block: imports there are conditional /
         # lazy (optional), not unconditional top-level imports.
         self._guard_depth = 0
+        # Names bound in each enclosing function, innermost last:
+        # its parameters plus every name assigned inside it (walrus,
+        # assignment, for/with targets). A call to one of these names
+        # resolves to the local binding, not to a top-level definition
+        # of the same name in another file (see CallSite.locally_bound).
+        self._local_stack: list[set[str]] = []
 
     def _is_guarded(self) -> bool:
         return self._guard_depth > 0
@@ -218,6 +267,11 @@ class _PythonCollector(ast.NodeVisitor):
     # -- bookkeeping ------------------------------------------------------
     def _define(self, name: str):
         self._defined.add(name)
+        if self._local_stack:
+            self._local_stack[-1].add(name)
+
+    def _is_locally_bound(self, name: str) -> bool:
+        return any(name in scope for scope in self._local_stack)
 
     def _record_call(self, node: ast.Call):
         func = node.func
@@ -243,6 +297,7 @@ class _PythonCollector(ast.NodeVisitor):
             col=node.col_offset,
             arg_count=arg_count,
             is_attribute=is_attr,
+            locally_bound=self._is_locally_bound(name),
         )
         self.table.calls.setdefault(self.file, []).append(site)
         if self._function_stack:
@@ -267,6 +322,7 @@ class _PythonCollector(ast.NodeVisitor):
             is_method=self._class_depth > 0,
             is_nested=bool(self._function_stack),
             decorated=bool(node.decorator_list),
+            is_overload=_is_overload_decorator(node.decorator_list),
         )
         self.table.functions.setdefault(node.name, []).append(funcdef)
         for decorator in node.decorator_list:
@@ -274,6 +330,15 @@ class _PythonCollector(ast.NodeVisitor):
         for default in args.defaults + args.kw_defaults:
             if default is not None:
                 self.visit(default)
+        # The function's own local scope: parameters first, so a call
+        # to a parameter name inside the body is locally bound.
+        # _define() below adds assigned names to this set too.
+        local_scope: set[str] = set(params)
+        if args.vararg is not None:
+            local_scope.add(args.vararg.arg)
+        if args.kwarg is not None:
+            local_scope.add(args.kwarg.arg)
+        self._local_stack.append(local_scope)
         for param in params:
             self._define(param)
         if node.returns is not None:
@@ -285,6 +350,7 @@ class _PythonCollector(ast.NodeVisitor):
                 self.visit(stmt)
         finally:
             self._guard_depth -= 1
+            self._local_stack.pop()
         self._function_stack.pop()
 
     visit_AsyncFunctionDef = visit_FunctionDef
@@ -332,15 +398,27 @@ class _PythonCollector(ast.NodeVisitor):
     visit_TryStar = visit_Try
 
     def visit_Lambda(self, node: ast.Lambda):
+        local_scope: set[str] = set()
         for arg in node.args.args + node.args.kwonlyargs:
-            self._define(arg.arg)
-        self.visit(node.body)
+            local_scope.add(arg.arg)
+        if node.args.vararg is not None:
+            local_scope.add(node.args.vararg.arg)
+        if node.args.kwarg is not None:
+            local_scope.add(node.args.kwarg.arg)
+        self._local_stack.append(local_scope)
+        try:
+            for name in local_scope:
+                self._define(name)
+            self.visit(node.body)
+        finally:
+            self._local_stack.pop()
 
     # -- imports ----------------------------------------------------------
     def visit_Import(self, node: ast.Import):
         for alias in node.names:
             bound = alias.asname or alias.name.split(".")[0]
             self._define(bound)
+            self.table.imported_original_names.add(alias.name.split(".")[0])
             self.table.imports.setdefault(self.file, []).append(
                 Import(module=alias.name, file=self.file, line=node.lineno,
                        guarded=self._is_guarded(),
@@ -354,15 +432,21 @@ class _PythonCollector(ast.NodeVisitor):
     def visit_ImportFrom(self, node: ast.ImportFrom):
         module = node.module or ""
         names: list[str] = []
+        source_names: list[str] = []
         for alias in node.names:
             if alias.name == "*":
                 continue
             bound = alias.asname or alias.name
             self._define(bound)
             names.append(bound)
+            # The original name, before any `as` alias (R5, and the R3
+            # wrapper check: `from x import f as g` still imports `f`).
+            source_names.append(alias.name)
+            self.table.imported_original_names.add(alias.name)
         self.table.imports.setdefault(self.file, []).append(
             Import(module=module, file=self.file, line=node.lineno,
-                   guarded=self._is_guarded(), names=names)
+                   guarded=self._is_guarded(), names=names,
+                   source_names=source_names, level=node.level)
         )
         if module:
             top = module.split(".")[0]
@@ -438,6 +522,14 @@ class _PythonCollector(ast.NodeVisitor):
             self.visit(cond)
 
     # -- calls, config, SQL, API strings -----------------------------------
+    def visit_Name(self, node: ast.Name):
+        # A name that is LOADED anywhere is used there — including when
+        # it is passed as a callback, stored in a dict, or assigned to
+        # a variable instead of being called directly (R5). Store
+        # targets are bindings, not uses, and are not recorded.
+        if isinstance(node.ctx, ast.Load):
+            self.table.name_uses.add(node.id)
+
     def visit_Call(self, node: ast.Call):
         self._record_call(node)
         self.generic_visit(node)
@@ -456,6 +548,10 @@ class _PythonCollector(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Attribute(self, node: ast.Attribute):
+        # ``module.func`` / ``obj.attr`` loads the attribute name too
+        # (e.g. ``termui.hidden_prompt_func`` reads that function).
+        if isinstance(node.ctx, ast.Load):
+            self.table.name_uses.add(node.attr)
         if (
             isinstance(node.value, ast.Name)
             and node.value.id == "config"
@@ -504,6 +600,18 @@ _JS_GLOBALS = {
     "structuredClone",
 }
 
+# Parent node types under which a JS `identifier` is a DEFINITION
+# (binding) rather than a use — see the identifier branch of the
+# Tree-sitter walk in _collect_js_tree_sitter. Recording a definition
+# name as a use would make every function look used (R5 never fires).
+_JS_DEF_PARENT_TYPES = {
+    "function_declaration", "variable_declarator", "formal_parameters",
+    "parameters", "required_parameter", "optional_parameter",
+    "rest_pattern", "assignment_pattern", "import_specifier",
+    "export_specifier", "class_declaration", "object_pattern",
+    "array_pattern",
+}
+
 
 def _collect_js_regex(table: SymbolTable, file: str, text: str):
     """Fallback JS/TS scan with regular expressions (no Tree-sitter).
@@ -517,7 +625,13 @@ def _collect_js_regex(table: SymbolTable, file: str, text: str):
     for match in re.finditer(r"\bfunction\s*\*?\s+([A-Za-z_$][\w$]*)\s*\(", text):
         name = match.group(1)
         line = text.count("\n", 0, match.start()) + 1
-        params = _add_js_function(table, file, name, line, text, match.end())
+        params, after_paren = _add_js_function(
+            table, file, name, line, text, match.end())
+        # A TypeScript overload signature has no body: after the
+        # parameter list (and return-type annotation) comes ``;``,
+        # not ``{``.
+        is_overload = _js_signature_has_no_body(text, after_paren)
+        table.functions[name][-1].is_overload = is_overload
         defined.add(name)
         defined.update(params)
     for match in re.finditer(
@@ -527,7 +641,7 @@ def _collect_js_regex(table: SymbolTable, file: str, text: str):
     ):
         name = match.group(1)
         line = text.count("\n", 0, match.start()) + 1
-        params = _add_js_function(table, file, name, line, text, match.end())
+        params, _after = _add_js_function(table, file, name, line, text, match.end())
         defined.add(name)
         defined.update(params)
     for match in re.finditer(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\b", text):
@@ -559,6 +673,7 @@ def _collect_js_regex(table: SymbolTable, file: str, text: str):
             CallSite(name=name, file=file, line=line, col=col,
                      arg_count=None, is_attribute=False)
         )
+        table.name_uses.add(name)
     # Attribute calls obj.name( — record the attribute name.
     for match in re.finditer(r"\.\s*([A-Za-z_$][\w$]*)\s*\(", text):
         name = match.group(1)
@@ -567,6 +682,7 @@ def _collect_js_regex(table: SymbolTable, file: str, text: str):
             CallSite(name=name, file=file, line=line, col=0,
                      arg_count=None, is_attribute=True)
         )
+        table.name_uses.add(name)
     _collect_js_imports_and_strings(table, file, text)
     for imp in table.imports.get(file, []):
         defined.update(imp.names)
@@ -598,13 +714,39 @@ def _add_js_function(table, file, name, line, text, after_paren):
         i += 1
     if buf:
         params.append("".join(buf).strip())
-    params = [p.split("=")[0].strip() for p in params if p.strip()]
-    params = [p.lstrip("...") for p in params]
+    raw_params = [p.strip() for p in params if p.strip()]
+    # A ``...rest`` parameter takes any number of extra arguments and
+    # is never required; a parameter with a default is optional too.
+    has_varargs = any(p.startswith("...") for p in raw_params)
+    params = [p.split("=")[0].strip().lstrip("...") for p in raw_params]
+    min_args = sum(
+        1 for p in raw_params
+        if not p.startswith("...") and "=" not in p
+    )
     table.functions.setdefault(name, []).append(
         FunctionDef(name=name, file=file, line=line, params=params,
-                    calls=[], has_varargs=False, min_args=len(params))
+                    calls=[], has_varargs=has_varargs, min_args=min_args)
     )
-    return params
+    # Index just past the closing ")" of the parameter list, so a
+    # caller can tell a body-less overload signature (``;`` follows)
+    # from an implementation (``{`` follows). The loop breaks with
+    # ``i`` on the closing paren itself.
+    return params, i + 1
+
+
+def _js_signature_has_no_body(text: str, after_paren: int) -> bool:
+    """True when a JS/TS function declaration has no body: after the
+    parameter list (and any ``: return-type`` annotation) comes ``;``
+    before any ``{``. That is a TypeScript overload signature, not a
+    separate definition. (An object return type such as ``{a: string}``
+    on a signature is misread as a body — a known fallback
+    imprecision; the Tree-sitter path reads the tree instead.)"""
+    for ch in text[after_paren:after_paren + 500]:
+        if ch == ";":
+            return True
+        if ch == "{":
+            return False
+    return False
 
 
 _JS_IMPORT_BINDINGS_RE = re.compile(
@@ -640,13 +782,40 @@ def _js_import_binding_names(statement_text: str) -> list[str]:
     return names
 
 
+def _js_import_source_names(statement_text: str) -> list[str]:
+    """Original names a JS/TS import brings in, before any ``as`` alias.
+
+    ``import def, {a, b as c} from 'm'`` imports ``def``, ``a`` and
+    ``b``. A namespace import (``import * as ns``) brings in no single
+    name, so it contributes nothing — same rule as the R3 wrapper
+    check for Python.
+    """
+    match = _JS_IMPORT_BINDINGS_RE.search(statement_text)
+    if not match:
+        return []
+    names: list[str] = []
+    if match.group(1):
+        names.append(match.group(1))
+    if match.group(3):
+        for part in match.group(3).split(","):
+            part = part.strip()
+            if not part:
+                continue
+            if " as " in part:
+                names.append(part.split(" as ", 1)[0].strip())
+            else:
+                names.append(part)
+    return names
+
+
 def _collect_js_imports_and_strings(table: SymbolTable, file: str, text: str):
     for match in re.finditer(
         r"""import\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]""", text
     ):
         _record_js_import(table, file, match.group(1),
                           text.count("\n", 0, match.start()) + 1,
-                          names=_js_import_binding_names(match.group(0)))
+                          names=_js_import_binding_names(match.group(0)),
+                          source_names=_js_import_source_names(match.group(0)))
     for match in re.finditer(r"""require\(\s*['"]([^'"]+)['"]\s*\)""", text):
         _record_js_import(table, file, match.group(1),
                           text.count("\n", 0, match.start()) + 1)
@@ -657,11 +826,13 @@ def _collect_js_imports_and_strings(table: SymbolTable, file: str, text: str):
 
 
 def _record_js_import(table: SymbolTable, file: str, module: str, line: int,
-                      names: list[str] | None = None):
+                      names: list[str] | None = None,
+                      source_names: list[str] | None = None):
     is_local = module.startswith(".") or module.startswith("/")
     table.imports.setdefault(file, []).append(
         Import(module=module, file=file, line=line, is_local=is_local,
-               names=list(names or []))
+               names=list(names or []),
+               source_names=list(source_names or []))
     )
     if not is_local:
         if module.startswith("@"):
@@ -693,18 +864,26 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str):
             "utf-8", errors="replace"
         )
 
-    def walk(node, current_func: FunctionDef | None = None):
+    def walk(node, current_func: FunctionDef | None = None,
+             parent_type: str | None = None):
         ntype = node.type
         if ntype == "function_declaration":
             name_node = node.child_by_field_name("name")
             if name_node is not None:
                 name = node_text(name_node)
-                params = _ts_params(node, text_bytes)
+                params, min_args, has_varargs = _ts_params(node, text_bytes)
+                # A TypeScript overload signature has no body (no
+                # statement_block): it is one signature of the function,
+                # not a separate definition.
+                has_body = any(
+                    c.type == "statement_block" for c in node.children
+                )
                 funcdef = FunctionDef(
                     name=name, file=file,
                     line=node.start_point[0] + 1, params=params, calls=[],
-                    has_varargs=False, min_args=len(params),
+                    has_varargs=has_varargs, min_args=min_args,
                     is_nested=current_func is not None,
+                    is_overload=not has_body,
                 )
                 table.functions.setdefault(name, []).append(funcdef)
                 defined.add(name)
@@ -719,11 +898,12 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str):
                     "arrow_function", "function_expression", "function"
                 ):
                     name = node_text(name_node)
-                    params = _ts_params(value_node, text_bytes)
+                    params, min_args, has_varargs = _ts_params(
+                        value_node, text_bytes)
                     funcdef = FunctionDef(
                         name=name, file=file,
                         line=node.start_point[0] + 1, params=params, calls=[],
-                        has_varargs=False, min_args=len(params),
+                        has_varargs=has_varargs, min_args=min_args,
                         is_nested=current_func is not None,
                     )
                     table.functions.setdefault(name, []).append(funcdef)
@@ -773,7 +953,27 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str):
             # name and is not the value of a variable declarator. (The
             # declarator branch above handles named arrows; this branch
             # catches callbacks passed straight to another call.)
-            defined.update(_ts_params(node, text_bytes))
+            defined.update(_ts_params(node, text_bytes)[0])
+        elif ntype == "identifier":
+            # A name being READ (not defined): a call callee, a value
+            # passed to another function, a callback stored in a
+            # variable. Definition names are skipped via parent_type:
+            # the name of a function, variable, parameter or import is
+            # a binding, not a use — recording it would make every
+            # function look used and R5 would never fire.
+            if parent_type not in _JS_DEF_PARENT_TYPES:
+                table.name_uses.add(node_text(node))
+        elif ntype == "shorthand_property_identifier":
+            # `{detect}` in an object literal reads `detect`; in a
+            # destructuring pattern (`const {detect} = x`) it binds
+            # it instead, which is not a use.
+            if parent_type == "object":
+                table.name_uses.add(node_text(node))
+        elif ntype == "property_identifier":
+            # `obj.prop` reads `prop`; an object-literal key or a
+            # method-definition name does not.
+            if parent_type == "member_expression":
+                table.name_uses.add(node_text(node))
         elif ntype == "import_statement":
             src = node.child_by_field_name("source")
             if src is not None:
@@ -792,17 +992,44 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str):
                 raw, file, node.start_point[0] + 1, table
             )
         for child in node.children:
-            walk(child, current_func)
+            walk(child, current_func, ntype)
 
     walk(tree.root_node)
     table.variables[file] = defined | _JS_GLOBALS
 
 
-def _ts_params(func_node, text_bytes: bytes) -> list[str]:
-    """Parameter names of a Tree-sitter function node.
+def _ts_param_name(node, text_bytes: bytes) -> str | None:
+    """Name bound by one Tree-sitter parameter node.
+
+    The ``pattern`` field holds the identifier in the TypeScript
+    grammar, but in the plain JavaScript grammar a ``rest_pattern``
+    (``...args``) has no ``pattern`` field — the identifier is its
+    first named child. Both shapes are handled.
+    """
+    pat = node.child_by_field_name("pattern")
+    if pat is not None:
+        return text_bytes[pat.start_byte:pat.end_byte].decode(
+            "utf-8", errors="replace"
+        )
+    for child in node.children:
+        if child.is_named and child.type == "identifier":
+            return text_bytes[child.start_byte:child.end_byte].decode(
+                "utf-8", errors="replace"
+            )
+    return None
+
+
+def _ts_params(func_node, text_bytes: bytes) -> tuple[list[str], int, bool]:
+    """Parameter names, required count and varargs flag of a function node.
 
     ``text_bytes`` is the UTF-8 bytes of the file: Tree-sitter offsets
-    are byte offsets (see _collect_js_tree_sitter).
+    are byte offsets (see _collect_js_tree_sitter). Optional
+    parameters (``message?: string`` in TS), parameters with defaults
+    (``b = 2``) and rest parameters (``...args``) are NOT required:
+    the old version counted every parameter as required, so a call
+    like ``assertPropertyKey(value)`` was flagged against a
+    ``(value, message?)`` definition, and a ``(...strings)`` arrow was
+    recorded with no parameters at all.
     """
     params_node = func_node.child_by_field_name("parameters")
     if params_node is None:
@@ -814,9 +1041,11 @@ def _ts_params(func_node, text_bytes: bytes) -> list[str]:
             if child.type == "identifier":
                 return [text_bytes[child.start_byte:child.end_byte].decode(
                     "utf-8", errors="replace"
-                )]
-        return []
+                )], 1, False
+        return [], 0, False
     params: list[str] = []
+    min_args = 0
+    has_varargs = False
 
     def ident_text(node) -> str:
         return text_bytes[node.start_byte:node.end_byte].decode(
@@ -826,20 +1055,27 @@ def _ts_params(func_node, text_bytes: bytes) -> list[str]:
     if params_node.type == "identifier":
         # A bare single parameter with no parentheses: x => x(v).
         # The parameters field IS the identifier, not a parameters node.
-        return [ident_text(params_node)]
+        return [ident_text(params_node)], 1, False
 
     for child in params_node.children:
         if child.type == "identifier":
             params.append(ident_text(child))
-        elif child.type in ("required_parameter", "optional_parameter"):
-            ident = child.child_by_field_name("pattern")
-            if ident is not None:
-                params.append(ident_text(ident))
+            min_args += 1
+        elif child.type == "required_parameter":
+            name = _ts_param_name(child, text_bytes)
+            if name is not None:
+                params.append(name)
+                min_args += 1
+        elif child.type in ("optional_parameter", "assignment_pattern"):
+            name = _ts_param_name(child, text_bytes)
+            if name is not None:
+                params.append(name)
         elif child.type == "rest_pattern":
-            ident = child.child_by_field_name("pattern")
-            if ident is not None:
-                params.append(ident_text(ident))
-    return params
+            has_varargs = True
+            name = _ts_param_name(child, text_bytes)
+            if name is not None:
+                params.append(name)
+    return params, min_args, has_varargs
 
 
 # ---------------------------------------------------------------------------
@@ -926,7 +1162,11 @@ def build(root: str | Path, files) -> SymbolTable:
     # Resolve is_local for every recorded import now that all files known.
     for rel, imports in table.imports.items():
         for imp in imports:
-            if imp.module.startswith("."):
+            # A relative import always points inside the project — the
+            # collector stores the module without leading dots and the
+            # level separately, so ``from . import submodule`` (empty
+            # module, level 1) must count as local too.
+            if imp.module.startswith(".") or imp.level > 0:
                 imp.is_local = True
             elif imp.is_local:
                 continue

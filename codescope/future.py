@@ -67,11 +67,19 @@ def _norm(name: str) -> str:
 class Dependency:
     """One pinned dependency found in a manifest file."""
 
-    def __init__(self, name: str, version: str | None, manifest: str, line: int = 0):
+    def __init__(self, name: str, version: str | None, manifest: str, line: int = 0,
+                 rel: str | None = None):
         self.name = name
         self.version = version
+        # Bare manifest filename ("requirements.txt"): the ecosystem
+        # discriminator in _check_one keys off this.
         self.manifest = manifest
         self.line = line
+        # Path of the manifest relative to the project root
+        # ("requirements.txt", or "sample-deps/requirements.txt" when
+        # the project lives under a wrapper directory): the file a
+        # finding points at. Defaults to the bare filename.
+        self.rel = rel or manifest
 
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
         return f"Dependency({self.name!r}, {self.version!r}, {self.manifest!r})"
@@ -204,13 +212,38 @@ _MANIFEST_PARSERS = {
 }
 
 
+def _find_manifests(root: Path, name: str) -> list[Path]:
+    """Paths of files called *name* anywhere under *root*.
+
+    Manifests are usually at the project root, but a ZIP scan extracts
+    to <work>/<project>/, so they sit one folder down — the old
+    root-only lookup silently found no dependencies at all in a zipped
+    project and F1 reported nothing. Excluded directories (caches,
+    venvs, node_modules) are never searched.
+    """
+    from .config import EXCLUDE_DIRS
+
+    found: list[Path] = []
+    for path in sorted(root.rglob(name)):
+        if not path.is_file():
+            continue
+        if any(part in EXCLUDE_DIRS for part in path.relative_to(root).parts):
+            continue
+        found.append(path)
+    return found
+
+
 def parse_manifests(root: Path) -> list[Dependency]:
-    """Parse every recognised manifest directly under root."""
+    """Parse every recognised manifest under root (any depth)."""
+    root = Path(root)
     deps: list[Dependency] = []
     for name, parser in _MANIFEST_PARSERS.items():
-        path = root / name
-        if path.is_file():
-            deps.extend(parser(path))
+        for path in _find_manifests(root, name):
+            new_deps = parser(path)
+            rel = path.relative_to(root).as_posix()
+            for dep in new_deps:
+                dep.rel = rel
+            deps.extend(new_deps)
     return deps
 
 
@@ -395,28 +428,33 @@ def eol_info(product: str, release: str) -> dict | None:
     }
 
 
-def detect_runtime_versions(root: Path) -> list[tuple[str, str]]:
+def detect_runtime_versions(root: Path) -> list[tuple[str, str, str]]:
     """Detect runtime versions from well-known files (best effort).
 
-    Returns [(product, release)] e.g. [("python", "3.9")].
+    Returns [(product, release, manifest_rel_path)] e.g.
+    [("python", "3.9", ".python-version")]. The path is relative to
+    the project root, so it stays correct when the project lives
+    under a wrapper directory.
     """
-    found: list[tuple[str, str]] = []
-    py_version = root / ".python-version"
-    if py_version.is_file():
-        text = py_version.read_text(encoding="utf-8", errors="replace").strip()
+    found: list[tuple[str, str, str]] = []
+    py_versions = _find_manifests(root, ".python-version")
+    if py_versions:
+        text = py_versions[0].read_text(encoding="utf-8", errors="replace").strip()
         m = re.match(r"(\d+\.\d+)", text)
         if m:
-            found.append(("python", m.group(1)))
-    pkg_json = root / "package.json"
-    if pkg_json.is_file():
+            found.append(("python", m.group(1),
+                          py_versions[0].relative_to(root).as_posix()))
+    pkg_jsons = _find_manifests(root, "package.json")
+    if pkg_jsons:
         try:
-            data = json.loads(pkg_json.read_text(encoding="utf-8", errors="replace"))
+            data = json.loads(pkg_jsons[0].read_text(encoding="utf-8", errors="replace"))
             engines = data.get("engines") or {}
             node = engines.get("node")
             if isinstance(node, str):
                 m = re.search(r"(\d+)", node)
                 if m:
-                    found.append(("nodejs", m.group(1)))
+                    found.append(("nodejs", m.group(1),
+                                  pkg_jsons[0].relative_to(root).as_posix()))
         except (OSError, json.JSONDecodeError):
             pass
     return found
@@ -446,13 +484,13 @@ def check_dependencies(root, files) -> list[Finding]:
         findings.extend(_check_one(root, dep, source_files))
 
     # Runtime EOL (Python / Node) when a version is detectable.
-    for product, release in detect_runtime_versions(root):
+    for product, release, manifest_rel in detect_runtime_versions(root):
         info = eol_info(product, release)
         if info and info["is_eol"]:
             findings.append(Finding(
                 tool="codescope", rule_id="F1", category="future-error",
                 severity="High",
-                file=".python-version" if product == "python" else "package.json",
+                file=manifest_rel,
                 line=1, col=0,
                 message=f"{product} {release} reached end of life "
                         f"({info['eol_from']}); it no longer receives security fixes.",
@@ -493,7 +531,7 @@ def _check_one(root: Path, dep: Dependency, files: list[Path]) -> list[Finding]:
         if used:
             findings.append(Finding(
                 tool="codescope", rule_id="F1", category="future-error",
-                severity="High", file=dep.manifest, line=dep.line, col=0,
+                severity="High", file=dep.rel, line=dep.line, col=0,
                 message=f"Deprecated package '{name}'"
                         f"{f' (pinned {dep.version})' if dep.version else ''} "
                         f"is actually used in this project."
@@ -505,10 +543,10 @@ def _check_one(root: Path, dep: Dependency, files: list[Path]) -> list[Finding]:
             # Listed but never imported: at most a Low warning.
             findings.append(Finding(
                 tool="codescope", rule_id="F1", category="future-error",
-                severity="Low", file=dep.manifest, line=dep.line, col=0,
+                severity="Low", file=dep.rel, line=dep.line, col=0,
                 message=f"Deprecated package '{name}' is listed but never "
                         f"imported in the scanned code.",
-                fix=f"Remove '{name}' from {dep.manifest}, or replace it with "
+                fix=f"Remove '{name}' from {dep.rel}, or replace it with "
                     f"{replacement or 'a maintained alternative'} if it is used.",
                 safe_fix=False,
             ))
@@ -517,7 +555,7 @@ def _check_one(root: Path, dep: Dependency, files: list[Path]) -> list[Finding]:
     if yanked and used:
         findings.append(Finding(
             tool="codescope", rule_id="F1", category="future-error",
-            severity="High", file=dep.manifest, line=dep.line, col=0,
+            severity="High", file=dep.rel, line=dep.line, col=0,
             message=f"Version {dep.version} of '{name}' was yanked from the "
                     f"registry and is used in this project.",
             fix=f"Upgrade '{name}' to {latest or 'a non-yanked version'}.",
@@ -529,7 +567,7 @@ def _check_one(root: Path, dep: Dependency, files: list[Path]) -> list[Finding]:
         if major_behind or stale:
             findings.append(Finding(
                 tool="codescope", rule_id="F1", category="dependency",
-                severity="Medium", file=dep.manifest, line=dep.line, col=0,
+                severity="Medium", file=dep.rel, line=dep.line, col=0,
                 message=f"'{name}' is pinned at {dep.version} but {latest} "
                         f"is available"
                         + (" (a major version behind)" if major_behind else "")
@@ -541,7 +579,7 @@ def _check_one(root: Path, dep: Dependency, files: list[Path]) -> list[Finding]:
         else:
             findings.append(Finding(
                 tool="codescope", rule_id="F1", category="dependency",
-                severity="Low", file=dep.manifest, line=dep.line, col=0,
+                severity="Low", file=dep.rel, line=dep.line, col=0,
                 message=f"'{name}' is pinned at {dep.version}; {latest} "
                         f"is available.",
                 fix=f"Upgrade '{name}' to {latest}.",
@@ -550,7 +588,7 @@ def _check_one(root: Path, dep: Dependency, files: list[Path]) -> list[Finding]:
     elif stale and dep.version:
         findings.append(Finding(
             tool="codescope", rule_id="F1", category="dependency",
-            severity="Medium", file=dep.manifest, line=dep.line, col=0,
+            severity="Medium", file=dep.rel, line=dep.line, col=0,
             message=f"'{name}' ({dep.version}) has had no release in over "
                     f"2 years and may become unsupported.",
             fix=f"Check for a maintained fork or replacement for '{name}'.",

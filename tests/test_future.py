@@ -67,3 +67,20 @@ def test_clean_dependency_has_no_finding(tmp_path):
         {"app.py": "import pytest\n"},
     )
     assert [f for f in findings if "pytest" in f.message] == []
+
+
+def test_manifest_in_subdirectory_is_found(tmp_path):
+    """F1: a manifest one folder down (a ZIP scan extracts to
+    <work>/<project>/, so requirements.txt is
+    'sample-deps/requirements.txt') must still be found — the old
+    root-only lookup silently reported no dependencies at all in a
+    zipped project. The finding points at the manifest's real path."""
+    (tmp_path / "sub").mkdir(exist_ok=True)
+    (tmp_path / "sub" / "requirements.txt").write_text("nose==1.3.7\n", encoding="utf-8")
+    (tmp_path / "sub" / "app.py").write_text("import nose\n\nprint(nose.run)\n", encoding="utf-8")
+    files = input_mod.discover_files(tmp_path)
+    findings = future.check_dependencies(tmp_path, files)
+    f1 = [f for f in findings if f.rule_id == "F1" and "nose" in f.message]
+    assert len(f1) == 1, f"expected one nose F1, got {findings}"
+    assert f1[0].severity == "High"
+    assert f1[0].file == "sub/requirements.txt", f"F1 points at {f1[0].file}"

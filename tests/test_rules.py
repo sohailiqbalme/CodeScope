@@ -181,7 +181,8 @@ def test_r5_all_listed_function_does_not_fire(tmp_path):
     )
     findings = _run(tmp_path)
     r5 = _rule_ids(findings, "R5", "a.py")
-    assert not any("public" in f.message for f in r5), "R5 fired on an __all__ function"
+    assert not any("Function 'public'" in f.message for f in r5), \
+        "R5 fired on an __all__ function"
     assert any("hidden" in f.message for f in r5), "R5 did not fire on the hidden function"
 
 
@@ -284,3 +285,712 @@ def test_b4_suffix_import_under_another_folder_does_not_fire(tmp_path):
     )
     findings = _run(tmp_path)
     assert not _rule_ids(findings, "B4"), f"B4 fired on a nested suffix import: {findings}"
+
+
+# --- Regression tests for the 2026-12-01 round-2 noise fixes ---
+
+
+def test_b1_runtime_dunder_names_do_not_fire(tmp_path):
+    """B1: module dunders set by the import system (__file__, __name__,
+    __package__, __loader__, __spec__, __cached__, __builtins__) are
+    defined everywhere — bottle's test files use __file__ throughout."""
+    _write(
+        tmp_path, "a.py",
+        "import os\n\n\ndef here():\n"
+        "    return os.path.join(os.path.dirname(__file__), 'x')\n\n\n"
+        "print(__name__)\nprint(__package__)\nprint(__loader__)\n"
+        "print(__spec__)\nprint(__cached__)\nprint(__builtins__)\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "B1"), f"B1 fired on a runtime dunder: {findings}"
+
+
+def test_b1_lambda_varargs_kwargs_are_defined(tmp_path):
+    """B1: a lambda's *args/**kwargs parameters are defined names —
+    the old checker only defined plain lambda parameters."""
+    _write(
+        tmp_path, "a.py",
+        "f = lambda *args: args\n\ng = lambda **kwargs: kwargs\n\n"
+        "print(f(1))\nprint(g(x=1))\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "B1"), f"B1 fired on lambda varargs: {findings}"
+
+
+def test_b1_type_checking_import_in_annotation(tmp_path):
+    """B1: a name imported inside `if TYPE_CHECKING:` at module level
+    (TypeIs in requests' _types.py) counts as defined, even when the
+    annotation using it is written above the import."""
+    _write(
+        tmp_path, "a.py",
+        "from typing import TYPE_CHECKING\n\n\n"
+        "def has_read(obj) -> TypeIs[int]:\n    return True\n\n\n"
+        "if TYPE_CHECKING:\n    from typing import TypeIs\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "B1"), f"B1 fired on a TYPE_CHECKING import: {findings}"
+
+
+def test_b1_name_defined_later_in_enclosing_function(tmp_path):
+    """B1: a closure may use a name that its enclosing function binds
+    later (host/port bound by a `with` after the nested handler is
+    defined, other_cmd defined after the nested cli that invokes it)
+    — the closure only runs after the binding has happened."""
+    _write(
+        tmp_path, "a.py",
+        "def test_something():\n"
+        "    def handler():\n"
+        "        return host, port\n\n"
+        "    def caller():\n"
+        "        return other_cmd()\n\n"
+        "    with open('x') as (host, port):\n"
+        "        pass\n\n"
+        "    def other_cmd():\n"
+        "        return 1\n\n"
+        "    return handler, caller\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "B1"), f"B1 fired on a later-bound closure name: {findings}"
+
+
+def test_b2_overload_definitions_do_not_fire(tmp_path):
+    """B2: @typing.overload variants of one name (plus the real
+    implementation) are intentional repeats, not duplicates."""
+    _write(
+        tmp_path, "a.py",
+        "import typing as t\n\n\nclass A:\n"
+        "    @t.overload\n"
+        "    def edit(self, text: bytes) -> bytes: ...\n\n"
+        "    @t.overload\n"
+        "    def edit(self, text: str) -> str: ...\n\n"
+        "    def edit(self, text):\n"
+        "        return text\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "B2"), f"B2 fired on overloads: {findings}"
+
+
+def test_b2_conditional_branch_definitions_do_not_fire(tmp_path):
+    """B2: the same name defined in different branches of an if/elif
+    (bottle's two `getargs` under `if filters:` / `elif`, click's
+    platform `raw_terminal`/`getchar` under `if win32:` / `else:`)
+    are alternatives, not duplicates."""
+    _write(
+        tmp_path, "a.py",
+        "import sys\n\n\ndef make():\n"
+        "    if True:\n"
+        "        def getargs(path):\n"
+        "            return path\n"
+        "    elif False:\n"
+        "        def getargs(path):\n"
+        "            return path + '2'\n"
+        "    return getargs\n\n\n"
+        "if sys.platform == 'win32':\n"
+        "    def raw_terminal():\n"
+        "        return 1\n"
+        "else:\n"
+        "    def raw_terminal():\n"
+        "        return 2\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "B2"), f"B2 fired on branch definitions: {findings}"
+
+
+def test_b2_genuine_duplicate_still_fires(tmp_path):
+    """B2: two definitions of one name in the same branch of the same
+    scope are still flagged — the branch/overload fixes must not
+    hide a real duplicate."""
+    _write(
+        tmp_path, "a.py",
+        "def helper():\n    return 1\n\n\ndef helper():\n    return 2\n",
+    )
+    findings = _run(tmp_path)
+    assert _rule_ids(findings, "B2", "a.py"), "B2 did not fire on a genuine duplicate"
+
+
+def test_r2_builtin_open_not_checked_against_project_def(tmp_path):
+    """R2: a call to the builtin open() is never checked against a
+    project function of the same name (click's example `open(url)`
+    command vs every builtin open() call in the project)."""
+    _write(tmp_path, "examples/open_cmd.py", "def open(url):\n    return url\n")
+    _write(
+        tmp_path, "main.py",
+        "def main():\n    f = open('data.txt')\n    return f.read()\n\n\nmain()\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "R2"), f"R2 fired on builtin open(): {findings}"
+
+
+def test_r2_method_definition_not_used(tmp_path):
+    """R2: a method definition (bottle's ResourceManager.open, the
+    `tell` methods in requests' tests) is not a top-level definition
+    a bare call elsewhere can resolve to."""
+    _write(
+        tmp_path, "a.py",
+        "class Manager:\n    def open(self, name, mode='r'):\n        return name\n",
+    )
+    _write(
+        tmp_path, "b.py",
+        "def main():\n    return open('x')\n\n\nmain()\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "R2"), f"R2 fired on a method definition: {findings}"
+
+
+def test_r2_fixture_parameter_call_not_flagged(tmp_path):
+    """R2: calling a pytest fixture parameter (requests' `httpbin`:
+    the fixture is defined with 1 argument in conftest.py, test
+    functions receive it as a parameter and call it with 0-6
+    arguments) is a call to the injected local, not to the fixture
+    definition."""
+    _write(
+        tmp_path, "conftest.py",
+        "import pytest\n\n\n@pytest.fixture\ndef httpbin(httpbin):\n    return httpbin\n",
+    )
+    _write(
+        tmp_path, "test_requests.py",
+        "class TestSomething:\n"
+        "    def test_get(self, httpbin):\n"
+        "        return httpbin('get')\n\n"
+        "    def test_redirect(self, httpbin):\n"
+        "        return httpbin('redirect', '1')\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "R2"), f"R2 fired on a fixture parameter: {findings}"
+
+
+def test_r2_walrus_local_call_not_flagged(tmp_path):
+    """R2: a call to a name bound by a walrus assignment in the same
+    function (requests' `tell := getattr(r.body, "tell", None)` then
+    `tell()`) is a call to that local, not to a `def tell(self)`
+    method in a test file."""
+    _write(
+        tmp_path, "tests/test_x.py",
+        "class Fake:\n    def tell(self):\n        return 0\n",
+    )
+    _write(
+        tmp_path, "auth.py",
+        "def handle(body):\n"
+        "    if (tell := getattr(body, 'tell', None)) is not None:\n"
+        "        return tell()\n"
+        "    return None\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "R2"), f"R2 fired on a walrus-bound call: {findings}"
+
+
+def test_r2_unreachable_definition_not_flagged(tmp_path):
+    """R2: a call is not checked against a same-named definition in
+    a file nothing imports (an examples program's helper vs a call
+    in src/): the call cannot resolve to that definition."""
+    _write(tmp_path, "examples/helper.py", "def greet(name):\n    return name\n")
+    _write(
+        tmp_path, "main.py",
+        "def main():\n    return greet('a', 'b')\n\n\nmain()\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "R2"), f"R2 fired on an unreachable definition: {findings}"
+
+
+def test_r2_js_optional_parameter_not_required(tmp_path):
+    """R2 (JS/TS): an optional parameter (`message?: string`) is not
+    required — `assertPropertyKey(value)` against
+    `(value, message?)` is a correct call."""
+    _write(
+        tmp_path, "index.ts",
+        "export function assertPropertyKey(value: unknown, message?: string): void {\n"
+        "    if (typeof value !== 'string') {\n"
+        "        throw new Error(message ?? 'bad key');\n"
+        "    }\n"
+        "}\n",
+    )
+    _write(
+        tmp_path, "test.ts",
+        "import { assertPropertyKey } from './index.js';\n\n"
+        "assertPropertyKey('x');\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "R2"), f"R2 fired on an optional parameter: {findings}"
+
+
+def test_r2_js_rest_parameter_takes_any_count(tmp_path):
+    """R2 (JS): a rest parameter (`...strings`) takes any number of
+    arguments — chalk's `(...strings) =>` factory called with 0, 1
+    or 2 arguments is correct, and the nested factory itself is not
+    a top-level definition to check against."""
+    _write(
+        tmp_path, "index.js",
+        "export const join = (...parts) => parts.join(' ');\n",
+    )
+    _write(
+        tmp_path, "test.js",
+        "import { join } from './index.js';\n\n"
+        "join();\njoin('a');\njoin('a', 'b', 'c');\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "R2"), f"R2 fired on a rest parameter: {findings}"
+
+
+def test_r5_callback_reference_is_not_dead(tmp_path):
+    """R5: a function passed as a callback, stored in a dict, or read
+    as module.func is USED, even though it is never called directly
+    (click's validate_count/get_binary_stderr/_echo_aborted)."""
+    _write(
+        tmp_path, "a.py",
+        "def validate_count(n):\n    return n\n\n\n"
+        "def get_binary_stderr():\n    return None\n\n\n"
+        "def hidden_prompt_func():\n    return None\n\n\n"
+        "OPTIONS = {'callback': validate_count, 'stderr': get_binary_stderr}\n\n\n"
+        "def use(mod):\n    return mod.hidden_prompt_func\n\n\n"
+        "ref_use = use\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "R5", "a.py"), f"R5 fired on referenced functions: {findings}"
+
+
+def test_r5_aliased_import_is_not_dead(tmp_path):
+    """R5: a function imported under an alias (`from ._types import
+    is_prepared as _is_prepared`) is used by the importing file,
+    even though the original name never appears there."""
+    _write(tmp_path, "types.py", "def is_prepared(x):\n    return True\n")
+    _write(tmp_path, "main.py", "from types import is_prepared as _is_prepared\n\n\nprint(_is_prepared(1))\n")
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "R5", "types.py"), "R5 fired on an aliased import"
+
+
+def test_r5_vendor_and_js_test_files_skipped(tmp_path):
+    """R5: vendored third-party code and JS test files are not the
+    project's own dead code (chalk's vendor/ansi-styles helper,
+    `is`' test helper)."""
+    _write(tmp_path, "vendor/util.js", "const wrap = code => code;\n")
+    _write(tmp_path, "test/util.test.js", "function helper() {\n  return 1;\n}\n")
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "R5"), f"R5 fired on vendor/test code: {findings}"
+
+
+def test_r5_is_low_with_public_api_warning(tmp_path):
+    """R5: what is left after the public-API checks is downgraded to
+    Low, and the message says honestly that it may be public API
+    for downstream users rather than dead code."""
+    _write(
+        tmp_path, "a.py",
+        "def never_called():\n    return 2\n",
+    )
+    findings = _run(tmp_path)
+    r5 = _rule_ids(findings, "R5", "a.py")
+    assert r5, "R5 did not fire on a genuinely uncalled function"
+    assert r5[0].severity == "Low", f"R5 severity is {r5[0].severity}, expected Low"
+    assert "public API" in r5[0].message
+
+
+def test_b4_setup_py_setuptools_not_flagged(tmp_path):
+    """B4: setup.py runs with setuptools by definition — the build
+    backend provides it, so it is never a missing module."""
+    _write(tmp_path, "setup.py", "from setuptools import setup\n\n\nsetup()\n")
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "B4"), f"B4 fired on setuptools in setup.py: {findings}"
+
+
+def test_b4_docs_conf_py_theme_not_flagged(tmp_path):
+    """B4: a Sphinx docs config (docs/conf.py) imports its theme
+    package, an optional docs-only dependency, not project code."""
+    _write(
+        tmp_path, "docs/conf.py",
+        "import pallets_sphinx_themes\n\n"
+        "from pallets_sphinx_themes import get_version\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "B4"), f"B4 fired on a docs theme import: {findings}"
+
+
+def test_b1_js_dirname_is_a_known_global(tmp_path):
+    """R1 (JS): __dirname/__filename in CommonJS are provided by the
+    runtime, like Python's __file__ — not undefined names."""
+    _write(
+        tmp_path, "a.js",
+        "const path = require('path');\n"
+        "const here = path.join(__dirname, 'x');\n"
+        "const file = __filename;\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "R1"), f"R1 fired on __dirname/__filename: {findings}"
+
+
+def test_b2_redefine_after_use_does_not_fire(tmp_path):
+    """B2: redefining a throwaway helper AFTER using it (test code
+    defining `def test(): ...` then assertRaises(..., test) then
+    redefining it) loses nothing — only a repeat that shadows an
+    UNUSED definition is flagged."""
+    _write(
+        tmp_path, "a.py",
+        "def run():\n"
+        "    def test():\n"
+        "        raise ValueError('one')\n"
+        "    check(test)\n\n"
+        "    def test():\n"
+        "        raise ValueError('two')\n"
+        "    check(test)\n\n\n"
+        "def check(f):\n"
+        "    return f\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "B2"), f"B2 fired on redefine-after-use: {findings}"
+
+
+def test_b2_decorated_first_definition_does_not_fire(tmp_path):
+    """B2: when the first definition is decorated (a route/command
+    handler registered by its decorator at definition time),
+    rebinding the name afterwards loses nothing — each definition
+    already took effect."""
+    _write(
+        tmp_path, "a.py",
+        "def route(path):\n"
+        "    def wrap(f):\n"
+        "        return f\n"
+        "    return wrap\n\n\n"
+        "@route('/one')\n"
+        "def handler():\n"
+        "    return 1\n\n\n"
+        "@route('/two')\n"
+        "def handler():\n"
+        "    return 2\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "B2"), f"B2 fired on decorated redefinition: {findings}"
+
+
+def test_b2_underscore_redefinition_does_not_fire(tmp_path):
+    """B2: `_` is the conventional throwaway name; redefining it is
+    never a duplicate."""
+    _write(
+        tmp_path, "a.py",
+        "def _():\n    return 1\n\n\ndef _():\n    return 2\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "B2"), f"B2 fired on `_` redefinition: {findings}"
+
+
+def test_b3_builtin_set_not_checked_against_method(tmp_path):
+    """B3: a call to the builtin set() is never checked against a
+    method of the same name in the file (requests' cookies.py:
+    `set(kwargs)` vs the RequestCookieJar.set method)."""
+    _write(
+        tmp_path, "a.py",
+        "class Jar:\n    def set(self, name, value, domain):\n        return name\n\n\n"
+        "def keys(kwargs):\n    return set(kwargs)\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "B3"), f"B3 fired on builtin set(): {findings}"
+
+
+def test_b3_imported_name_not_checked(tmp_path):
+    """B3: a name imported into the file (click's shell_complete,
+    imported from .shell_completion) resolves to the import, not to
+    same-file methods of that name."""
+    _write(tmp_path, "impl.py", "def shell_complete(a, b, c, d, e):\n    return a\n")
+    _write(
+        tmp_path, "a.py",
+        "from impl import shell_complete\n\n\n"
+        "class C:\n    def shell_complete(self, ctx, incomplete):\n        return []\n\n\n"
+        "def main():\n    return shell_complete(1, 2, 3, 4, 5)\n\n\nmain()\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "B3"), f"B3 fired on an imported name: {findings}"
+
+
+def test_b3_parameter_call_not_checked(tmp_path):
+    """B3: calling a parameter of the enclosing function (click's
+    `callback(ctx)` where callback is a parameter of
+    custom_version_option) is not a call to a nested definition of
+    the same name elsewhere in the file."""
+    _write(
+        tmp_path, "a.py",
+        "def other(callback):\n    return callback(1)\n\n\n"
+        "def make():\n"
+        "    def callback(ctx, param, value):\n"
+        "        return ctx\n"
+        "    return callback\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "B3"), f"B3 fired on a parameter call: {findings}"
+
+
+def test_b3_genuine_same_file_mismatch_still_fires(tmp_path):
+    """B3: a top-level function in the same file called with the wrong
+    number of arguments is still flagged — the builtin/import/
+    parameter fixes must not hide a real mismatch."""
+    _write(
+        tmp_path, "a.py",
+        "def greet(name):\n    return name\n\n\ndef main():\n    return greet('a', 'b')\n\n\nmain()\n",
+    )
+    findings = _run(tmp_path)
+    assert _rule_ids(findings, "B3", "a.py"), "B3 did not fire on a genuine mismatch"
+
+
+def test_b6_deliberate_zero_in_test_file_skipped(tmp_path):
+    """B6: a literal division by zero in a test file is deliberate —
+    tests divide by zero on purpose to trigger the error path
+    (bottle's `lambda: 1/0` expecting a 500). The same code in a
+    real file is still flagged."""
+    _write(tmp_path, "test_x.py", "def test_zero():\n    return 1 / 0\n")
+    _write(tmp_path, "real.py", "def compute():\n    return 1 / 0\n")
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "B6", "test_x.py"), "B6 fired in a test file"
+    assert _rule_ids(findings, "B6", "real.py"), "B6 did not fire in a real file"
+
+
+def test_b5_yield_after_raise_not_flagged(tmp_path):
+    """B5: a bare `yield` after a raise never runs, but its presence
+    is what makes the function a generator — the standard idiom,
+    not unreachable dead code."""
+    _write(
+        tmp_path, "a.py",
+        "def gen():\n    raise RuntimeError('fails')\n    yield\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "B5"), f"B5 fired on a generator-marking yield: {findings}"
+
+
+def test_r2_and_r4_work_under_a_wrapper_directory(tmp_path):
+    """R2/R4: a project extracted from a ZIP lives under a wrapper
+    folder (files are 'proj/main.py', imports say 'helpers') — local
+    imports must still resolve by suffix, or the import graph sees
+    every file as unconnected and R2 (wrong args) and R4 (circular
+    import) silently stop firing in exactly the zipped-sample scans
+    the README documents."""
+    _write(tmp_path, "proj/helpers.py", "from db import connect\n\n\ndef greet(name):\n    return name\n")
+    _write(tmp_path, "proj/db.py", "from helpers import greet\n\n\ndef connect():\n    return greet('x')\n")
+    _write(
+        tmp_path, "proj/main.py",
+        "from helpers import greet\n\n\ndef main():\n    return greet('a', 'b')\n\n\nmain()\n",
+    )
+    findings = _run(tmp_path)
+    assert _rule_ids(findings, "R2", "proj/main.py"), \
+        f"R2 did not fire under a wrapper directory: {findings}"
+    assert _rule_ids(findings, "R4", "proj/helpers.py") or _rule_ids(findings, "R4"), \
+        f"R4 did not fire under a wrapper directory: {findings}"
+
+
+# --- Regression tests for the 2026-12-01 round-2 R3/R4 fixes ---
+
+
+def test_r3_overload_definitions_do_not_fire(tmp_path):
+    """R3: @overload signatures are one function, not duplicates — only
+    the implementations can collide. Two overloads + one implementation
+    in lib.py against one definition in app.py is one collision, not
+    three."""
+    _write(
+        tmp_path, "lib.py",
+        "from typing import overload\n\n\n"
+        "@overload\ndef edit(path: str) -> str: ...\n\n\n"
+        "@overload\ndef edit(path: str, mode: str) -> str: ...\n\n\n"
+        "def edit(path, mode=None):\n    return path\n\n\n"
+        "def helper():\n    return 1\n",
+    )
+    _write(
+        tmp_path, "app.py",
+        "from lib import helper\n\n\n"
+        "def edit(path):\n    return path\n\n\n"
+        "print(helper())\nprint(edit('x'))\n",
+    )
+    findings = _run(tmp_path)
+    r3 = _rule_ids(findings, "R3")
+    assert len(r3) == 1, f"expected exactly one R3 (the implementations), got {r3}"
+
+
+def test_r3_ts_overload_signatures_do_not_fire(tmp_path):
+    """R3: TypeScript overload signatures (no body) are one function,
+    not duplicates — same rule as Python @overload, via the Tree-sitter
+    tree (a signature has no statement_block)."""
+    _write(
+        tmp_path, "a.ts",
+        "export function edit(path: string): string;\n"
+        "export function edit(path: string, mode: string): string;\n"
+        "export function edit(path: string, mode?: string): string {\n"
+        "  return path;\n}\n\n"
+        "export function helper(): number {\n  return 1;\n}\n",
+    )
+    _write(
+        tmp_path, "b.ts",
+        "import { helper } from './a';\n\n"
+        "export function edit(path: string): string {\n"
+        "  return path;\n}\n\n"
+        "console.log(helper());\nconsole.log(edit('x'));\n",
+    )
+    findings = _run(tmp_path)
+    r3 = _rule_ids(findings, "R3")
+    assert len(r3) == 1, f"expected exactly one R3 (the implementations), got {r3}"
+
+
+def test_r3_test_files_do_not_fire(tmp_path):
+    """R3: same-named test functions in different test files never hide
+    each other — pytest collects them per file (click's
+    test_deprecated_* in test_options.py vs test_arguments.py)."""
+    _write(
+        tmp_path, "tests/test_options.py",
+        "ENV = True\n\n\ndef test_deprecated():\n    assert ENV\n",
+    )
+    _write(
+        tmp_path, "tests/test_arguments.py",
+        "from test_options import ENV\n\n\n"
+        "def test_deprecated():\n    assert ENV\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "R3"), "R3 fired on test functions"
+
+
+def test_r3_transitive_only_connection_does_not_fire(tmp_path):
+    """R3: a standalone script that imports a package and defines the
+    same name as a module inside it is not a collision — the script
+    never imports that module directly (click's example commands vs
+    the library functions they demonstrate)."""
+    _write(tmp_path, "pkg/__init__.py", "from .lib import helper\n")
+    _write(
+        tmp_path, "pkg/lib.py",
+        "def edit(path):\n    return path\n\n\ndef helper():\n    return 1\n",
+    )
+    _write(
+        tmp_path, "demo.py",
+        "import pkg\n\n\ndef edit(path):\n    return path\n\n\n"
+        "print(pkg.helper())\nprint(edit('x'))\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "R3"), (
+        "R3 fired on a transitive-only connection"
+    )
+
+
+def test_r3_wrapper_definition_does_not_fire(tmp_path):
+    """R3: a file that defines a name AND imports it from another file
+    is a deliberate wrapper, not a duplicate — click's termui.getchar
+    lazily imports _termui_impl.getchar (here aliased as ``f``)."""
+    _write(
+        tmp_path, "impl.py",
+        "def getchar():\n    return 'x'\n\n\ndef helper():\n    return 1\n",
+    )
+    _write(
+        tmp_path, "api.py",
+        "from impl import helper\n\n\n"
+        "def getchar():\n"
+        "    from impl import getchar as f\n"
+        "    return f()\n\n\n"
+        "print(helper())\nprint(getchar())\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "R3"), "R3 fired on a wrapper definition"
+
+
+def test_r3_shared_importer_fires(tmp_path):
+    """R3: a file that imports the same name from two files gets one
+    definition and silently loses the other — a real collision even
+    though the two defining files never import each other."""
+    _write(tmp_path, "a.py", "def name():\n    return 'a'\n")
+    _write(tmp_path, "b.py", "def name():\n    return 'b'\n")
+    _write(
+        tmp_path, "c.py",
+        "from a import name as name_a\nfrom b import name\n\n\n"
+        "print(name_a())\nprint(name())\n",
+    )
+    findings = _run(tmp_path)
+    r3 = _rule_ids(findings, "R3")
+    assert len(r3) == 1, f"expected one R3 on the shared importer, got {r3}"
+    assert "a.py" in r3[0].message and "b.py" in r3[0].message
+
+
+def test_r3_star_import_shared_importer_fires(tmp_path):
+    """R3: ``from x import *`` from two files that both define a name
+    hides one of them in the importing file."""
+    _write(tmp_path, "a.py", "def name():\n    return 'a'\n")
+    _write(tmp_path, "b.py", "def name():\n    return 'b'\n")
+    _write(
+        tmp_path, "c.py",
+        "from a import *\nfrom b import *\n\n\nprint(name())\n",
+    )
+    findings = _run(tmp_path)
+    r3 = _rule_ids(findings, "R3")
+    assert len(r3) == 1, f"expected one R3 on the star importer, got {r3}"
+
+
+def test_r4_type_checking_cycle_does_not_fire(tmp_path):
+    """R4: a cycle that runs through ``if TYPE_CHECKING:`` imports is
+    not a runtime cycle — those imports are erased before the code
+    runs (requests' _types/auth/models cycles)."""
+    _write(
+        tmp_path, "a.py",
+        "from typing import TYPE_CHECKING\n\n\n"
+        "if TYPE_CHECKING:\n    from b import Helper\n\n\n"
+        "def make():\n    return 1\n",
+    )
+    _write(
+        tmp_path, "b.py",
+        "from a import make\n\n\nclass Helper:\n    pass\n\n\nprint(make())\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "R4"), "R4 fired on a TYPE_CHECKING cycle"
+
+
+def test_r4_lazy_cycle_does_not_fire(tmp_path):
+    """R4: a cycle through a function-level (deferred) import is not a
+    runtime import cycle."""
+    _write(
+        tmp_path, "a.py",
+        "def load():\n    from b import Helper\n    return Helper()\n\n\n"
+        "def make():\n    return 1\n",
+    )
+    _write(
+        tmp_path, "b.py",
+        "from a import make\n\n\nclass Helper:\n    pass\n\n\nprint(make())\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "R4"), "R4 fired on a lazy-import cycle"
+
+
+def test_r4_real_cycle_still_fires(tmp_path):
+    """R4: a genuine top-level import cycle still fires."""
+    _write(tmp_path, "a.py", "from b import Helper\n\n\ndef make():\n    return 1\n")
+    _write(
+        tmp_path, "b.py",
+        "from a import make\n\n\nclass Helper:\n    pass\n\n\nprint(make())\n",
+    )
+    findings = _run(tmp_path)
+    r4 = _rule_ids(findings, "R4")
+    assert len(r4) == 1, f"expected one R4 on a real cycle, got {r4}"
+    assert "Circular import" in r4[0].message
+
+
+def test_resolve_stdlib_import_not_local(tmp_path):
+    """The resolver must not map an absolute stdlib import to a
+    project file of the same name: ``from types import X`` inside a
+    package is stdlib, not src/click/types.py."""
+    from codescope.rules import _resolve_local_import
+    from codescope.symbol_table import Import
+
+    files = ["src/click/_compat.py", "src/click/types.py"]
+    stdlib = Import(
+        module="types", file="src/click/_compat.py", line=10,
+        is_local=True, names=["TracebackType"],
+        source_names=["TracebackType"],
+    )
+    assert _resolve_local_import(
+        "src/click/_compat.py", stdlib, None, files) is None
+    local = Import(
+        module="click.types", file="src/click/_compat.py", line=10,
+        is_local=True, names=["X"], source_names=["X"],
+    )
+    assert _resolve_local_import(
+        "src/click/_compat.py", local, None, files) == "src/click/types.py"
+
+
+def test_resolve_dot_import_submodule(tmp_path):
+    """``from . import submodule`` resolves to the submodule file, not
+    the package __init__ (requests' ``from . import _types``)."""
+    from codescope.rules import _resolve_local_import
+    from codescope.symbol_table import Import
+
+    files = ["pkg/__init__.py", "pkg/_types.py", "pkg/models.py"]
+    imp = Import(
+        module="", file="pkg/models.py", line=38, is_local=True,
+        names=["_t"], source_names=["_types"], level=1,
+    )
+    assert _resolve_local_import(
+        "pkg/models.py", imp, None, files) == "pkg/_types.py"
