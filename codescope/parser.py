@@ -1,0 +1,184 @@
+"""CodeScope parsing stage — tokens and syntax trees (lexer + parser).
+
+Python files are parsed with the stdlib :mod:`ast` and :mod:`tokenize`
+modules. JavaScript / TypeScript files are parsed with Tree-sitter when
+it is installed; if it is not installed, the parser records that fact
+and returns ``(None, error)`` instead of crashing the scan. A file with
+a syntax error never stops the scan — the caller turns the returned
+error into a SYNTAX finding.
+
+See DESIGN.md for the module contract.
+"""
+from __future__ import annotations
+
+import ast
+import io
+import tokenize
+from pathlib import Path
+
+# --- Tree-sitter, imported guardedly (see module docstring) -------------
+_TREE_SITTER_ERROR: str | None = None
+try:
+    from tree_sitter import Language, Parser  # type: ignore[import]
+except ImportError as _exc:  # pragma: no cover - environment dependent
+    Language = None  # type: ignore[assignment]
+    Parser = None  # type: ignore[assignment]
+    _TREE_SITTER_ERROR = f"tree-sitter is not installed: {_exc}"
+
+_JS_LANGUAGES: dict[str, object] = {}
+_JS_LOAD_ERROR: str | None = None
+
+
+def tree_sitter_available() -> bool:
+    """True if the tree-sitter package could be imported."""
+    return Language is not None
+
+
+def tree_sitter_status() -> str:
+    """Short human-readable status of the Tree-sitter setup."""
+    if Language is None:
+        return _TREE_SITTER_ERROR or "tree-sitter is not installed"
+    return "tree-sitter available"
+
+
+def tokenize_python(text: str) -> list[str]:
+    """Return the token strings of Python *text* (lexer stage).
+
+    Comments, newlines, indentation markers and the end marker are left
+    out; what remains is the meaningful token stream. On a tokenize
+    error the tokens collected so far are returned.
+    """
+    tokens: list[str] = []
+    skip = {
+        tokenize.ENDMARKER,
+        tokenize.ENCODING,
+        tokenize.NL,
+        tokenize.NEWLINE,
+        tokenize.COMMENT,
+        tokenize.INDENT,
+        tokenize.DEDENT,
+    }
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+            if tok.type not in skip:
+                tokens.append(tok.string)
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        pass
+    return tokens
+
+
+def parse_python(path: str | Path, text: str) -> tuple[ast.Module | None, str | None]:
+    """Parse Python *text* into an AST.
+
+    Returns ``(tree, None)`` on success and ``(None, error)`` on a
+    syntax error, where *error* names the line, e.g.
+    ``"SyntaxError at line 3: expected ':'"``. Never raises for bad code.
+    """
+    try:
+        tree = ast.parse(text, filename=str(path))
+    except SyntaxError as exc:
+        line = exc.lineno or 0
+        return None, f"SyntaxError at line {line}: {exc.msg}"
+    except ValueError as exc:  # e.g. null bytes in the source
+        return None, f"SyntaxError at line 0: {exc}"
+    return tree, None
+
+
+def _load_js_language(kind: str):
+    """Load a Tree-sitter Language object for *kind* ('js', 'ts', 'tsx').
+
+    Tries the modern ``tree_sitter_javascript`` / ``tree_sitter_typescript``
+    capsule API first, then the older shared-library API. Returns None
+    (and records the reason) when the language package is missing.
+    """
+    global _JS_LOAD_ERROR
+    if kind in _JS_LANGUAGES:
+        return _JS_LANGUAGES[kind]
+    lang = None
+    try:
+        if kind == "js":
+            import tree_sitter_javascript as ts_js  # type: ignore[import]
+
+            lang = Language(ts_js.language_javascript())
+        elif kind == "ts":
+            import tree_sitter_typescript as ts_ts  # type: ignore[import]
+
+            lang = Language(ts_ts.language_typescript())
+        elif kind == "tsx":
+            import tree_sitter_typescript as ts_ts  # type: ignore[import]
+
+            lang = Language(ts_ts.language_tsx())
+    except Exception as exc:  # missing package or old API shape
+        _JS_LOAD_ERROR = f"tree-sitter language package missing for {kind}: {exc}"
+        return None
+    _JS_LANGUAGES[kind] = lang
+    return lang
+
+
+def _first_error_line(node, depth: int = 0):
+    """Line number (1-based) of the first ERROR node under *node*."""
+    if node.type == "ERROR":
+        return node.start_point[0] + 1
+    if depth > 200:
+        return None
+    for child in node.children:
+        line = _first_error_line(child, depth + 1)
+        if line is not None:
+            return line
+    return None
+
+
+def parse_js(path: str | Path, text: str):
+    """Parse JavaScript / TypeScript *text* with Tree-sitter.
+
+    Returns ``(tree, None)`` on success, ``(tree, error)`` when the tree
+    was built but contains a syntax error (the tree is still returned so
+    later stages can extract what they can), and ``(None, error)`` when
+    Tree-sitter is unavailable or parsing failed outright. Never raises.
+    """
+    if Language is None or Parser is None:
+        return None, _TREE_SITTER_ERROR or "tree-sitter is not installed"
+    suffix = Path(path).suffix.lower()
+    kind = "js"
+    if suffix == ".ts":
+        kind = "ts"
+    elif suffix == ".tsx":
+        kind = "tsx"
+    lang = _load_js_language(kind)
+    if lang is None:
+        return None, _JS_LOAD_ERROR or f"no tree-sitter grammar for {suffix}"
+    try:
+        parser = Parser(lang)
+        tree = parser.parse(text.encode("utf-8", errors="replace"))
+    except Exception as exc:
+        return None, f"Tree-sitter parse failed for {path}: {exc}"
+    root = tree.root_node
+    if root.has_error:
+        line = _first_error_line(root) or 0
+        return tree, f"SyntaxError at line {line}: invalid JavaScript/TypeScript syntax"
+    return tree, None
+
+
+def parse_file(path: str | Path, text: str):
+    """Dispatch to the right parser by file extension.
+
+    Returns ``(tree, error)`` like :func:`parse_python` /
+    :func:`parse_js`. Extensions with no parser return ``(None, None)`` —
+    the file is simply not parsed in depth.
+    """
+    suffix = Path(path).suffix.lower()
+    if suffix == ".py":
+        return parse_python(path, text)
+    if suffix in {".js", ".jsx", ".ts", ".tsx"}:
+        return parse_js(path, text)
+    return None, None
+
+
+__all__ = [
+    "tokenize_python",
+    "parse_python",
+    "parse_js",
+    "parse_file",
+    "tree_sitter_available",
+    "tree_sitter_status",
+]
