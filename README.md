@@ -1,0 +1,271 @@
+# CodeScope — Intelligent Multi-Language Software Project Analyzer
+
+CodeScope (IIUI Compiler Construction, CS 411) scans a whole software
+project — Python and JavaScript/TypeScript — and reports cross-file
+problems that single-file linters miss: undefined functions, wrong
+argument counts across files, dead code, banned old functions, missing
+config keys, missing database tables, deprecated packages that are
+actually used, old API versions, and circular imports. It also runs
+seven free external tools (Semgrep, Trivy, Gitleaks, Ruff, Biome,
+Lizard, jscpd, OSV-Scanner), normalises everything into one finding
+format, and offers safe automatic fixes with a re-scan to verify them.
+
+Group: Farhan Abid (5032), Sohail Iqbal (5039), M Adeel Tariq (5041).
+Supervisor: Sir Umar Aftab.
+
+**Static analysis only — CodeScope never executes the code it scans.**
+
+## Setup
+
+Requirements: Python 3.12, Node.js 24, npm 10. No Docker or Go needed.
+
+```bash
+git clone <repo-url>          # local use only; do not push without approval
+cd codescope
+python3.12 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+```
+
+Activate the venv for every run (several tools live inside it, and the
+fixer needs them on `PATH` — see "Known limits"):
+
+```bash
+source .venv/bin/activate
+```
+
+### External tools (already installed and verified on this machine)
+
+| Tool | Version | Install method |
+|---|---|---|
+| Semgrep CE | 1.187.0 | `pip install semgrep` (into the venv) |
+| Trivy | 0.76.2 | official install script to `/usr/local/bin` |
+| Gitleaks | 8.30.1 | binary download to `/usr/local/bin` |
+| Ruff | 0.17.6 | `pip install ruff` (into the venv) |
+| Biome | 2.6.9 | `npm install -g @biomejs/biome` |
+| Lizard | 1.26.1 | `pip install lizard` (into the venv) |
+| jscpd | 5.4.3 | `npm install -g jscpd` |
+| OSV-Scanner | 2.7.1 | binary download to `/usr/local/bin` |
+
+Also in the venv: Streamlit 1.67.0, Tree-sitter 0.27.0 (+ JavaScript /
+TypeScript / Python grammars), pytest 9.2.0. See `SETUP.md` for the
+verified command for each tool and its real sample output.
+
+## How to run
+
+All commands run from the repo root with the venv activated.
+
+```bash
+# Scan a project (GitHub URL or .zip file)
+python -m codescope scan <github-url-or-zip> [--db PATH] [--work-dir PATH]
+
+# Scan one of the bundled samples (zip it first — the CLI takes a URL or a zip)
+python -m codescope scan /tmp/sample-python.zip --db /tmp/demo.db --work-dir /tmp/demo-work
+
+# Open the dashboard
+python -m codescope serve            # http://localhost:8501
+
+# Apply one safe fix from a stored scan (finding numbers are 0-based;
+# list them from the scan output / dashboard)
+python -m codescope apply --scan 1 --finding 9 --db /tmp/demo.db \
+    --work-dir /tmp/demo-work/work
+
+# Re-scan the working copy and compare with the earlier scan
+python -m codescope rescan --scan 1 --db /tmp/demo.db \
+    --work-dir /tmp/demo-work/work
+```
+
+A scan prints the file count, total findings, breakdowns by severity
+and category, and the top 10 findings. Findings are stored in SQLite
+(default `codescope.db`). Fixes are applied only to the working copy,
+never to the original project.
+
+Run the tests:
+
+```bash
+.venv/bin/python -m pytest tests/ -v
+# 2026-12-01: 32 passed, 2 xfailed (see tests/test_future.py and
+# tests/test_samples.py for the two known bugs they document)
+```
+
+## How to add a custom rule (example: R11)
+
+Own rules live in `codescope/rules.py`. Every rule is one small
+function returning `list[Finding]`, then one line in `run_all()`.
+Example — R11 flags `eval()` / `exec()` calls:
+
+```python
+def rule_r11_eval_exec(table) -> list[Finding]:
+    """R11: eval()/exec() runs a string as code; avoid it."""
+    findings: list[Finding] = []
+    for file, sites in table.calls.items():
+        for site in sites:
+            if site.name in ("eval", "exec"):
+                findings.append(_finding(
+                    "R11", "security", "High", file, site.line,
+                    f"'{site.name}()' runs a string as code.",
+                    fix=f"Replace '{site.name}()' with a safe alternative.",
+                    col=site.col,
+                ))
+    return findings
+```
+
+Then register it in `run_all()` next to the other rules:
+
+```python
+findings.extend(rule_r11_eval_exec(table))
+```
+
+And add a test in `tests/test_rules.py` following the existing ones:
+build a tiny project in `tmp_path` with an `eval()` call, assert an
+R11 finding fires, and assert a clean file (no `eval`) has none.
+
+## Rule numbering — TASK numbering vs proposal numbering
+
+The code uses the TASK numbering. The proposal's table numbers the same
+10 cross-file rules differently; the mapping is:
+
+| TASK (code) | Proposal | Rule |
+|---|---|---|
+| R1 | R2 | Cross-file undefined function/variable |
+| R2 | R1 | Cross-file wrong argument count |
+| R3 | R10 | Duplicate definition across files |
+| R4 | R9 | Circular import |
+| R5 | R3 | Dead function never called in the whole project |
+| R6 | R4 | Company-banned old function (e.g. `connect_db_v1`) |
+| R7 | R5 | Missing config key (`config.json` vs code) |
+| R8 | R6 | Missing DB table (schema/migrations vs SQL in code) |
+| R9 | R7 | Deprecated package actually used in code |
+| R10 | R8 | Old API version (`/v1/`) in code |
+
+Basic single-file rules: B1 undefined variable, B2 duplicate definition
+(same scope), B3 wrong argument count (same file), B4 missing
+import/module, B5 unreachable code after `return`, B6 possible division
+by zero. Plus `SYNTAX` (file fails to parse) and `F1` (deprecated /
+outdated / EOL dependency).
+
+## Sample projects
+
+- `samples/sample-python/` — small Python project, 9 planted rule
+  errors (R1, R2, R4, R5, R6, R7, R8, B5, B6), a complex function
+  (CCN 19), and a Ruff-fixable unused import. `clean.py` is clean.
+- `samples/sample-js/` — small JS project, planted R1, R3, R9
+  (`moment`), R10 (`/v1/` URL), a duplicated code block (jscpd), and
+  Biome-fixable unused variable/import. `clean.js` is clean.
+- `samples/sample-deps/` — bad dependencies: `nose==1.3.7`,
+  `pycrypto==2.6.1`, `requests==2.18.0`, `moment`, `lodash 3.10.0`,
+  all imported/used in the code. `clean.py` is clean.
+
+## End-to-end results (measured 2026-12-01, real CLI runs)
+
+Method: each sample zipped, then scanned with
+`python -m codescope scan <sample>.zip --db <sample>.db --work-dir <sample>-work`
+(venv activated). Counts below are from the stored scan rows.
+
+| Sample | Files | Total findings | Critical | High | Medium | Low |
+|---|---:|---:|---:|---:|---:|---:|
+| sample-python | 7 | 15 | 2 | 7 | 6 | 0 |
+| sample-js | 4 | 15 | 6 | 2 | 5 | 2 |
+| sample-deps | 5 | 59 | 6 | 14 | 38 | 1 |
+
+Findings by tool:
+
+| Sample | codescope (own rules + F1) | ruff | biome | lizard | jscpd | trivy | osv | semgrep | gitleaks |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| sample-python | 9 | 3 | 2 | 1 | 0 | 0 | 0 | 0 | 0 |
+| sample-js | 4 | 0 | 10 | 0 | 1 | 0 | 0 | 0 | 0 |
+| sample-deps | 8 | 0 | 2 | 0 | 0 | 7 | 42 | 0 | 0 |
+
+A zero for a tool means it ran and found nothing in that sample, not
+that it was skipped (no tool warnings appeared in any scan log).
+
+Planted-error checklist (found = yes means the rule fired in the scan):
+
+sample-python — R1 ✓, R2 ✓, R4 ✓, R5 ✓, R6 ✓, R7 ✓, R8 ✓, B5 ✓,
+B6 ✓, complex function (Lizard CCN 19 > 15) ✓, Ruff F401 unused
+`import os` ✓. `clean.py`: no findings.
+
+sample-js — R1 ✓, R3 ✓, R9 (`moment`) ✓, R10 (`/v1/`) ✓, jscpd
+duplicate block ✓, Biome unused variable ✓ and unused import ✓.
+`clean.js`: no own-rule findings (Biome reports formatting only).
+
+sample-deps — nose F1 High ✓ and R9 ✓; pycrypto F1 High ✓ (R9 misses
+it — see Known limits); requests F1 Low (outdated only) ✓; lodash F1
+Medium ✓; moment F1 High was produced by the dependency check but
+lost in the scan by dedup (see Known limits) — R9 still flags it ✓.
+`clean.py`: no findings.
+
+### Apply + rescan (sample-python)
+
+Applied the Ruff F401 fix (finding 9, `import os` in `main.py`) with
+the venv activated, then re-scanned:
+
+- The fix worked: `import os` is gone from the working copy and scan 2
+  has 14 findings (was 15) — F401 is the only finding that disappeared.
+- The CLI's rescan comparison reported **9 resolved / 6 remaining**,
+  which is wrong: removing one import line shifted every later finding
+  in `main.py` up by one line, and the comparison keys on exact
+  (file, line, rule_id), so 8 still-present findings were counted as
+  resolved. True result: **1 resolved, 14 remaining**. See Known limits.
+
+### Dashboard smoke test (2026-12-01)
+
+```
+source .venv/bin/activate
+python -m streamlit run codescope/app.py --server.headless true --server.port 8502
+curl -s -o /dev/null -w "HTTP %{http_code}\n" http://localhost:8502/
+# HTTP 200, 7863 bytes, no traceback in the server log; process stopped afterwards.
+```
+
+## Honest limits
+
+- **Static analysis only.** CodeScope reads code; it never executes
+  uploaded/scanned code, so it cannot catch runtime-only bugs.
+- **Deployed source only, not minified builds.** Minified/bundled
+  output (e.g. `dist/`) is excluded; scan the source project.
+- **Safe fixes only.** Only mechanical fixes are applied (Ruff
+  `--fix`, Biome `--write`, patch/minor dependency bumps). Everything
+  else is refused with a manual-fix suggestion.
+- **B4 can over-flag uninstalled third-party imports.** An imported
+  package that is not installed in this environment is reported as a
+  missing module (e.g. `nose`, `Crypto` in sample-deps), even when it
+  is a real package the project just hasn't installed here.
+- **JS argument-count needs Tree-sitter.** Cross-file wrong-argument
+  checks (R2) are reliable for Python; JS arg counts are best-effort.
+- **Network needed for registry / EOL / vulnerability lookups.**
+  F1 outdated checks query PyPI/npm, EOL checks query endoflife.date,
+  and Trivy/OSV need their vulnerability databases. If the network
+  fails, those checks fail open (no finding, warning logged).
+  Semgrep `--config auto` needs internet on its first run (ruleset is
+  cached after that).
+- **Biome is noisy about formatting.** Biome reports `format`
+  findings (severity Critical in our mapping) on files whose only
+  problem is formatting — including `README.md`, `config.json`, and
+  the clean sample files. Those are style findings, not bugs.
+- **Dedup can merge distinct findings (bug, found 2026-12-01).**
+  `Finding.dedup_key()` in `codescope/models.py` keys on
+  (file, line, rule_id), so two different F1 findings on the same
+  file and line collapse into one: in sample-deps the moment F1 High
+  was dropped and only the lodash F1 Medium survived. Distinct
+  findings need the message (or package) in the key.
+- **`is_used()` counts the manifest itself (bug, found 2026-12-01).**
+  `future.py:229` searches every discovered file, including
+  `requirements.txt` / `package.json`, so a deprecated package that is
+  listed but never imported still counts as "actually used" and is
+  reported High instead of Low. The Low "listed but never imported"
+  branch is effectively unreachable until the manifest files are
+  excluded from that search.
+- **Rescan comparison miscounts after line shifts (bug, found
+  2026-12-01).** `fixer.rescan_compare()` (`codescope/fixer.py:339`)
+  keys on exact (file, line, rule_id), so any fix that adds or removes
+  a line makes all later findings in that file look "resolved". Use
+  the before/after finding counts, not the resolved count, until the
+  comparison matches findings by rule + message instead of line.
+- **The fixer needs the venv on `PATH` (found 2026-12-01).**
+  `fixer.py` runs bare `ruff` / `biome`, while the tool runner falls
+  back to `.venv/bin`. Running `python -m codescope apply` with
+  `.venv/bin/python` but without activating the venv fails with
+  "tool not found: ruff". Always `source .venv/bin/activate` first.
+- **R9 misses `pycrypto` (known limit).** The code imports it as
+  `Crypto`, so the symbol table records the import name `Crypto`,
+  which does not match the package name `pycrypto`. The F1 check
+  catches it through its alias table, so the scan still flags it.

@@ -94,10 +94,16 @@ def cmd_scan(args) -> int:
     for f in top:
         print(f"  {f.file}:{f.line} {f.rule_id} [{f.severity}] {f.message}")
     if args.work_dir:
-        print(f"Working copy: {Path(args.work_dir) / 'work'}")
+        # ZIP/GitHub sources extract to <work-dir>/work, but a local
+        # directory source IS the working copy (scanner._prepare_source
+        # returns the directory itself), so the hint must use it.
+        work_copy = (Path(args.source).resolve()
+                     if Path(args.source).is_dir()
+                     else Path(args.work_dir) / "work")
+        print(f"Working copy: {work_copy}")
         print("Apply a safe fix with:")
         print(f"  python -m codescope apply --scan {result.get('scan_id')} "
-              f"--finding N --db {args.db} --work-dir {Path(args.work_dir) / 'work'}")
+              f"--finding N --db {args.db} --work-dir {work_copy}")
     return 0
 
 
