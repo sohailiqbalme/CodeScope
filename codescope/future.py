@@ -1,0 +1,538 @@
+"""CodeScope — future-error dependency checks (F1).
+
+Parses dependency manifests, checks each pinned dependency against its
+registry and endoflife.date, and reports deprecated / yanked / EOL /
+outdated packages as F1 findings.
+
+Rules (DESIGN.md): a deprecated package is a future-error only when it is
+actually used in the scanned code. Network calls fail OPEN: any network
+error means no finding for that dependency, just a logged warning.
+Never installs anything from the scanned project.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import re
+import shutil
+import subprocess
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+from .config import DEPRECATED_PACKAGES, NETWORK_TIMEOUT
+from .models import Finding
+
+logger = logging.getLogger(__name__)
+
+# In-code fallback for well-known dead packages, so the check still works
+# fully offline. Values are the suggested replacement.
+DEAD_PACKAGES = {
+    "moment": "date-fns",
+    "request": "node-fetch or axios",
+    "node-sass": "sass",
+    "nose": "pytest",
+    "pycrypto": "pycryptodome",
+    "gulp-util": "gulp's built-in utilities (vinyl, fancy-log)",
+    "flask-script": "Flask's built-in CLI (flask command)",
+    "mock": "unittest.mock (Python standard library)",
+    "futures": "concurrent.futures (Python standard library)",
+    "enum34": "enum (Python standard library)",
+}
+
+# Curated deprecated list from config wins; the offline fallback fills gaps.
+KNOWN_DEPRECATED = {**DEAD_PACKAGES, **DEPRECATED_PACKAGES}
+
+# Import-name overrides: the name used in code differs from the package name.
+IMPORT_ALIASES = {
+    "pycrypto": ["Crypto"],
+    "pillow": ["PIL"],
+    "pyyaml": ["yaml"],
+    "beautifulsoup4": ["bs4"],
+    "python-dateutil": ["dateutil"],
+    "scikit-learn": ["sklearn"],
+    "opencv-python": ["cv2"],
+}
+
+STALE_YEARS = 2  # no release in >2 years counts as stale (Medium)
+
+
+def _norm(name: str) -> str:
+    """Normalise a package name for comparison (PEP 503 style)."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+class Dependency:
+    """One pinned dependency found in a manifest file."""
+
+    def __init__(self, name: str, version: str | None, manifest: str, line: int = 0):
+        self.name = name
+        self.version = version
+        self.manifest = manifest
+        self.line = line
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging aid
+        return f"Dependency({self.name!r}, {self.version!r}, {self.manifest!r})"
+
+
+# ---------------------------------------------------------------------------
+# Manifest parsing
+# ---------------------------------------------------------------------------
+
+_REQ_RE = re.compile(
+    r"^\s*([A-Za-z0-9_.\-]+)(\[[^\]]*\])?\s*(?:==|~=|>=|<=|>|<|!=)?\s*"
+    r"([0-9][A-Za-z0-9_.\-+*]*)?"
+)
+
+
+def parse_requirements(path: Path) -> list[Dependency]:
+    """Parse a requirements.txt (name==version lines, best effort)."""
+    deps: list[Dependency] = []
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        logger.warning("cannot read %s: %s", path, exc)
+        return deps
+    for lineno, raw in enumerate(text.splitlines(), start=1):
+        line = raw.strip()
+        if not line or line.startswith(("#", "-", "git+", "http://", "https://")):
+            continue
+        m = _REQ_RE.match(line)
+        if not m:
+            continue
+        name, _extras, version = m.groups()
+        deps.append(Dependency(name, version, path.name, lineno))
+    return deps
+
+
+def parse_package_json(path: Path) -> list[Dependency]:
+    """Parse package.json dependencies + devDependencies."""
+    deps: list[Dependency] = []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("cannot parse %s: %s", path, exc)
+        return deps
+    for section in ("dependencies", "devDependencies"):
+        for name, spec in (data.get(section) or {}).items():
+            version = None
+            if isinstance(spec, str):
+                m = re.search(r"(\d+(?:\.\d+){0,2})", spec)
+                version = m.group(1) if m else None
+            deps.append(Dependency(name, version, path.name, 0))
+    return deps
+
+
+def parse_pom(path: Path) -> list[Dependency]:
+    """Parse pom.xml dependencies (artifactId/version, best effort)."""
+    deps: list[Dependency] = []
+    try:
+        tree = ET.parse(path)
+    except (OSError, ET.ParseError) as exc:
+        logger.warning("cannot parse %s: %s", path, exc)
+        return deps
+    root = tree.getroot()
+    ns = ""
+    if root.tag.startswith("{"):
+        ns = root.tag.split("}")[0] + "}"
+    properties = {
+        (child.tag[len(ns):] if child.tag.startswith(ns) else child.tag): (
+            child.text or ""
+        )
+        for child in root.find(f"{ns}properties") or []
+    }
+
+    def _resolve(value: str | None) -> str | None:
+        if not value:
+            return None
+        m = re.fullmatch(r"\$\{([^}]+)\}", value.strip())
+        if m:
+            return properties.get(m.group(1), value)
+        return value
+
+    for dep in root.iter(f"{ns}dependency"):
+        artifact = dep.find(f"{ns}artifactId")
+        version_el = dep.find(f"{ns}version")
+        if artifact is None or not artifact.text:
+            continue
+        group = dep.find(f"{ns}groupId")
+        name = artifact.text.strip()
+        if group is not None and group.text:
+            name = f"{group.text.strip()}:{name}"
+        deps.append(
+            Dependency(name, _resolve(version_el.text if version_el is not None else None),
+                       path.name, 0)
+        )
+    return deps
+
+
+_GO_REQUIRE_RE = re.compile(r"^\s*([^\s]+)\s+v?([0-9][^\s]*)")
+
+
+def parse_go_mod(path: Path) -> list[Dependency]:
+    """Parse go.mod require lines (single-line and block form)."""
+    deps: list[Dependency] = []
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        logger.warning("cannot read %s: %s", path, exc)
+        return deps
+    in_block = False
+    for lineno, raw in enumerate(text.splitlines(), start=1):
+        line = raw.strip()
+        if line.startswith("require ("):
+            in_block = True
+            continue
+        if in_block and line == ")":
+            in_block = False
+            continue
+        if line.startswith("require ") or in_block:
+            body = line[len("require "):] if line.startswith("require ") else line
+            m = _GO_REQUIRE_RE.match(body)
+            if m:
+                deps.append(Dependency(m.group(1), m.group(2), path.name, lineno))
+    return deps
+
+
+_MANIFEST_PARSERS = {
+    "requirements.txt": parse_requirements,
+    "package.json": parse_package_json,
+    "pom.xml": parse_pom,
+    "go.mod": parse_go_mod,
+}
+
+
+def parse_manifests(root: Path) -> list[Dependency]:
+    """Parse every recognised manifest directly under root."""
+    deps: list[Dependency] = []
+    for name, parser in _MANIFEST_PARSERS.items():
+        path = root / name
+        if path.is_file():
+            deps.extend(parser(path))
+    return deps
+
+
+# ---------------------------------------------------------------------------
+# Usage detection — is the package actually imported/required in the code?
+# ---------------------------------------------------------------------------
+
+def _import_names(pkg: str) -> list[str]:
+    """Code-side names a package may be imported under."""
+    base = pkg.split(":")[-1]  # Maven "group:artifact" -> artifact
+    names = [base, base.replace("-", "_"), base.replace("-", "")]
+    names.extend(IMPORT_ALIASES.get(_norm(pkg), []))
+    return sorted(set(names))
+
+
+def is_used(pkg: str, files: list[Path], root: Path) -> bool:
+    """True if any source file imports/requires the package (text search)."""
+    patterns = []
+    for name in _import_names(pkg):
+        escaped = re.escape(name)
+        patterns.append(
+            re.compile(
+                rf"(?:^|\s)(?:import\s+{escaped}\b|from\s+{escaped}\b|"
+                rf"require\(\s*['\"]{escaped}['\"]|from\s+['\"]{escaped}['\"]|"
+                rf"import\s*\(\s*['\"]{escaped}['\"])",
+                re.MULTILINE,
+            )
+        )
+    # Fall back to a plain word-boundary mention for packages whose import
+    # name is the package name itself (covers e.g. `import nose`).
+    plain = re.compile(rf"\b{re.escape(_import_names(pkg)[0])}\b")
+    for rel in files:
+        try:
+            text = (root / rel).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if any(p.search(text) for p in patterns) or plain.search(text):
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Registry / EOL lookups — all fail OPEN (return None, log a warning)
+# ---------------------------------------------------------------------------
+
+def _http_get_json(url: str, timeout: int = NETWORK_TIMEOUT) -> dict | None:
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "CodeScope/0.1"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError,
+            json.JSONDecodeError, OSError) as exc:
+        logger.warning("registry lookup failed for %s: %s", url, exc)
+        return None
+
+
+def pypi_info(pkg: str) -> dict | None:
+    """PyPI JSON: latest version, yanked flag, last release date."""
+    data = _http_get_json(f"https://pypi.org/pypi/{_norm(pkg)}/json")
+    if not data:
+        return None
+    info = data.get("info") or {}
+    releases = data.get("releases") or {}
+    latest = info.get("version")
+    last_date = None
+    yanked = False
+    if latest and releases.get(latest):
+        for entry in releases[latest]:
+            if entry.get("yanked"):
+                yanked = True
+            if entry.get("upload_time_iso_8601"):
+                last_date = entry["upload_time_iso_8601"]
+    if last_date is None:
+        # Fall back to the newest upload time across all releases.
+        dates = [
+            e.get("upload_time_iso_8601")
+            for rel in releases.values() for e in rel
+            if e.get("upload_time_iso_8601")
+        ]
+        last_date = max(dates) if dates else None
+    return {"latest": latest, "yanked": yanked, "last_release": last_date}
+
+
+def npm_info(pkg: str) -> dict | None:
+    """npm registry fields via `npm view` (only if npm exists)."""
+    npm = shutil.which("npm")
+    if not npm:
+        logger.warning("npm not found; skipping npm lookup for %s", pkg)
+        return None
+    try:
+        proc = subprocess.run(
+            [npm, "view", pkg, "deprecated", "version", "time", "--json"],
+            capture_output=True, text=True, timeout=15,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        logger.warning("npm view failed for %s: %s", pkg, exc)
+        return None
+    if proc.returncode != 0:
+        logger.warning("npm view failed for %s: %s", pkg, proc.stderr.strip())
+        return None
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        logger.warning("npm view returned unparseable JSON for %s", pkg)
+        return None
+    deprecated = data.get("deprecated")
+    if isinstance(deprecated, str) and not deprecated.strip():
+        deprecated = None
+    times = data.get("time") or {}
+    last_date = None
+    if isinstance(times, dict):
+        dates = [v for k, v in times.items() if k not in ("created", "modified")]
+        last_date = max(dates) if dates else None
+    return {
+        "latest": data.get("version"),
+        "deprecated": deprecated,
+        "last_release": last_date,
+    }
+
+
+def _parse_date(value: str | None) -> date | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).date()
+    except ValueError:
+        try:
+            return datetime.strptime(value[:10], "%Y-%m-%d").date()
+        except ValueError:
+            return None
+
+
+def _is_stale(last_release: str | None) -> bool:
+    d = _parse_date(last_release)
+    return bool(d and (date.today() - d) > timedelta(days=365 * STALE_YEARS))
+
+
+def _version_tuple(version: str | None) -> tuple[int, ...]:
+    if not version:
+        return ()
+    parts = []
+    for piece in re.split(r"[.\-+_]", version):
+        m = re.match(r"(\d+)", piece)
+        parts.append(int(m.group(1)) if m else 0)
+    return tuple(parts)
+
+
+def _major_behind(pinned: str | None, latest: str | None) -> bool:
+    p, latest_v = _version_tuple(pinned), _version_tuple(latest)
+    return bool(p and latest_v and latest_v[0] > p[0])
+
+
+def eol_info(product: str, release: str) -> dict | None:
+    """endoflife.date API for one runtime release (e.g. python 3.9)."""
+    data = _http_get_json(
+        f"https://endoflife.date/api/v1/products/{product}/{release}"
+    )
+    if not data:
+        return None
+    return {
+        "is_eol": bool(data.get("isEol")),
+        "eol_from": data.get("eolFrom"),
+        "latest": data.get("latest"),
+    }
+
+
+def detect_runtime_versions(root: Path) -> list[tuple[str, str]]:
+    """Detect runtime versions from well-known files (best effort).
+
+    Returns [(product, release)] e.g. [("python", "3.9")].
+    """
+    found: list[tuple[str, str]] = []
+    py_version = root / ".python-version"
+    if py_version.is_file():
+        text = py_version.read_text(encoding="utf-8", errors="replace").strip()
+        m = re.match(r"(\d+\.\d+)", text)
+        if m:
+            found.append(("python", m.group(1)))
+    pkg_json = root / "package.json"
+    if pkg_json.is_file():
+        try:
+            data = json.loads(pkg_json.read_text(encoding="utf-8", errors="replace"))
+            engines = data.get("engines") or {}
+            node = engines.get("node")
+            if isinstance(node, str):
+                m = re.search(r"(\d+)", node)
+                if m:
+                    found.append(("nodejs", m.group(1)))
+        except (OSError, json.JSONDecodeError):
+            pass
+    return found
+
+
+# ---------------------------------------------------------------------------
+# Main entry point
+# ---------------------------------------------------------------------------
+
+def check_dependencies(root, files) -> list[Finding]:
+    """Check every manifest dependency; return F1 findings.
+
+    ``root`` is the working-copy root (Path or str); ``files`` is the list of
+    scanned source files (relative Paths, as returned by input.discover_files).
+    """
+    root = Path(root)
+    findings: list[Finding] = []
+    deps = parse_manifests(root)
+    if not deps:
+        return findings
+
+    source_files = [Path(f) for f in files]
+    for dep in deps:
+        findings.extend(_check_one(root, dep, source_files))
+
+    # Runtime EOL (Python / Node) when a version is detectable.
+    for product, release in detect_runtime_versions(root):
+        info = eol_info(product, release)
+        if info and info["is_eol"]:
+            findings.append(Finding(
+                tool="codescope", rule_id="F1", category="future-error",
+                severity="High",
+                file=".python-version" if product == "python" else "package.json",
+                line=1, col=0,
+                message=f"{product} {release} reached end of life "
+                        f"({info['eol_from']}); it no longer receives security fixes.",
+                fix=f"Upgrade to {product} {info['latest'] or 'a supported release'}.",
+                safe_fix=False,
+            ))
+    return findings
+
+
+def _check_one(root: Path, dep: Dependency, files: list[Path]) -> list[Finding]:
+    name = dep.name
+    key = _norm(name)
+    used = is_used(name, files, root)
+    replacement = KNOWN_DEPRECATED.get(key) or KNOWN_DEPRECATED.get(name)
+    findings: list[Finding] = []
+
+    # Registry lookup per ecosystem, by manifest.
+    info: dict | None = None
+    deprecated_msg: str | None = None
+    if dep.manifest == "package.json":
+        info = npm_info(name)
+        if info and info.get("deprecated"):
+            deprecated_msg = str(info["deprecated"])
+    elif dep.manifest in ("requirements.txt",):
+        info = pypi_info(name)
+    # pom.xml / go.mod: registry lookup is best effort via PyPI name only
+    # when the name looks like a PyPI package; otherwise skip (fail open).
+
+    latest = info.get("latest") if info else None
+    yanked = bool(info.get("yanked")) if info else False
+    last_release = info.get("last_release") if info else None
+
+    is_deprecated = bool(replacement) or bool(deprecated_msg)
+    stale = _is_stale(last_release)
+    major_behind = _major_behind(dep.version, latest)
+
+    if is_deprecated:
+        if used:
+            findings.append(Finding(
+                tool="codescope", rule_id="F1", category="future-error",
+                severity="High", file=dep.manifest, line=dep.line, col=0,
+                message=f"Deprecated package '{name}'"
+                        f"{f' (pinned {dep.version})' if dep.version else ''} "
+                        f"is actually used in this project."
+                        + (f" Registry note: {deprecated_msg}" if deprecated_msg else ""),
+                fix=f"Replace '{name}' with {replacement or 'a maintained alternative'}.",
+                safe_fix=False,
+            ))
+        else:
+            # Listed but never imported: at most a Low warning.
+            findings.append(Finding(
+                tool="codescope", rule_id="F1", category="future-error",
+                severity="Low", file=dep.manifest, line=dep.line, col=0,
+                message=f"Deprecated package '{name}' is listed but never "
+                        f"imported in the scanned code.",
+                fix=f"Remove '{name}' from {dep.manifest}, or replace it with "
+                    f"{replacement or 'a maintained alternative'} if it is used.",
+                safe_fix=False,
+            ))
+        return findings
+
+    if yanked and used:
+        findings.append(Finding(
+            tool="codescope", rule_id="F1", category="future-error",
+            severity="High", file=dep.manifest, line=dep.line, col=0,
+            message=f"Version {dep.version} of '{name}' was yanked from the "
+                    f"registry and is used in this project.",
+            fix=f"Upgrade '{name}' to {latest or 'a non-yanked version'}.",
+            safe_fix=True,
+        ))
+        return findings
+
+    if latest and dep.version and _version_tuple(latest) > _version_tuple(dep.version):
+        if major_behind or stale:
+            findings.append(Finding(
+                tool="codescope", rule_id="F1", category="dependency",
+                severity="Medium", file=dep.manifest, line=dep.line, col=0,
+                message=f"'{name}' is pinned at {dep.version} but {latest} "
+                        f"is available"
+                        + (" (a major version behind)" if major_behind else "")
+                        + (" (no release in over 2 years)" if stale else "")
+                        + ".",
+                fix=f"Upgrade '{name}' to {latest}.",
+                safe_fix=True,
+            ))
+        else:
+            findings.append(Finding(
+                tool="codescope", rule_id="F1", category="dependency",
+                severity="Low", file=dep.manifest, line=dep.line, col=0,
+                message=f"'{name}' is pinned at {dep.version}; {latest} "
+                        f"is available.",
+                fix=f"Upgrade '{name}' to {latest}.",
+                safe_fix=True,
+            ))
+    elif stale and dep.version:
+        findings.append(Finding(
+            tool="codescope", rule_id="F1", category="dependency",
+            severity="Medium", file=dep.manifest, line=dep.line, col=0,
+            message=f"'{name}' ({dep.version}) has had no release in over "
+                    f"2 years and may become unsupported.",
+            fix=f"Check for a maintained fork or replacement for '{name}'.",
+            safe_fix=False,
+        ))
+    return findings

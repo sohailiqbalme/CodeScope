@@ -1,0 +1,401 @@
+"""CodeScope — normalise each external tool's output into Finding objects.
+
+One parser per tool. Every parser is wrapped in try/except and returns []
+on bad JSON — normalisation never raises. Severity follows the DESIGN.md
+mapping: "error"/"critical" -> Critical, "warning" -> Medium,
+"high" -> High, "low" -> Low, "info"/"note" -> Low. Unknown/missing fields
+default sensibly (line 0, severity Medium).
+
+Gitleaks: only the REDACTED values are ever used — the secret itself is
+never included in a Finding (the runner always passes --redact).
+"""
+from __future__ import annotations
+
+import csv
+import io
+import json
+import logging
+import re
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+from .models import Finding
+
+logger = logging.getLogger(__name__)
+
+SEVERITY_MAP = {
+    "critical": "Critical",
+    "error": "Critical",
+    "high": "High",
+    "warning": "Medium",
+    "medium": "Medium",
+    "moderate": "Medium",
+    "low": "Low",
+    "info": "Low",
+    "information": "Low",
+    "note": "Low",
+    "unknown": "Medium",
+}
+
+
+def map_severity(value) -> str:
+    """Map a tool's severity string to a Finding severity."""
+    if value is None:
+        return "Medium"
+    if isinstance(value, (int, float)):
+        return "Critical" if value >= 9 else "High" if value >= 7 else \
+            "Medium" if value >= 4 else "Low"
+    return SEVERITY_MAP.get(str(value).strip().lower(), "Medium")
+
+
+def _rel(path: str | None, root: Path) -> str:
+    """Make a tool-reported path relative to root, POSIX style."""
+    if not path:
+        return ""
+    p = Path(str(path))
+    try:
+        return p.relative_to(root).as_posix()
+    except ValueError:
+        pass
+    # Strip a leading "./" and any absolute prefix that ends at root's name.
+    text = str(path).replace("\\", "/")
+    root_name = root.name
+    if f"/{root_name}/" in text:
+        return text.split(f"/{root_name}/", 1)[1]
+    return text.lstrip("./")
+
+
+def _load_json(raw_stdout: str):
+    """Parse stdout as JSON; tolerate leading non-JSON lines."""
+    text = (raw_stdout or "").strip()
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+    # Some tools print a log line before the JSON payload.
+    start = text.find("{")
+    bracket = text.find("[")
+    if bracket != -1 and (start == -1 or bracket < start):
+        start = bracket
+    if start > 0:
+        try:
+            return json.loads(text[start:])
+        except json.JSONDecodeError:
+            return None
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Per-tool parsers
+# ---------------------------------------------------------------------------
+
+def _parse_semgrep(data: dict, root: Path) -> list[Finding]:
+    findings: list[Finding] = []
+    for item in data.get("results") or []:
+        extra = item.get("extra") or {}
+        severity = map_severity(extra.get("severity"))
+        check_id = item.get("check_id") or "semgrep"
+        category = "security" if ("security" in check_id.lower()
+                                  or "audit" in check_id.lower()) \
+            else ("error" if severity in ("Critical", "High") else "warning")
+        findings.append(Finding(
+            tool="semgrep", rule_id=check_id, category=category,
+            severity=severity,
+            file=_rel(item.get("path"), root),
+            line=int((item.get("start") or {}).get("line") or 0),
+            col=int((item.get("start") or {}).get("col") or 0),
+            message=extra.get("message") or check_id,
+            fix="",
+            safe_fix=False,
+        ))
+    return findings
+
+
+def _parse_trivy(data: dict, root: Path) -> list[Finding]:
+    findings: list[Finding] = []
+    for result in data.get("Results") or []:
+        target = _rel(result.get("Target"), root)
+        for vuln in result.get("Vulnerabilities") or []:
+            severity = map_severity(vuln.get("Severity"))
+            pkg = vuln.get("PkgName") or ""
+            fixed = vuln.get("FixedVersion")
+            findings.append(Finding(
+                tool="trivy",
+                rule_id=vuln.get("VulnerabilityID") or "CVE-unknown",
+                category="vulnerability", severity=severity,
+                file=target,
+                line=0, col=0,
+                message=f"{vuln.get('Title') or vuln.get('VulnerabilityID')}"
+                        + (f" in package {pkg}" if pkg else ""),
+                fix=(f"Upgrade {pkg} to {fixed}." if pkg and fixed else ""),
+                safe_fix=bool(pkg and fixed),
+            ))
+        for mis in result.get("Misconfigurations") or []:
+            findings.append(Finding(
+                tool="trivy", rule_id=mis.get("ID") or "misconfig",
+                category="security", severity=map_severity(mis.get("Severity")),
+                file=target, line=0, col=0,
+                message=mis.get("Title") or mis.get("Description") or "Misconfiguration",
+                fix=mis.get("Resolution") or "",
+                safe_fix=False,
+            ))
+        for secret in result.get("Secrets") or []:
+            findings.append(Finding(
+                tool="trivy", rule_id=secret.get("RuleID") or "secret",
+                category="secret", severity="High",
+                file=target, line=int(secret.get("StartLine") or 0), col=0,
+                message=f"Possible secret: {secret.get('Title') or secret.get('RuleID')}",
+                fix="Remove the secret and rotate it.",
+                safe_fix=False,
+            ))
+    return findings
+
+
+def _parse_gitleaks(data, root: Path) -> list[Finding]:
+    # Gitleaks emits a JSON list. Only RuleID/File/StartLine/Description
+    # are used — never the (redacted) secret value itself.
+    findings: list[Finding] = []
+    items = data if isinstance(data, list) else (data.get("findings") or [])
+    for item in items:
+        rule = item.get("RuleID") or "gitleaks"
+        findings.append(Finding(
+            tool="gitleaks", rule_id=rule, category="secret",
+            severity="High",
+            file=_rel(item.get("File"), root),
+            line=int(item.get("StartLine") or 0), col=0,
+            message=f"Possible secret ({rule}): "
+                    f"{item.get('Description') or 'secret detected'}",
+            fix="Remove the secret from the code and rotate it; "
+                "use environment variables or a secret manager.",
+            safe_fix=False,
+        ))
+    return findings
+
+
+def _parse_ruff(data, root: Path) -> list[Finding]:
+    findings: list[Finding] = []
+    items = data if isinstance(data, list) else []
+    for item in items:
+        code = item.get("code") or "ruff"
+        loc = item.get("location") or {}
+        fix = item.get("fix") or {}
+        if code == "E999":
+            severity, category = "Critical", "error"
+        elif code.startswith("F82") or code.startswith("F63"):
+            severity, category = "High", "error"
+        elif code.startswith(("F", "E9")):
+            severity, category = "Medium", "error"
+        else:
+            severity, category = "Medium", "warning"
+        findings.append(Finding(
+            tool="ruff", rule_id=code, category=category, severity=severity,
+            file=_rel(item.get("filename"), root),
+            line=int(loc.get("row") or 0), col=int(loc.get("column") or 0),
+            message=item.get("message") or code,
+            fix="Run `ruff check --fix` to apply the safe fix."
+                if fix else "",
+            safe_fix=bool(fix) and (fix.get("applicability") == "safe"),
+        ))
+    return findings
+
+
+def _parse_biome(data: dict, root: Path) -> list[Finding]:
+    findings: list[Finding] = []
+    for diag in data.get("diagnostics") or []:
+        category_field = diag.get("category") or ""
+        code = diag.get("code") or ""
+        rule_id = f"{category_field}/{code}" if code else (category_field or "biome")
+        loc = diag.get("location") or {}
+        path = ""
+        line, col = 0, 0
+        if isinstance(loc.get("path"), dict):
+            path = loc["path"].get("file") or ""
+        elif isinstance(loc.get("path"), str):
+            path = loc["path"]
+        line = int(loc.get("line") or 0)
+        col = int(loc.get("column") or 0)
+        if line == 0 and loc.get("span") and loc.get("sourceCode"):
+            # Biome spans are byte offsets into the file's source text.
+            span = loc["span"]
+            try:
+                line = loc["sourceCode"][: int(span[0])].count("\n") + 1
+            except (TypeError, ValueError, IndexError):
+                line = 0
+        severity = map_severity(diag.get("severity"))
+        findings.append(Finding(
+            tool="biome", rule_id=rule_id,
+            category="error" if severity in ("Critical", "High") else "warning",
+            severity=severity, file=_rel(path, root), line=line, col=col,
+            message=diag.get("description") or rule_id,
+            fix="Run `biome check --write` to apply safe fixes.",
+            safe_fix=False,
+        ))
+    return findings
+
+
+_LIZARD_LOC_RE = re.compile(r"^(.*)@(\d+)-(\d+)@(.+)$")
+
+
+def _parse_lizard_csv(text: str, root: Path) -> list[Finding]:
+    findings: list[Finding] = []
+    reader = csv.DictReader(io.StringIO(text))
+    if not reader.fieldnames:
+        return findings
+    cols = {c.strip().lower(): c for c in reader.fieldnames if c}
+    ccn_key = cols.get("ccn")
+    loc_key = cols.get("location")
+    if not ccn_key or not loc_key:
+        return findings
+    for row in reader:
+        try:
+            ccn = float(row.get(ccn_key) or 0)
+        except ValueError:
+            continue
+        if ccn <= 15:
+            continue
+        loc = row.get(loc_key) or ""
+        m = _LIZARD_LOC_RE.match(loc)
+        if m:
+            func_name, start, _end, file_path = m.groups()
+        else:
+            func_name, start, file_path = loc, 0, loc
+        findings.append(Finding(
+            tool="lizard", rule_id="CCN", category="complexity",
+            severity="Medium", file=_rel(file_path, root),
+            line=int(start) if str(start).isdigit() else 0, col=0,
+            message=f"Function '{func_name}' has cyclomatic complexity "
+                    f"{int(ccn)} (threshold 15).",
+            fix=f"Split '{func_name}' into smaller functions.",
+            safe_fix=False,
+        ))
+    return findings
+
+
+def _parse_lizard_xml(text: str, root: Path) -> list[Finding]:
+    findings: list[Finding] = []
+    try:
+        xml_root = ET.fromstring(text)
+    except ET.ParseError:
+        return findings
+    for measure in xml_root.iter("measure"):
+        if measure.get("type") != "CyclomaticComplexity":
+            continue
+        for item in measure.iter("item"):
+            try:
+                ccn = float(item.get("value") or 0)
+            except ValueError:
+                continue
+            if ccn <= 15:
+                continue
+            name = item.get("name") or ""
+            # XML item names look like "func(...) at file.py:12".
+            m = re.search(r"at\s+(.+):(\d+)\s*$", name)
+            file_path, line = (m.group(1), int(m.group(2))) if m else ("", 0)
+            func_name = name.split("(")[0].strip()
+            findings.append(Finding(
+                tool="lizard", rule_id="CCN", category="complexity",
+                severity="Medium", file=_rel(file_path, root), line=line, col=0,
+                message=f"Function '{func_name}' has cyclomatic complexity "
+                        f"{int(ccn)} (threshold 15).",
+                fix=f"Split '{func_name}' into smaller functions.",
+                safe_fix=False,
+            ))
+    return findings
+
+
+def _parse_lizard(raw_stdout: str, root: Path) -> list[Finding]:
+    text = (raw_stdout or "").strip()
+    if not text:
+        return []
+    if text.startswith("<"):
+        return _parse_lizard_xml(text, root)
+    return _parse_lizard_csv(text, root)
+
+
+def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
+    findings: list[Finding] = []
+    for dup in data.get("duplicates") or []:
+        first = dup.get("firstFile") or {}
+        second = dup.get("secondFile") or {}
+        lines = dup.get("lines")
+        findings.append(Finding(
+            tool="jscpd", rule_id="jscpd-duplicate", category="duplication",
+            severity="Medium",
+            file=_rel(first.get("name"), root),
+            line=int(first.get("start") or 0), col=0,
+            message=f"Duplicated code ({lines} lines) also appears in "
+                    f"{_rel(second.get('name'), root)}"
+                    + (f" (line {second.get('start')})" if second.get("start") else "")
+                    + ".",
+            fix="Extract the duplicated block into a shared function.",
+            safe_fix=False,
+        ))
+    return findings
+
+
+def _parse_osv(data: dict, root: Path) -> list[Finding]:
+    findings: list[Finding] = []
+    for result in data.get("results") or []:
+        source = result.get("source") or {}
+        source_path = _rel(source.get("path"), root)
+        for pkg in result.get("packages") or []:
+            package = pkg.get("package") or {}
+            pkg_name = package.get("name") or ""
+            pkg_version = package.get("version") or ""
+            for vuln in pkg.get("vulnerabilities") or []:
+                db_specific = vuln.get("database_specific") or {}
+                severity = map_severity(db_specific.get("severity"))
+                findings.append(Finding(
+                    tool="osv", rule_id=vuln.get("id") or "OSV-unknown",
+                    category="vulnerability", severity=severity,
+                    file=source_path, line=0, col=0,
+                    message=f"{vuln.get('summary') or vuln.get('id')}"
+                            + (f" in {pkg_name} {pkg_version}"
+                               if pkg_name else ""),
+                    fix=f"Upgrade {pkg_name} to a fixed version."
+                        if pkg_name else "",
+                    safe_fix=bool(pkg_name),
+                ))
+    return findings
+
+
+_PARSERS = {
+    "semgrep": lambda d, r: _parse_semgrep(d, r),
+    "trivy": lambda d, r: _parse_trivy(d, r),
+    "gitleaks": lambda d, r: _parse_gitleaks(d, r),
+    "ruff": lambda d, r: _parse_ruff(d, r),
+    "biome": lambda d, r: _parse_biome(d, r),
+    "jscpd": lambda d, r: _parse_jscpd(d, r),
+    "osv": lambda d, r: _parse_osv(d, r),
+}
+
+
+def normalize(tool_name: str, raw_stdout, root) -> list[Finding]:
+    """Parse one tool's raw stdout into a list of Findings.
+
+    Never raises: bad JSON or an unknown tool returns [] (and logs).
+    Lizard is the exception — its output is CSV/XML, parsed directly.
+    """
+    root = Path(root)
+    tool = (tool_name or "").lower().replace("-", "_")
+    if tool == "osv_scanner":
+        tool = "osv"
+    try:
+        if tool == "lizard":
+            return _parse_lizard(raw_stdout or "", root)
+        data = _load_json(raw_stdout or "")
+        if data is None:
+            return []
+        parser = _PARSERS.get(tool)
+        if parser is None:
+            logger.warning("no normalizer for tool %r", tool_name)
+            return []
+        return parser(data, root)
+    except Exception as exc:  # never let a parser crash the scan
+        logger.warning("normalizer failed for %s: %s", tool_name, exc)
+        return []
+
+
+__all__ = ["normalize", "map_severity"]
