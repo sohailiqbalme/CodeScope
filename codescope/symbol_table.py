@@ -18,6 +18,7 @@ from __future__ import annotations
 import ast
 import json
 import re
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -589,13 +590,24 @@ class _PythonCollector(ast.NodeVisitor):
         self.table.variables[self.file] = self._defined
 
 
-def _collect_python(table: SymbolTable, file: str, text: str):
+def _collect_python(table: SymbolTable, file: str, text: str, profiler=None):
+    # Profiler buckets (no-op when profiler is None): "python_parsing"
+    # is the ast.parse call itself, "ast_processing" is the collector
+    # walk over the finished tree.
+    t0 = time.monotonic()
     tree, _error = parser_mod.parse_python(file, text)
+    if profiler is not None:
+        profiler.add("python_parsing", (time.monotonic() - t0) * 1000.0,
+                     files=1, n_bytes=len(text.encode("utf-8", errors="replace")))
     if tree is None:
         return
+    t0 = time.monotonic()
     collector = _PythonCollector(table, file)
     collector.visit(tree)
     collector.finish()
+    if profiler is not None:
+        profiler.add("ast_processing", (time.monotonic() - t0) * 1000.0,
+                     files=1)
 
 
 # ---------------------------------------------------------------------------
@@ -653,14 +665,19 @@ def _regex_destructure_names(body: str) -> list[str]:
     return names
 
 
-def _collect_js_regex(table: SymbolTable, file: str, text: str):
+def _collect_js_regex(table: SymbolTable, file: str, text: str,
+                      profiler=None):
     """Fallback JS/TS scan with regular expressions (no Tree-sitter).
 
     Finds ``function name(``, ``name = (...) =>`` definitions, ``name(``
     calls, ``import`` / ``require`` statements and string literals.
     Less precise than Tree-sitter (e.g. it cannot see method calls
     reliably), but it never crashes and still feeds the cross-file rules.
+    Timed as ``ast_processing`` when a profiler is given (the regex
+    scan is the collection step for the file, like the Tree-sitter
+    walk); there is no separate Tree-sitter parse to time here.
     """
+    _regex_t0 = time.monotonic() if profiler is not None else None
     defined: set[str] = set()
     for match in re.finditer(r"\bfunction\s*\*?\s+([A-Za-z_$][\w$]*)\s*\(", text):
         name = match.group(1)
@@ -752,6 +769,9 @@ def _collect_js_regex(table: SymbolTable, file: str, text: str):
     for imp in table.imports.get(file, []):
         defined.update(imp.names)
     table.variables[file] = defined | _JS_GLOBALS
+    if profiler is not None and _regex_t0 is not None:
+        profiler.add("ast_processing",
+                     (time.monotonic() - _regex_t0) * 1000.0, files=1)
 
 
 def _split_js_params(text: str) -> list[str]:
@@ -974,11 +994,17 @@ def _record_js_import(table: SymbolTable, file: str, module: str, line: int,
         table.package_imports.setdefault(top, []).append((file, line))
 
 
-def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str):
+def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str,
+                            profiler=None):
     """JS/TS collection using the Tree-sitter tree."""
+    t0 = time.monotonic()
     tree, _error = parser_mod.parse_js(file, text)
+    if profiler is not None:
+        profiler.add("tree_sitter_parsing",
+                     (time.monotonic() - t0) * 1000.0, files=1,
+                     n_bytes=len(text.encode("utf-8", errors="replace")))
     if tree is None:
-        _collect_js_regex(table, file, text)
+        _collect_js_regex(table, file, text, profiler=profiler)
         table.js_fallback_files.append(file)
         return
     defined: set[str] = set()
@@ -1171,7 +1197,11 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str):
         for child in node.children:
             walk(child, current_func, ntype)
 
+    t0 = time.monotonic()
     walk(tree.root_node)
+    if profiler is not None:
+        profiler.add("ast_processing", (time.monotonic() - t0) * 1000.0,
+                     files=1)
     table.variables[file] = defined | _JS_GLOBALS
 
 
@@ -1373,7 +1403,7 @@ def _read_text(root: Path, rel: str) -> str | None:
         return None
 
 
-def build(root: str | Path, files, all_files=None) -> SymbolTable:
+def build(root: str | Path, files, all_files=None, profiler=None) -> SymbolTable:
     """Build the whole-project symbol table for *files* under *root*.
 
     *files* are paths relative to *root* (as returned by
@@ -1382,6 +1412,11 @@ def build(root: str | Path, files, all_files=None) -> SymbolTable:
     *all_files* (optional) is the same listing with vendored files
     included; it is stored as ``table.all_files`` for B4's module-
     existence check only — no rule collects definitions from it.
+    *profiler* (optional :class:`codescope.profiler.ScanProfiler`)
+    accumulates ``file_reading``, ``python_parsing``,
+    ``tree_sitter_parsing`` and ``ast_processing`` buckets, plus a
+    ``config_tables`` bucket for the config/SQL pass. Passing no
+    profiler changes nothing about the table.
     """
     root = Path(root)
     rel_files = [Path(f).as_posix() for f in files]
@@ -1403,25 +1438,37 @@ def build(root: str | Path, files, all_files=None) -> SymbolTable:
     }
 
     for rel in rel_files:
+        t0 = time.monotonic()
         text = _read_text(root, rel)
+        if profiler is not None:
+            profiler.add("file_reading", (time.monotonic() - t0) * 1000.0,
+                         files=1,
+                         n_bytes=len(text.encode("utf-8", errors="replace"))
+                         if text is not None else 0)
         if text is None:
             table.variables.setdefault(rel, set())
             continue
         suffix = Path(rel).suffix.lower()
         if suffix == ".py":
-            _collect_python(table, rel, text)
+            _collect_python(table, rel, text, profiler=profiler)
         elif suffix in {".js", ".jsx", ".ts", ".tsx"}:
             if parser_mod.tree_sitter_available():
-                _collect_js_tree_sitter(table, rel, text)
+                _collect_js_tree_sitter(table, rel, text, profiler=profiler)
             else:
-                _collect_js_regex(table, rel, text)
+                _collect_js_regex(table, rel, text, profiler=profiler)
                 table.js_fallback_files.append(rel)
         elif suffix == ".json":
             pass  # handled by _collect_config_and_tables
         elif suffix == ".sql":
             pass  # handled by _collect_config_and_tables
 
-    _collect_config_and_tables(table, root, rel_files)
+    if profiler is None:
+        _collect_config_and_tables(table, root, rel_files)
+    else:
+        t0 = time.monotonic()
+        _collect_config_and_tables(table, root, rel_files)
+        profiler.add("config_tables", (time.monotonic() - t0) * 1000.0,
+                     files=len(rel_files))
 
     # Resolve is_local for every recorded import now that all files known.
     for rel, imports in table.imports.items():

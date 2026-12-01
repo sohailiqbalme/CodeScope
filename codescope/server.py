@@ -271,6 +271,7 @@ def _job_status(job: dict) -> dict:
         "files_total": snapshot["files_total"],
         "findings_so_far": snapshot["findings_so_far"],
         "elapsed_seconds": elapsed,
+        "performance_path": snapshot.get("performance_path"),
         "warnings": list(snapshot["warnings"]),
         "error": snapshot["error"],
     }
@@ -355,6 +356,7 @@ def _run_scan(job_id: str) -> None:
         _SCAN_SEMAPHORE.release()
 
     job["scan_id"] = result.get("scan_id")
+    job["performance_path"] = result.get("performance_path")
     job["files_scanned"] = result.get("files_scanned", 0)
     job["files_total"] = result.get("files_total", 0)
     job["findings_so_far"] = len(result.get("findings") or [])

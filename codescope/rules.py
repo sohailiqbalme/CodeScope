@@ -1427,30 +1427,54 @@ def rule_b4_missing_import(table: SymbolTable) -> list[Finding]:
 # ---------------------------------------------------------------------------
 
 
-def run_all(root: str | Path, files, table: SymbolTable) -> list[Finding]:
+def run_all(root: str | Path, files, table: SymbolTable,
+            profiler=None) -> list[Finding]:
     """Run every own rule (R1-R10, B1-B6, SYNTAX) and return the findings.
 
     *root* is the project root, *files* are paths relative to it (as
     returned by :func:`codescope.input.discover_files`), and *table* is
     the finished whole-project symbol table from
     :func:`codescope.symbol_table.build`.
+
+    *profiler* (optional :class:`codescope.profiler.ScanProfiler`)
+    records one timed stage per rule (``rule_syntax``, ``rule_r1`` …
+    ``rule_r10``, ``rule_b1_b2_b3_b5_b6``, ``rule_b4``) plus a
+    ``rules_dedup_sort`` stage, each with its finding count. Passing
+    no profiler changes nothing about the findings.
     """
     root = Path(root)
     rel_files = [Path(f).as_posix() for f in files]
     findings: list[Finding] = []
-    findings.extend(rule_syntax(root, rel_files))
-    findings.extend(rule_r1_undefined_function(table))
-    findings.extend(rule_r2_wrong_arg_count(table))
-    findings.extend(rule_r3_duplicate_definition(table))
-    findings.extend(rule_r4_circular_import(table))
-    findings.extend(rule_r5_dead_function(table))
-    findings.extend(rule_r6_banned_function(table))
-    findings.extend(rule_r7_missing_config_key(table))
-    findings.extend(rule_r8_missing_db_table(table))
-    findings.extend(rule_r9_deprecated_package(table))
-    findings.extend(rule_r10_old_api_version(table))
-    findings.extend(rule_b1_b2_b3_b5_b6(root, rel_files, table))
-    findings.extend(rule_b4_missing_import(table))
-    findings = dedup_findings(findings)
-    findings.sort(key=lambda f: (f.file, f.line, f.rule_id))
+
+    def _timed(name, fn):
+        if profiler is None:
+            return fn()
+        with profiler.stage(name) as st:
+            out = fn()
+            st.findings = len(out)
+            return out
+
+    findings.extend(_timed("rule_syntax", lambda: rule_syntax(root, rel_files)))
+    findings.extend(_timed("rule_r1", lambda: rule_r1_undefined_function(table)))
+    findings.extend(_timed("rule_r2", lambda: rule_r2_wrong_arg_count(table)))
+    findings.extend(_timed("rule_r3", lambda: rule_r3_duplicate_definition(table)))
+    findings.extend(_timed("rule_r4", lambda: rule_r4_circular_import(table)))
+    findings.extend(_timed("rule_r5", lambda: rule_r5_dead_function(table)))
+    findings.extend(_timed("rule_r6", lambda: rule_r6_banned_function(table)))
+    findings.extend(_timed("rule_r7", lambda: rule_r7_missing_config_key(table)))
+    findings.extend(_timed("rule_r8", lambda: rule_r8_missing_db_table(table)))
+    findings.extend(_timed("rule_r9", lambda: rule_r9_deprecated_package(table)))
+    findings.extend(_timed("rule_r10", lambda: rule_r10_old_api_version(table)))
+    findings.extend(_timed(
+        "rule_b1_b2_b3_b5_b6",
+        lambda: rule_b1_b2_b3_b5_b6(root, rel_files, table)))
+    findings.extend(_timed("rule_b4", lambda: rule_b4_missing_import(table)))
+    if profiler is None:
+        findings = dedup_findings(findings)
+        findings.sort(key=lambda f: (f.file, f.line, f.rule_id))
+    else:
+        with profiler.stage("rules_dedup_sort") as st:
+            findings = dedup_findings(findings)
+            findings.sort(key=lambda f: (f.file, f.line, f.rule_id))
+            st.findings = len(findings)
     return findings

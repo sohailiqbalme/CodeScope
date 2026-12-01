@@ -3,6 +3,50 @@
 History of the build, the test rounds, and the fixes. The README describes
 the project as it is now; this file records how it got there.
 
+## 2026-12-01 — Speed programme Phase 1+2: audit + profiler (no behaviour change)
+
+Audit (`~/workspace/repro/AUDIT.md`) and a real-time profiler
+(`codescope/profiler.py`) integrated into the scan orchestrator.
+No scan behaviour changed: sample counts are still 13 / 8 / 59 and
+the full suite is green (182 tests, 177 + 5 new profiler tests).
+
+- **Profiler.** `ScanProfiler` records per-stage `duration_ms`,
+  file/byte and finding counts and peak RSS: source preparation,
+  discovery, filtering, fingerprinting (new cheap SHA-256 step,
+  0.11 s on 3,033 files, kept for the later cache phase), file
+  reading, Python / Tree-sitter parsing, AST processing, symbol
+  table, one stage per rule (SYNTAX, R1–R10, B1–B6, B4),
+  dependency checks split by manifest parsing / usage scan /
+  registry per ecosystem / runtime EOL, one stage per external
+  tool plus the parallel wall time, normalisation per tool, dedup,
+  SQLite persistence. The report is written next to the scan
+  database as `perf-scan-<scan_id>.json`, returned in the scan
+  result as `performance` / `performance_path`, printed by the CLI
+  and carried on the API job status. `lexical_analysis` is recorded
+  as `not_used` — `parser.tokenize_python` exists but nothing in
+  the pipeline calls it. Design: DESIGN.md "Profiler".
+- **Measured baseline (this VM, all 8 tools installed).**
+  synth-big (3,033 files): full scan **1,626 s (27.1 min)**,
+  peak RSS 335 MiB. synth-huge (10,101 files): **389.7 s
+  excluding R3**, peak RSS 460 MiB.
+- **Top 3 bottlenecks, measured.** (1) **R3 duplicate-definition:
+  1,451 s on synth-big (89% of the scan)**, ~14.3 h projected on
+  synth-huge (51,484,500 pairs × 1.00 ms/call, sampled on that
+  fixture — not executed). cProfile proves the split:
+  `_shared_name_importer` is 98.4% of R3; import resolution is
+  under 1% (0.3–0.4 s — the earlier "quadratic resolution" reading
+  was wrong). (2) **Dependency checks: 94.6 s big / 121.6 s huge**
+  — usage scan re-reads every file per dep (318k / 1.06M file
+  touches) plus sequential registry lookups. (3) **External tools:
+  71.6 s / 127.6 s wall, floored by Semgrep** (OSV second at
+  ~44–46 s). Next: B4, 97.7 s on huge (10.7× from big).
+- **Two honest findings from the run.** R3 produced 6,198 findings
+  on synth-big and then R4 raised RecursionError 0.17 s later —
+  with no per-rule isolation, that discarded *every* own-rule
+  finding, so the 29,349 findings in the report are F1 + tools
+  only. And normalisation is cheap (3.0 s big / 10.2 s huge) even
+  on 15.9 MB / 53.2 MB of Ruff output.
+
 ## 2026-12-01 — Backend API (FastAPI + uvicorn)
 
 `python -m codescope serve` now starts the API server (FastAPI +

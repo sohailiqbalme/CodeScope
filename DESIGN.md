@@ -334,10 +334,10 @@ Medium if outdated only.
   `kwonly_count: int`; `SymbolTable.all_files` lists every
   source/manifest file in the working copy, vendored included,
   for B4's existence check only.
-- `rules.run_all(root, files, table) -> list[Finding]` — runs R1-R10 + B1-B6 + SYNTAX.
-- `future.check_dependencies(root, files) -> list[Finding]` — F1 findings only;
+- `rules.run_all(root, files, table, profiler=None) -> list[Finding]` — runs R1-R10 + B1-B6 + SYNTAX.
+- `future.check_dependencies(root, files, profiler=None) -> list[Finding]` — F1 findings only;
   network calls must have 10s timeout and fail OPEN (no finding, log warning).
-- `tools.run_all(root, timeout=300) -> dict[str, dict]` — keys semgrep/trivy/
+- `tools.run_all(root, timeout=300, profiler=None) -> dict[str, dict]` — keys semgrep/trivy/
   gitleaks/ruff/biome/lizard/jscpd/osv; each value {ok, returncode, stdout,
   stderr, elapsed, skipped_reason}. Tool missing => ok False, skipped_reason set.
 - `normalizer.normalize(tool_name, raw_stdout, root) -> list[Finding]` — one
@@ -345,10 +345,13 @@ Medium if outdated only.
 - `store.init_db(path)`, `store.create_scan(conn, source, source_type) -> int`,
   `store.save_findings(conn, scan_id, findings)`, `store.get_scan(conn, scan_id)`,
   `store.list_scans(conn)`.
+- `symbol_table.build(root, files, all_files=None, profiler=None) -> SymbolTable`
+- `input.discover_files(root, include_vendored=False, profiler=None) -> list[Path]`
 - `scanner.scan(source, db_path, work_root=None, progress_callback=None,
-  should_cancel=None) -> dict` with keys
+  should_cancel=None, profiler=None) -> dict` with keys
   {scan_id, source, files_scanned, files_total, files_with_findings,
-  findings: list[Finding], counts by severity/category}.
+  findings: list[Finding], counts by severity/category,
+  performance: dict, performance_path: str | None}.
   progress_callback(stage_name, stage_index, files_scanned,
   findings_so_far) is called at each STAGES entry in order; raising
   TimeoutError from it aborts the scan. should_cancel() returning
@@ -371,6 +374,76 @@ Medium if outdated only.
   NOT Streamlit — app.py is kept but is no longer the default),
   `python -m codescope apply --scan ID --finding N`
   (safe fixes only; refuse unsafe with a message).
+
+## Profiler (speed programme, Phase 2, 2026-12-01)
+
+`codescope/profiler.py` — `ScanProfiler`. Instrumentation only: it
+never changes what a scan finds (verified: sample counts 13 / 8 / 59
+unchanged with the profiler on, full suite green).
+
+**What is measured.** One timed stage per pipeline step, each with
+`duration_ms`, `files`, `bytes`, `findings`, `status`
+(`ok` / `skipped` / `error` / `not_used`) and `peak_rss_kib`
+(process high-water mark at the end of the stage, from
+`resource.getrusage` — read it as "peak memory so far", not the
+stage's own allocation). Stages: `db_init`, `source_prepare`
+(clone or ZIP extraction), `discovery`, `discovery_all_files`
+(vendored-included list for B4), `count_all_files`, `filtering`
+(accumulated vendored-check time + `excluded` count),
+`fingerprinting` (SHA-256 of every file — see below), `file_reading`,
+`lexical_analysis` (recorded with duration 0 and status `not_used`:
+`parser.tokenize_python` exists but nothing in the scan pipeline
+calls it — there is no lexical stage in a real scan), `python_parsing`
+(`ast.parse` only), `tree_sitter_parsing`, `ast_processing` (the
+collector walks over the finished trees), `config_tables`,
+`symbol_table` (the whole `build()` call), one `rule_*` stage per
+rule (`rule_syntax`, `rule_r1` … `rule_r10`,
+`rule_b1_b2_b3_b5_b6`, `rule_b4`, plus `rules_dedup_sort`),
+`dependency_manifest_parsing`, `dependency_usage_scan` (accumulated
+`is_used` time; its `files` count is file *touches* — deps × files —
+not distinct files), one `dependency_registry_<ecosystem>` bucket per
+ecosystem (`pypi`, `npm`, `crates`, `rubygems`, `packagist`, with a
+`lookups` count), `dependency_runtime_eol`, `tools` (parallel wall
+time), one `tool_<key>` stage per tool (from the tool's own measured
+elapsed time, with stdout bytes and `skipped_reason` when skipped —
+per-tool durations overlap in wall time, so they sum to more than the
+`tools` wall stage, by design), one `normalize_<tool>` stage per
+tool, `dedup`, `sqlite_persistence`.
+
+**Fingerprinting.** The scanner SHA-256s every discovered file once
+(`ScanProfiler.fingerprint`, 1 MiB chunk reads) and keeps the
+`{rel_path: hex}` map in memory on the profiler for the later cache
+phase. The report records only the file count and total bytes, not
+the map itself. Cost on synth-big (3,033 files, 3.5 MB) is well
+under a second — it is a disk-read stage, not a compute stage.
+
+**Where the report lives.** `scanner.scan` writes it next to the
+scan database as `perf-scan-<scan_id>.json` (same directory as the
+DB file) and returns it in the scan result under `"performance"`
+(with the path under `"performance_path"`). The CLI prints the path
+and total seconds; the API job status carries `"performance_path"`
+(`GET /api/scans/{job_id}`). The report shape:
+`{scan_id, source, started_at, finished_at, total_duration_ms,
+peak_rss_kib, totals: {files, bytes, findings}, cache: {hits,
+misses, note}, fingerprints: {files, bytes}, stages: [...]}`.
+`cache` is 0 / 0 today — no cache exists yet; the counters are the
+readout a later cache phase will move. A failed or cancelled scan
+still writes a partial report (stages completed so far). Passing
+your own profiler to `scan()` (or to `run_all` / `build` /
+`check_dependencies` / `run_all` / `discover_files` individually)
+is optional; every one of those functions behaves identically
+without it.
+
+**Overhead.** Two `time.monotonic()` calls per timed span plus one
+`getrusage` per stage — negligible next to the work being timed
+(verified: identical finding counts with the profiler on and off).
+
+**How to read it.** Sort stages by `duration_ms` for the bottleneck
+ranking, but keep the parallel tools stages separate from the serial
+ones: the `tools` wall time is the only tools number that adds to
+the end-to-end total. `peak_rss_kib` is a high-water mark — compare
+the *last* stage's value for the scan's peak, and the per-stage
+values for where the peak was reached.
 
 ## HTTP API (codescope/server.py, `python -m codescope serve`)
 

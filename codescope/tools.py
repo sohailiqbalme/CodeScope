@@ -258,7 +258,7 @@ def _run_tool(key: str, root: Path, timeout: int) -> dict:
     return result
 
 
-def run_all(root, timeout: int = TOOL_TIMEOUT) -> dict[str, dict]:
+def run_all(root, timeout: int = TOOL_TIMEOUT, profiler=None) -> dict[str, dict]:
     """Run every tool once on the working copy at ``root``.
 
     Returns {tool: {ok, returncode, stdout, stderr, elapsed,
@@ -273,16 +273,52 @@ def run_all(root, timeout: int = TOOL_TIMEOUT) -> dict[str, dict]:
     26.1s sequential -> ~19.5s parallel; the wall time is then
     Semgrep alone (19.3s), which is the floor unless Semgrep itself
     gets faster — the other seven tools finish inside its run.
+
+    *profiler* (optional :class:`codescope.profiler.ScanProfiler`)
+    records a ``tools`` stage (the parallel wall time) plus one
+    ``tool_<key>`` stage per tool from the tool's own measured
+    elapsed time, with stdout bytes and a status of ``ok``,
+    ``skipped`` (not installed) or ``error`` (failed / timed out).
+    Per-tool durations overlap in wall time — they sum to more than
+    the ``tools`` wall stage, by design. Passing no profiler changes
+    nothing about the results.
     """
     root = Path(root)
     results: dict[str, dict] = {}
-    with ThreadPoolExecutor(max_workers=len(TOOL_KEYS)) as pool:
-        futures = {
-            pool.submit(_run_tool, key, root, timeout): key
-            for key in TOOL_KEYS
-        }
-        for future in as_completed(futures):
-            results[futures[future]] = future.result()
+    wall_started_offset = (
+        profiler._offset_ms() if profiler is not None else None)
+    if profiler is None:
+        with ThreadPoolExecutor(max_workers=len(TOOL_KEYS)) as pool:
+            futures = {
+                pool.submit(_run_tool, key, root, timeout): key
+                for key in TOOL_KEYS
+            }
+            for future in as_completed(futures):
+                results[futures[future]] = future.result()
+    else:
+        with profiler.stage("tools") as st:
+            with ThreadPoolExecutor(max_workers=len(TOOL_KEYS)) as pool:
+                futures = {
+                    pool.submit(_run_tool, key, root, timeout): key
+                    for key in TOOL_KEYS
+                }
+                for future in as_completed(futures):
+                    results[futures[future]] = future.result()
+            st.findings = 0
+        for key in TOOL_KEYS:
+            result = results[key]
+            skipped = result.get("skipped_reason")
+            status = ("skipped" if skipped
+                      else "ok" if result.get("ok") else "error")
+            profiler.record(
+                f"tool_{key}",
+                (result.get("elapsed") or 0.0) * 1000.0,
+                n_bytes=len(result.get("stdout") or ""),
+                status=status,
+                started_offset_ms=wall_started_offset,
+                skipped_reason=skipped,
+                returncode=result.get("returncode"),
+            )
     return {key: results[key] for key in TOOL_KEYS}
 
 

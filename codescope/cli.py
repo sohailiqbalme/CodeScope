@@ -85,6 +85,11 @@ def cmd_scan(args) -> int:
     print("By severity: " + ", ".join(
         f"{s}: {sev.get(s, 0)}"
         for s in ("Critical", "High", "Medium", "Low")))
+    if result.get("performance_path"):
+        total_ms = (result.get("performance") or {}).get(
+            "total_duration_ms")
+        print(f"Performance report: {result['performance_path']}"
+              + (f" ({total_ms / 1000:.1f}s total)" if total_ms else ""))
     if cat:
         print("By category: " + ", ".join(f"{c}: {n}" for c, n in sorted(cat.items())))
     print("Top 10 findings:")

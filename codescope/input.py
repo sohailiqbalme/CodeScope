@@ -176,7 +176,8 @@ def _is_source_file(path: Path) -> bool:
     return suffix in SOURCE_EXTENSIONS or suffix in _EXTRA_EXTENSIONS
 
 
-def discover_files(root: str | Path, include_vendored: bool = False) -> list[Path]:
+def discover_files(root: str | Path, include_vendored: bool = False,
+                   profiler=None) -> list[Path]:
     """List the project's source files as paths relative to *root*.
 
     Walks the whole tree, skipping every directory in EXCLUDE_DIRS, and
@@ -193,18 +194,39 @@ def discover_files(root: str | Path, include_vendored: bool = False) -> list[Pat
     the rule run must not make an import of it read as missing.
     Returned paths are relative to *root*, in POSIX style, sorted
     for stable output.
+
+    *profiler* (optional :class:`codescope.profiler.ScanProfiler`)
+    accumulates a ``filtering`` bucket: the time spent in the
+    vendored check per file, with an ``excluded`` count. Passing no
+    profiler changes nothing about the listing.
     """
+    import time as _time
+
     root = Path(root)
     found: list[Path] = []
+    excluded = 0
     for dirpath, dirnames, filenames in _walk(root):
         for name in filenames:
             candidate = Path(dirpath) / name
             if _is_source_file(candidate):
                 rel = candidate.relative_to(root)
-                if not include_vendored and is_vendored(root, rel):
-                    continue
+                if not include_vendored:
+                    if profiler is None:
+                        if is_vendored(root, rel):
+                            continue
+                    else:
+                        _t0 = _time.monotonic()
+                        vendored = is_vendored(root, rel)
+                        profiler.add("filtering",
+                                     (_time.monotonic() - _t0) * 1000.0,
+                                     files=1)
+                        if vendored:
+                            excluded += 1
+                            continue
                 found.append(rel)
     found.sort(key=lambda p: p.as_posix())
+    if profiler is not None:
+        profiler.add("filtering", 0.0, excluded=excluded)
     return found
 
 

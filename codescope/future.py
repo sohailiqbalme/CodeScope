@@ -712,15 +712,29 @@ def detect_runtime_versions(root: Path) -> list[tuple[str, str, str]]:
 # Main entry point
 # ---------------------------------------------------------------------------
 
-def check_dependencies(root, files) -> list[Finding]:
+def check_dependencies(root, files, profiler=None) -> list[Finding]:
     """Check every manifest dependency; return F1 findings.
 
     ``root`` is the working-copy root (Path or str); ``files`` is the list of
     scanned source files (relative Paths, as returned by input.discover_files).
+    *profiler* (optional :class:`codescope.profiler.ScanProfiler`)
+    records ``dependency_manifest_parsing`` (one stage),
+    ``dependency_usage_scan`` (accumulated ``is_used`` time — the
+    per-dependency re-read of every source file),
+    ``dependency_registry_<ecosystem>`` (accumulated lookup time per
+    ecosystem, with a ``lookups`` count) and
+    ``dependency_runtime_eol`` (one stage). Passing no profiler
+    changes nothing about the findings.
     """
     root = Path(root)
     findings: list[Finding] = []
-    deps = parse_manifests(root)
+    if profiler is None:
+        deps = parse_manifests(root)
+    else:
+        with profiler.stage("dependency_manifest_parsing") as st:
+            deps = parse_manifests(root)
+            st.findings = len(deps)
+            st.meta["dependencies"] = len(deps)
     if not deps:
         return findings
 
@@ -729,10 +743,16 @@ def check_dependencies(root, files) -> list[Finding]:
     source_files = [Path(f) for f in files
                     if Path(f).name not in MANIFEST_FILENAMES]
     for dep in deps:
-        findings.extend(_check_one(root, dep, source_files))
+        findings.extend(_check_one(root, dep, source_files, profiler=profiler))
 
     # Runtime EOL (Python / Node) when a version is detectable.
-    for product, release, manifest_rel in detect_runtime_versions(root):
+    if profiler is None:
+        runtime = detect_runtime_versions(root)
+    else:
+        with profiler.stage("dependency_runtime_eol") as st:
+            runtime = detect_runtime_versions(root)
+            st.meta["runtimes"] = len(runtime)
+    for product, release, manifest_rel in runtime:
         info = eol_info(product, release)
         if info and info["is_eol"]:
             findings.append(Finding(
@@ -748,29 +768,49 @@ def check_dependencies(root, files) -> list[Finding]:
     return findings
 
 
-def _check_one(root: Path, dep: Dependency, files: list[Path]) -> list[Finding]:
+def _check_one(root: Path, dep: Dependency, files: list[Path],
+               profiler=None) -> list[Finding]:
+    import time as _time
+
     name = dep.name
     key = _norm(name)
-    used = is_used(name, files, root)
+    if profiler is None:
+        used = is_used(name, files, root)
+    else:
+        _t0 = _time.monotonic()
+        used = is_used(name, files, root)
+        profiler.add("dependency_usage_scan",
+                     (_time.monotonic() - _t0) * 1000.0,
+                     files=len(files), lookups=1)
     replacement = KNOWN_DEPRECATED.get(key) or KNOWN_DEPRECATED.get(name)
     findings: list[Finding] = []
 
     # Registry lookup per ecosystem, by manifest.
     info: dict | None = None
     deprecated_msg: str | None = None
+    _lookup = None
+    _ecosystem = None
     if dep.manifest == "package.json":
-        info = npm_info(name)
+        _lookup, _ecosystem = npm_info, "npm"
     elif dep.manifest in ("requirements.txt", "pyproject.toml"):
-        info = pypi_info(name)
+        _lookup, _ecosystem = pypi_info, "pypi"
     elif dep.manifest == "Cargo.toml":
-        info = crates_info(name)
+        _lookup, _ecosystem = crates_info, "crates"
     elif dep.manifest == "Gemfile":
-        info = rubygems_info(name)
+        _lookup, _ecosystem = rubygems_info, "rubygems"
     elif dep.manifest == "composer.json":
-        info = packagist_info(name)
+        _lookup, _ecosystem = packagist_info, "packagist"
     # pom.xml / go.mod: no registry client yet, so outdated/stale
     # checks for Java/Go dependencies fail open — only the
     # deprecated-list check above can fire for them.
+    if _lookup is not None:
+        if profiler is None:
+            info = _lookup(name)
+        else:
+            _t0 = _time.monotonic()
+            info = _lookup(name)
+            profiler.add(f"dependency_registry_{_ecosystem}",
+                         (_time.monotonic() - _t0) * 1000.0, lookups=1)
     if info and info.get("deprecated"):
         deprecated_msg = str(info["deprecated"])
 

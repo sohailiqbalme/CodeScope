@@ -200,7 +200,8 @@ def done_job(tmp_path_factory):
             assert set(body) == {
                 "job_id", "source", "source_type", "status", "stage",
                 "stages", "stage_index", "files_scanned", "files_total",
-                "findings_so_far", "elapsed_seconds", "warnings", "error",
+                "findings_so_far", "elapsed_seconds", "performance_path",
+                "warnings", "error",
             }, body
             assert body["stages"] == [
                 "Fetching project", "Discovering files", "Parsing code",

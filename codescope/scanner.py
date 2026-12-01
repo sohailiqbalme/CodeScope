@@ -19,7 +19,7 @@ import zipfile
 from collections import Counter
 from pathlib import Path
 
-from . import future, normalizer, store, tools
+from . import future, normalizer, profiler as profiler_mod, store, tools
 from .config import EXCLUDE_DIRS, MANIFEST_FILES, SOURCE_EXTENSIONS, TOOL_TIMEOUT
 from .models import Finding, dedup_findings
 
@@ -151,7 +151,8 @@ def _prepare_source(source: str, work_root: Path | None) -> tuple[Path, str, lis
     raise ValueError(f"source not found: {source}")
 
 
-def _discover_files(root: Path, include_vendored: bool = False) -> list[Path]:
+def _discover_files(root: Path, include_vendored: bool = False,
+                    profiler=None) -> list[Path]:
     """Relative source + manifest files under root, skipping EXCLUDE_DIRS.
 
     With *include_vendored* the vendored filter is off: the scanner
@@ -160,7 +161,7 @@ def _discover_files(root: Path, include_vendored: bool = False) -> list[Path]:
     """
     if input_mod is not None:
         return [Path(p) for p in input_mod.discover_files(
-            root, include_vendored=include_vendored)]
+            root, include_vendored=include_vendored, profiler=profiler)]
     from .vendored import is_vendored
 
     found: list[Path] = []
@@ -227,13 +228,24 @@ def _warn_trivy_uv_lock(findings: list[Finding], warnings: list[str]) -> None:
 
 
 def scan(source: str, db_path, work_root=None, progress_callback=None,
-         should_cancel=None) -> dict:
+         should_cancel=None, profiler=None) -> dict:
     """Run a full scan and persist it. Returns the summary dict:
 
     {scan_id, source, files_scanned, files_total,
-     files_with_findings, findings, counts, warnings}
+     files_with_findings, findings, counts, warnings,
+     performance, performance_path}
     where findings is a list of Finding objects and counts is
     {"severity": {...}, "category": {...}}.
+
+    ``performance`` is the profiler report (see
+    :mod:`codescope.profiler`): per-stage duration_ms, file/byte and
+    finding counts, peak RSS per stage, cache counts (0 — no cache
+    exists yet) and totals. ``performance_path`` is the JSON file the
+    report was written to, next to the database:
+    ``perf-scan-<scan_id>.json``. ``profiler`` (optional) lets the
+    caller supply its own :class:`codescope.profiler.ScanProfiler`;
+    otherwise one is created for the scan. The profiler is
+    instrumentation only — it never changes the findings.
 
     ``progress_callback`` (optional) is called at each pipeline
     stage with (stage_name, stage_index, files_scanned,
@@ -263,16 +275,38 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
     - files_with_findings: distinct files with at least one finding.
     """
     warnings: list[str] = []
-    conn = store.init_db(db_path)
+    if profiler is None:
+        profiler = profiler_mod.ScanProfiler(source=source)
+    with profiler.stage("db_init"):
+        conn = store.init_db(db_path)
     source_type = "github" if _is_url(source) else \
         "zip" if str(source).endswith(".zip") else "local"
     scan_id = store.create_scan(conn, source, source_type)
+    profiler.scan_id = scan_id
+    files: list = []
+    findings: list[Finding] = []
+    files_total = 0
+
+    def _finish_report() -> Path | None:
+        """Write the profiler report next to the DB; return its path."""
+        profiler.set_totals(files=len(files),
+                            n_bytes=profiler.fingerprinted_bytes,
+                            findings=len(findings))
+        try:
+            return profiler.write_json(
+                Path(db_path).parent / f"perf-scan-{scan_id}.json")
+        except OSError as exc:
+            logger.warning("could not write performance report: %s", exc)
+            return None
 
     try:
         _report(progress_callback, should_cancel,
                 "Fetching project", 0, 0, 0)
         try:
-            root, source_type, prep_warnings = _prepare_source(source, work_root)
+            with profiler.stage("source_prepare") as st:
+                root, source_type, prep_warnings = _prepare_source(
+                    source, work_root)
+                st.meta["source_type"] = source_type
             warnings.extend(prep_warnings)
         except Exception as exc:
             logger.warning("source preparation failed: %s", exc)
@@ -282,11 +316,14 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
             )
             conn.commit()
             conn.close()
+            perf_path = _finish_report()
             return {
                 "scan_id": scan_id, "source": source, "files_scanned": 0,
                 "files_total": 0, "files_with_findings": 0,
                 "findings": [], "counts": {"severity": {}, "category": {}},
                 "warnings": warnings + [f"source preparation failed: {exc}"],
+                "performance": profiler.report(),
+                "performance_path": str(perf_path) if perf_path else None,
             }
 
         # Fresh vendored state for this working copy (the detector caches
@@ -297,10 +334,18 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
 
         _report(progress_callback, should_cancel,
                 "Discovering files", 1, 0, 0)
-        files = _discover_files(root)
-        files_total = _count_all_files(root)
+        with profiler.stage("discovery") as st:
+            files = _discover_files(root, profiler=profiler)
+            st.files = len(files)
+        with profiler.stage("count_all_files") as st:
+            files_total = _count_all_files(root)
+            st.files = files_total
+        # SHA-256 fingerprints for the later cache phase (cheap: one
+        # read per file). The map lives on the profiler; the report
+        # records only the file count and total bytes.
+        profiler.fingerprint(root, files)
         store.set_files_scanned(conn, scan_id, len(files), files_total)
-        findings: list[Finding] = []
+        findings = []
 
         # 1. Own rules (R1-R10, B1-B6, SYNTAX) — guarded, other wave's modules.
         # Both stage reports go before the guarded block: the symbol-table
@@ -314,9 +359,23 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
             try:
                 # all_files (vendored included) is only the module-
                 # existence list for B4; no rule runs on vendored files.
-                all_files = _discover_files(root, include_vendored=True)
-                table = symbol_table_mod.build(root, files, all_files=all_files)
-                findings.extend(rules_mod.run_all(root, files, table))
+                with profiler.stage("discovery_all_files") as st:
+                    all_files = _discover_files(
+                        root, include_vendored=True, profiler=profiler)
+                    st.files = len(all_files)
+                with profiler.stage("symbol_table") as st:
+                    table = symbol_table_mod.build(
+                        root, files, all_files=all_files, profiler=profiler)
+                    st.files = len(files)
+                # There is no lexical stage in a real scan:
+                # parser.tokenize_python exists but nothing in the
+                # pipeline calls it (recorded, not timed).
+                profiler.record(
+                    "lexical_analysis", 0.0, status="not_used",
+                    note="tokenize_python exists but the scan pipeline "
+                         "never calls it — no lexical stage in a real scan")
+                findings.extend(rules_mod.run_all(
+                    root, files, table, profiler=profiler))
             except Exception as exc:  # a rule bug must not kill the scan
                 warnings.append(f"core rules failed: {exc}")
                 logger.warning("core rules failed: %s", exc)
@@ -329,7 +388,8 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
         _report(progress_callback, should_cancel,
                 "Checking dependencies", 4, len(files), len(findings))
         try:
-            findings.extend(future.check_dependencies(root, files))
+            findings.extend(future.check_dependencies(
+                root, files, profiler=profiler))
         except Exception as exc:
             warnings.append(f"dependency check failed: {exc}")
             logger.warning("dependency check failed: %s", exc)
@@ -338,7 +398,8 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
         _report(progress_callback, should_cancel,
                 "Running external tools", 5, len(files), len(findings))
         try:
-            tool_results = tools.run_all(root, timeout=TOOL_TIMEOUT)
+            tool_results = tools.run_all(root, timeout=TOOL_TIMEOUT,
+                                         profiler=profiler)
         except Exception as exc:
             warnings.append(f"tool run failed: {exc}")
             tool_results = {}
@@ -348,18 +409,26 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
                 warnings.append(f"{tool_name} skipped: {result['skipped_reason']}")
                 continue
             try:
-                findings.extend(
-                    normalizer.normalize(tool_name, result.get("stdout") or "", root)
-                )
+                with profiler.stage(f"normalize_{tool_name}") as st:
+                    stdout = result.get("stdout") or ""
+                    st.n_bytes = len(stdout)
+                    tool_findings = normalizer.normalize(
+                        tool_name, stdout, root)
+                    st.findings = len(tool_findings)
+                    findings.extend(tool_findings)
             except Exception as exc:  # normalizer itself never raises, belt & braces
                 warnings.append(f"normalizer failed for {tool_name}: {exc}")
 
         # 4. Dedup, save, summarise.
         _report(progress_callback, should_cancel,
                 "Saving results", 6, len(files), len(findings))
-        findings = dedup_findings(findings)
+        with profiler.stage("dedup") as st:
+            findings = dedup_findings(findings)
+            st.findings = len(findings)
         _warn_trivy_uv_lock(findings, warnings)
-        store.save_findings(conn, scan_id, findings)
+        with profiler.stage("sqlite_persistence") as st:
+            store.save_findings(conn, scan_id, findings)
+            st.findings = len(findings)
     except ScanCancelled:
         # The scan row was created before the pipeline started; mark it
         # cancelled (not failed — the user asked for this) and re-raise
@@ -370,6 +439,7 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
         )
         conn.commit()
         conn.close()
+        _finish_report()
         raise
     except TimeoutError:
         conn.execute(
@@ -378,12 +448,14 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
         )
         conn.commit()
         conn.close()
+        _finish_report()
         raise
     conn.close()
     # Findings are saved and the scan row says 'done'; the final report
     # carries no cancel check — a cancel arriving here must not un-do
     # a finished scan.
     _report(progress_callback, None, "Done", 7, len(files), len(findings))
+    perf_path = _finish_report()
 
     counts = {
         "severity": dict(Counter(f.severity for f in findings)),
@@ -398,6 +470,8 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
         "findings": findings,
         "counts": counts,
         "warnings": warnings,
+        "performance": profiler.report(),
+        "performance_path": str(perf_path) if perf_path else None,
     }
 
 
