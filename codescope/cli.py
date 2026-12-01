@@ -232,8 +232,15 @@ def cmd_rescan(args) -> int:
         return 2
     zip_path = _zip_working_copy(work_dir)
     try:
-        result = scanner.scan(str(zip_path), db_path=args.db,
-                              work_root=args.work_dir)
+        # NOTE (integration fix 2026-12-01): do NOT pass the working copy
+        # as work_root here. scanner.scan extracts a ZIP into
+        # <work_root>/work, so passing the working copy itself extracted
+        # the re-scan copy INTO the working copy (work/work/...) — the
+        # first re-scan looked fine (8 files) but the next one zipped
+        # the nested copy too and reported 16 files / 80 findings.
+        # work_root=None uses a fresh temp dir, so the working copy
+        # stays exactly as it was.
+        result = scanner.scan(str(zip_path), db_path=args.db)
     except Exception as exc:
         print(f"re-scan failed: {exc}", file=sys.stderr)
         return 1

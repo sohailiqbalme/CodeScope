@@ -26,15 +26,27 @@ from .models import Finding, dedup_findings
 logger = logging.getLogger(__name__)
 
 # Optional modules owned by other waves; guarded imports.
+# NOTE (integration fix 2026-12-01): this guard used to catch only
+# ImportError and report a bare "module missing", which hid the real
+# cause whenever the import failed for another reason — including a
+# relative import failing because scanner.py was loaded as a top-level
+# script instead of as part of the codescope package. The guard now
+# catches any import failure and records the actual exception, so a
+# skipped core-rules run is diagnosable instead of a mystery.
+# Verified: with the package imported normally (venv or system python)
+# rules/symbol_table import fine and run_all produces R1/R2/R5/R6
+# findings on the Wave-2-style fixture (see the integration report).
 try:
     from . import input as input_mod
-except ImportError:  # pragma: no cover - other wave not finished yet
+except Exception as exc:  # pragma: no cover - other wave not finished yet
+    logger.warning("input module unavailable: %s", exc)
     input_mod = None
 
 try:
     from . import rules as rules_mod
     from . import symbol_table as symbol_table_mod
-except ImportError:  # pragma: no cover - other wave not finished yet
+except Exception as exc:  # pragma: no cover - other wave not finished yet
+    logger.warning("core rules unavailable: %s: %s", type(exc).__name__, exc)
     rules_mod = None
     symbol_table_mod = None
 
@@ -159,7 +171,8 @@ def scan(source: str, db_path, work_root=None) -> dict:
             warnings.append(f"core rules failed: {exc}")
             logger.warning("core rules failed: %s", exc)
     else:
-        warnings.append("core rules skipped: module missing")
+        warnings.append("core rules skipped: rules/symbol_table modules "
+                        "could not be imported (see log for the reason)")
         logger.warning("core rules skipped: symbol_table/rules not available")
 
     # 2. Future-error dependency checks (F1).

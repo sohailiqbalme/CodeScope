@@ -105,6 +105,43 @@ root with 1 named child.
 - Cppcheck template flag (from the research report) was NOT checked:
   Cppcheck is a language adapter, not part of the 7-tool core stack.
 
+## Integration fixes — verified 2026-12-01 (tools / normalizer / scanner)
+
+The Wave 1 table above was already right for Biome and Gitleaks; the
+Wave 3 code did not follow it, and three more real shapes were wrong.
+All of these were re-verified by running the tools on real fixtures:
+
+- **Biome:** the verified command `biome check --reporter=json` was
+  already recorded above and is unchanged. What was wrong was the
+  *parser*: real diagnostics carry `message` (not `description`),
+  `category` as the full rule path, `location.path` as a plain string
+  and `location.start.{line,column}` — the old parser read
+  `location.line` / `span`, so every Biome finding came out line 0
+  with the rule id as its message. Fixed in `normalizer.py`.
+- **Gitleaks:** `--no-git` is gone (exit 126) — removed outright, no
+  fallback attempt. And Gitleaks prints **no JSON on stdout** with or
+  without leaks, so the runner must pass `--report-path` to a temp
+  file outside the scanned dir and read it back.
+- **jscpd 5.4.3:** the JSON report lands in `<output>/jscpd-report.json`,
+  not `.jscpd/`; the runner now passes `--output` to a temp dir and
+  `--min-tokens 20` (default 50 silently skips small files: a 6-line
+  duplicated pair scores 0 dups at 50, 1 dup at 20).
+- **Lizard:** `--csv` has **no header row** — the old `DictReader`
+  parser returned 0 findings. The parser now reads columns
+  positionally (NLOC, CCN, …, location `func@start-end@file`).
+- **Tool discovery:** semgrep/ruff/lizard live in `.venv/bin`, not on
+  the system PATH, so scans run without the venv activated reported
+  them "not installed". The runner now falls back to `<repo>/.venv/bin`.
+- **Ruff** runs with `--no-cache` so it does not write a `.ruff_cache/`
+  directory into the scanned working copy mid-scan.
+- **Semgrep/Ruff/Trivy** exclude `.ruff_cache`, `.venv`,
+  `node_modules`, `.git`, `__pycache__` (verified: an identical fake
+  key in `.ruff_cache/` is not reported, the top-level copy is).
+- **Tree-sitter JS:** `tree_sitter_javascript` 0.25.0 exposes
+  `language()`, not `language_javascript()` — every JS file was
+  silently falling back to the regex scan, which also misread
+  `console.log(...)` as a bare `log(...)` call (false R1). Both fixed.
+
 ## Versions recorded in code
 
 `codescope/config.py` `TOOL_VERSIONS` filled with the exact strings above.

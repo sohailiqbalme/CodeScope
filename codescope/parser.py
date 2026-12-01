@@ -99,7 +99,14 @@ def _load_js_language(kind: str):
         if kind == "js":
             import tree_sitter_javascript as ts_js  # type: ignore[import]
 
-            lang = Language(ts_js.language_javascript())
+            # tree-sitter-javascript 0.25.0 exposes the capsule API as
+            # language(); language_javascript() was the older name and no
+            # longer exists (verified 2026-12-01: the old call raised
+            # AttributeError, so every JS file silently fell back to the
+            # regex scan and `console.log(...)` was misread as a bare
+            # `log(...)` call, a false R1). Try the old name first, then
+            # the current one.
+            lang = Language(_call_language_fn(ts_js, ("language_javascript", "language")))
         elif kind == "ts":
             import tree_sitter_typescript as ts_ts  # type: ignore[import]
 
@@ -113,6 +120,22 @@ def _load_js_language(kind: str):
         return None
     _JS_LANGUAGES[kind] = lang
     return lang
+
+
+def _call_language_fn(module, names: tuple[str, ...]):
+    """Call the first available language factory on *module*.
+
+    Language packages renamed their factory between versions
+    (e.g. ``language_javascript`` -> ``language``); try each name in
+    order and raise AttributeError if none exists.
+    """
+    for name in names:
+        fn = getattr(module, name, None)
+        if fn is not None:
+            return fn()
+    raise AttributeError(
+        f"module {getattr(module, '__name__', module)!r} has none of {names}"
+    )
 
 
 def _first_error_line(node, depth: int = 0):

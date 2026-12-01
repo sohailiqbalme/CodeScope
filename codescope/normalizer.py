@@ -202,6 +202,19 @@ def _parse_ruff(data, root: Path) -> list[Finding]:
 
 
 def _parse_biome(data: dict, root: Path) -> list[Finding]:
+    """Parse Biome 2.6.9 `--reporter=json` output (verified 2026-12-01).
+
+    Real shape (one JSON object, ``diagnostics`` list): each diagnostic
+    has ``severity`` ("error" / "warning" / "information"), ``message``
+    (the human-readable text), ``category`` (the full rule path, e.g.
+    "lint/correctness/noUnusedVariables" — that IS the rule id), and
+    ``location`` with ``path`` as a plain string and
+    ``start``/``end`` as {"line": ..., "column": ...}. There is NO
+    "description" field and NO location.line/column or span/sourceCode
+    fields — the old parser read those, so every Biome finding came
+    out with line 0 and the rule id as its message. The span fallback
+    is kept only for older/other shapes.
+    """
     findings: list[Finding] = []
     for diag in data.get("diagnostics") or []:
         category_field = diag.get("category") or ""
@@ -214,8 +227,20 @@ def _parse_biome(data: dict, root: Path) -> list[Finding]:
             path = loc["path"].get("file") or ""
         elif isinstance(loc.get("path"), str):
             path = loc["path"]
-        line = int(loc.get("line") or 0)
-        col = int(loc.get("column") or 0)
+        start = loc.get("start") or {}
+        if isinstance(start, dict):
+            try:
+                line = int(start.get("line") or 0)
+                col = int(start.get("column") or 0)
+            except (TypeError, ValueError):
+                line, col = 0, 0
+        if line == 0:
+            # Older/alternate shape: flat line/column on the location.
+            try:
+                line = int(loc.get("line") or 0)
+                col = int(loc.get("column") or 0)
+            except (TypeError, ValueError):
+                line, col = 0, 0
         if line == 0 and loc.get("span") and loc.get("sourceCode"):
             # Biome spans are byte offsets into the file's source text.
             span = loc["span"]
@@ -228,7 +253,7 @@ def _parse_biome(data: dict, root: Path) -> list[Finding]:
             tool="biome", rule_id=rule_id,
             category="error" if severity in ("Critical", "High") else "warning",
             severity=severity, file=_rel(path, root), line=line, col=col,
-            message=diag.get("description") or rule_id,
+            message=diag.get("message") or diag.get("description") or rule_id,
             fix="Run `biome check --write` to apply safe fixes.",
             safe_fix=False,
         ))
@@ -239,28 +264,34 @@ _LIZARD_LOC_RE = re.compile(r"^(.*)@(\d+)-(\d+)@(.+)$")
 
 
 def _parse_lizard_csv(text: str, root: Path) -> list[Finding]:
+    """Parse `lizard --csv` output (verified 2026-12-01).
+
+    Lizard's CSV has NO header row — the first row is data — so
+    csv.DictReader silently ate the first function and found no
+    "ccn"/"location" columns at all (0 findings). Columns are
+    positional: NLOC, CCN, tokens, params, length, location
+    ("func@start-end@file"), file, function, long name, start line,
+    end line. A header row is skipped if one is ever present.
+    """
     findings: list[Finding] = []
-    reader = csv.DictReader(io.StringIO(text))
-    if not reader.fieldnames:
-        return findings
-    cols = {c.strip().lower(): c for c in reader.fieldnames if c}
-    ccn_key = cols.get("ccn")
-    loc_key = cols.get("location")
-    if not ccn_key or not loc_key:
-        return findings
-    for row in reader:
+    for row in csv.reader(io.StringIO(text)):
+        if len(row) < 6:
+            continue
+        if row[1].strip().lower() == "ccn" or row[0].strip().lower() == "nloc":
+            continue  # header row, if present
         try:
-            ccn = float(row.get(ccn_key) or 0)
+            ccn = float(row[1])
         except ValueError:
             continue
         if ccn <= 15:
             continue
-        loc = row.get(loc_key) or ""
+        loc = row[5] or ""
         m = _LIZARD_LOC_RE.match(loc)
         if m:
             func_name, start, _end, file_path = m.groups()
         else:
-            func_name, start, file_path = loc, 0, loc
+            func_name, start, file_path = row[7] if len(row) > 7 else loc, \
+                row[9] if len(row) > 9 else 0, row[6] if len(row) > 6 else loc
         findings.append(Finding(
             tool="lizard", rule_id="CCN", category="complexity",
             severity="Medium", file=_rel(file_path, root),

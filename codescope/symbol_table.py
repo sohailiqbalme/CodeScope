@@ -456,6 +456,10 @@ def _collect_js_regex(table: SymbolTable, file: str, text: str):
     for match in re.finditer(r"\bexport\s+(?:const|let|var|function|class)\s+([A-Za-z_$][\w$]*)", text):
         table.exported_functions.add(match.group(1))
     # Calls: name(  — skip keywords, definitions and method calls handled below.
+    # A name preceded (ignoring whitespace) by "." is a method call
+    # (obj.name(): the attribute regex below records it); recording it
+    # here too as a bare call made `console.log(...)` look like a call
+    # to an undefined function `log` (false R1).
     for match in re.finditer(r"([A-Za-z_$][\w$]*)\s*\(", text):
         name = match.group(1)
         if name in _JS_KEYWORDS:
@@ -465,6 +469,9 @@ def _collect_js_regex(table: SymbolTable, file: str, text: str):
         before = text[max(0, start - 12):start]
         if re.search(r"\bfunction\s*$", before):
             continue
+        stripped_before = text[:start].rstrip()
+        if stripped_before.endswith("."):
+            continue  # method call: recorded by the attribute pass below
         line = text.count("\n", 0, start) + 1
         col = start - text.rfind("\n", 0, start) - 1
         table.calls.setdefault(file, []).append(

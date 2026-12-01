@@ -5,27 +5,49 @@ Runs each of the 7 free tools ONCE on the whole working copy via subprocess
 reported as skipped, never a crash. A non-zero exit code with usable JSON
 on stdout is NOT a failure — most linters exit 1 when they find issues.
 
-Verified commands (research report §10; no SETUP.md existed when this was
-written, so the report's flags are used and recorded here):
-  semgrep:  semgrep scan --config auto --json .
-  trivy:    trivy fs --format json --scanners vuln,misconfig,secret,license .
-  gitleaks: gitleaks dir --no-git --redact --report-format json <dir>
-            (plain `gitleaks dir` is the fallback if --no-git is rejected;
-             which one ran is recorded in the result's "command" field)
-  ruff:     ruff check --output-format json .
-  biome:    biome check --format=json .   (--format=json per report §10)
-  lizard:   lizard --csv .
-  jscpd:    jscpd . --reporters json
-            (JSON report is written to .jscpd/jscpd-report.json; if stdout
-             carries no JSON, that file is read back into the result)
+Verified commands (SETUP.md Wave 1, re-verified 2026-12-01 in this
+integration pass — the research report's flags were wrong):
+  semgrep:  semgrep scan --config auto --json --exclude <cache dirs> .
+            (--exclude keeps .ruff_cache/.venv/node_modules/.git/
+            __pycache__ out of the scan; Semgrep otherwise scans them)
+  trivy:    trivy fs --format json --scanners vuln,misconfig,secret,license
+            --skip-dirs .ruff_cache,.venv,node_modules,.git,__pycache__ .
+  gitleaks: gitleaks dir --redact --report-format json
+            --report-path <temp file outside the scanned dir> <dir>
+            (--no-git does NOT exist in 8.30.1: unknown flag, exit 126.
+             Without --report-path gitleaks prints NO JSON on stdout —
+             the findings only exist in the report file — so the runner
+             must read the report file back. The report lives in the
+             system temp dir, never inside the scanned working copy.)
+  ruff:     ruff check --output-format json --no-cache --exclude <cache dirs> .
+            (--no-cache: ruff otherwise writes a .ruff_cache/ directory
+             into the scanned working copy, which later tools in the
+             same scan would then pick up as source.)
+  biome:    biome check --reporter=json .
+            (--format=json and --formatter=json are BOTH errors in 2.6.9.
+             Diagnostics carry location.path (string) and
+             location.start.{line,column}; see normalizer._parse_biome.)
+  lizard:   lizard --csv .   (no JSON output exists; --csv has NO header row)
+  jscpd:    jscpd . --reporters json --min-tokens 20 --output <temp dir>
+            (v5 Rust rewrite: default --min-tokens 50 silently skips
+             small files — a 6-line duplicated pair scores 0 dups at the
+             default and 1 dup at 20. The report lands in
+             <output>/jscpd-report.json, NOT .jscpd/ as in the old Node
+             version. --output keeps the report out of the working copy.)
   osv:      osv-scanner scan -r . --format json
+Binaries: semgrep/ruff/lizard live in the repo venv (.venv/bin), NOT on
+the system PATH — _resolve_binary falls back to <repo>/.venv/bin so a
+scan works even when the venv is not activated. Trivy, Gitleaks and
+OSV-Scanner are in /usr/local/bin; Biome and jscpd in /usr/bin.
 """
 from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -46,6 +68,30 @@ BINARIES = {
     "jscpd": "jscpd",
     "osv": "osv-scanner",
 }
+
+# Directories inside a working copy that must never be scanned as source:
+# caches, virtualenvs and vendored trees. Tools that support an exclude
+# flag get these passed explicitly (see _commands).
+SCAN_EXCLUDES = (".ruff_cache", ".venv", "node_modules", ".git", "__pycache__")
+
+
+def _resolve_binary(key: str) -> str | None:
+    """Find the executable for *key*: system PATH first, then the repo venv.
+
+    Semgrep, Ruff and Lizard are installed into <repo>/.venv/bin (see
+    SETUP.md) and are NOT on the system PATH, so a scan run without the
+    venv activated used to report them as "not installed" even though
+    they were present. Returns the path to run, or None if not found.
+    """
+    name = BINARIES[key]
+    on_path = shutil.which(name)
+    if on_path:
+        return on_path
+    venv_bin = Path(__file__).resolve().parent.parent / ".venv" / "bin" / name
+    if venv_bin.is_file():
+        if os.access(venv_bin, os.X_OK):
+            return str(venv_bin)
+    return None
 
 
 def _looks_like_json(text: str) -> bool:
@@ -97,54 +143,88 @@ def _run_one(binary: str, args: list[str], root: Path, timeout: int) -> dict:
         }
 
 
-def _run_gitleaks(root: Path, timeout: int) -> dict:
-    """Gitleaks: try --no-git first (ZIP-upload command), fall back to plain dir."""
-    binary = BINARIES["gitleaks"]
-    result = _run_one(
-        binary,
-        ["dir", "--no-git", "--redact", "--report-format", "json", str(root)],
-        root, timeout,
-    )
-    result["command"] = "gitleaks dir --no-git --redact --report-format json <dir>"
-    stderr = (result.get("stderr") or "").lower()
-    if (not result["ok"] and not _looks_like_json(result.get("stdout") or "")
-            and ("--no-git" in stderr or "unknown flag" in stderr
-                 or "flag provided but not defined" in stderr)):
-        logger.warning("gitleaks --no-git rejected; retrying with plain `gitleaks dir`")
+def _run_gitleaks(binary: str, root: Path, timeout: int) -> dict:
+    """Gitleaks (8.30.1): plain `gitleaks dir`, findings via --report-path.
+
+    There is no --no-git flag in 8.30.1 (unknown flag, exit 126), so no
+    such attempt is made. Gitleaks prints no JSON on stdout — with or
+    without leaks — so the JSON report is written to a temp file OUTSIDE
+    the scanned directory and read back into the result; a report that
+    parses as a JSON list counts as success even though gitleaks exits
+    1 when leaks are found.
+    """
+    fd, report_path = tempfile.mkstemp(prefix="codescope-gitleaks-", suffix=".json")
+    os.close(fd)
+    try:
         result = _run_one(
             binary,
-            ["dir", "--redact", "--report-format", "json", str(root)],
+            ["dir", "--redact", "--report-format", "json",
+             "--report-path", report_path, str(root)],
             root, timeout,
         )
-        result["command"] = "gitleaks dir --redact --report-format json <dir>"
-    return result
+        result["command"] = (
+            "gitleaks dir --redact --report-format json "
+            "--report-path <tmpfile> <dir>"
+        )
+        try:
+            text = Path(report_path).read_text(encoding="utf-8")
+        except OSError as exc:
+            logger.warning("could not read gitleaks report %s: %s", report_path, exc)
+            return result
+        if _looks_like_json(text):
+            result["stdout"] = text
+            result["ok"] = True
+        return result
+    finally:
+        try:
+            Path(report_path).unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
-def _run_jscpd(root: Path, timeout: int) -> dict:
-    """jscpd writes its JSON report to .jscpd/jscpd-report.json, not stdout."""
-    result = _run_one(
-        BINARIES["jscpd"], [".", "--reporters", "json"], root, timeout,
-    )
-    result["command"] = "jscpd . --reporters json"
-    if not _looks_like_json(result.get("stdout") or ""):
-        report_path = root / ".jscpd" / "jscpd-report.json"
+def _run_jscpd(binary: str, root: Path, timeout: int) -> dict:
+    """jscpd (5.4.3 Rust rewrite): JSON report via --output to a temp dir.
+
+    --min-tokens 20: the default 50 silently skips small files (a
+    6-line duplicated pair reports 0 duplicates at 50, 1 at 20), so
+    small student projects would otherwise show no duplication at all.
+    The v5 report lands in <output>/jscpd-report.json, not in the old
+    .jscpd/ directory. --output points at a temp dir outside the
+    scanned root so no report directory is left in the working copy.
+    """
+    out_dir = tempfile.mkdtemp(prefix="codescope-jscpd-")
+    try:
+        result = _run_one(
+            binary,
+            [".", "--reporters", "json", "--min-tokens", "20",
+             "--output", out_dir],
+            root, timeout,
+        )
+        result["command"] = "jscpd . --reporters json --min-tokens 20 --output <tmpdir>"
+        report_path = Path(out_dir) / "jscpd-report.json"
         try:
             if report_path.is_file():
                 result["stdout"] = report_path.read_text(encoding="utf-8")
                 result["ok"] = True
         except OSError as exc:
             logger.warning("could not read jscpd report %s: %s", report_path, exc)
-    return result
+        return result
+    finally:
+        shutil.rmtree(out_dir, ignore_errors=True)
 
 
 # Command builders per tool: (binary, argv) with cwd=root, target ".".
 def _commands(root: Path) -> dict[str, tuple[str, list[str]]]:
+    excludes = [a for d in SCAN_EXCLUDES for a in ("--exclude", d)]
     return {
-        "semgrep": ("semgrep", ["scan", "--config", "auto", "--json", "."]),
+        "semgrep": ("semgrep", ["scan", "--config", "auto", "--json",
+                                *excludes, "."]),
         "trivy": ("trivy", ["fs", "--format", "json",
-                            "--scanners", "vuln,misconfig,secret,license", "."]),
-        "ruff": ("ruff", ["check", "--output-format", "json", "."]),
-        "biome": ("biome", ["check", "--format=json", "."]),
+                            "--scanners", "vuln,misconfig,secret,license",
+                            "--skip-dirs", ",".join(SCAN_EXCLUDES), "."]),
+        "ruff": ("ruff", ["check", "--output-format", "json", "--no-cache",
+                          *excludes, "."]),
+        "biome": ("biome", ["check", "--reporter=json", "."]),
         "lizard": ("lizard", ["--csv", "."]),
         "osv": ("osv-scanner", ["scan", "-r", ".", "--format", "json"]),
     }
@@ -162,8 +242,8 @@ def run_all(root, timeout: int = TOOL_TIMEOUT) -> dict[str, dict]:
     results: dict[str, dict] = {}
 
     for key in TOOL_KEYS:
-        binary = BINARIES[key]
-        if shutil.which(binary) is None:
+        binary = _resolve_binary(key)
+        if binary is None:
             results[key] = {
                 "ok": False, "returncode": None, "stdout": "", "stderr": "",
                 "elapsed": 0.0, "skipped_reason": "not installed",
@@ -171,13 +251,13 @@ def run_all(root, timeout: int = TOOL_TIMEOUT) -> dict[str, dict]:
             }
             continue
         if key == "gitleaks":
-            results[key] = _run_gitleaks(root, timeout)
+            results[key] = _run_gitleaks(binary, root, timeout)
         elif key == "jscpd":
-            results[key] = _run_jscpd(root, timeout)
+            results[key] = _run_jscpd(binary, root, timeout)
         else:
             binary_name, args = _commands(root)[key]
-            result = _run_one(binary_name, args, root, timeout)
-            result["command"] = " ".join([binary_name, *args])
+            result = _run_one(binary, args, root, timeout)
+            result["command"] = " ".join([BINARIES[key], *args])
             results[key] = result
 
     return results
