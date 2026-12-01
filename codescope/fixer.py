@@ -18,7 +18,9 @@ calls use a timeout and never use shell=True.
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -73,8 +75,30 @@ def _parse_bump(finding):
     return None
 
 
+def _resolve_tool(name: str) -> str | None:
+    """Find the executable for *name*: system PATH first, then the repo venv.
+
+    Same fallback as tools._resolve_binary: Ruff (and friends) live in
+    <repo>/.venv/bin and are NOT on the system PATH, so running
+    ``python -m codescope apply`` with .venv/bin/python but without
+    activating the venv used to fail with "tool not found". The repo
+    root is resolved relative to this module file.
+    """
+    on_path = shutil.which(name)
+    if on_path:
+        return on_path
+    venv_bin = Path(__file__).resolve().parent.parent / ".venv" / "bin" / name
+    if venv_bin.is_file() and os.access(venv_bin, os.X_OK):
+        return str(venv_bin)
+    return None
+
+
 def _run(cmd: list[str], timeout: int = FIX_TIMEOUT):
     """Run a fixer command without a shell. Returns (returncode, stdout, stderr)."""
+    resolved = _resolve_tool(cmd[0])
+    if resolved is None:
+        return None, "", f"tool not found: {cmd[0]}"
+    cmd = [resolved, *cmd[1:]]
     try:
         proc = subprocess.run(
             cmd, capture_output=True, text=True, timeout=timeout,
@@ -337,10 +361,13 @@ def _load_scan_findings(db_path, scan_id):
 
 
 def rescan_compare(db_path, scan_id_before, scan_id_after) -> dict:
-    """Compare two scans by (file, line, rule_id).
+    """Compare two scans by (file, rule_id, normalised message).
 
     A finding is resolved if it was in the before-scan and is absent in
     the after-scan; remaining findings are those present in both scans.
+    The line number is deliberately NOT part of the key: a fix that
+    adds or removes a line shifts every later finding in that file,
+    and a shifted-but-still-present finding is not resolved.
     Returns {resolved, remaining, resolved_findings, remaining_findings}
     where the finding lists are dicts from the before-scan.
     """
@@ -348,8 +375,8 @@ def rescan_compare(db_path, scan_id_before, scan_id_after) -> dict:
     after = _load_scan_findings(db_path, scan_id_after)
 
     def key(f):
-        return (f.get("file", ""), int(f.get("line", 0) or 0),
-                f.get("rule_id", ""))
+        return (f.get("file", ""), f.get("rule_id", ""),
+                (f.get("message") or "").strip().lower())
 
     after_keys = {key(f) for f in after}
     resolved_findings = [f for f in before if key(f) not in after_keys]

@@ -218,6 +218,15 @@ def parse_manifests(root: Path) -> list[Dependency]:
 # Usage detection — is the package actually imported/required in the code?
 # ---------------------------------------------------------------------------
 
+# Manifest files are never source code: a package name appearing in its
+# own manifest line must not count as the package being "used" in code.
+# is_used() searches only real source files, never these.
+MANIFEST_FILENAMES = {
+    "requirements.txt", "package.json", "package-lock.json", "pom.xml",
+    "go.mod", "Cargo.toml", "pyproject.toml",
+}
+
+
 def _import_names(pkg: str) -> list[str]:
     """Code-side names a package may be imported under."""
     base = pkg.split(":")[-1]  # Maven "group:artifact" -> artifact
@@ -227,7 +236,11 @@ def _import_names(pkg: str) -> list[str]:
 
 
 def is_used(pkg: str, files: list[Path], root: Path) -> bool:
-    """True if any source file imports/requires the package (text search)."""
+    """True if any source file imports/requires the package (text search).
+
+    Manifest files (requirements.txt, package.json, ...) are excluded:
+    the package name in its own manifest line is not usage in code.
+    """
     patterns = []
     for name in _import_names(pkg):
         escaped = re.escape(name)
@@ -243,6 +256,11 @@ def is_used(pkg: str, files: list[Path], root: Path) -> bool:
     # name is the package name itself (covers e.g. `import nose`).
     plain = re.compile(rf"\b{re.escape(_import_names(pkg)[0])}\b")
     for rel in files:
+        # Skip manifests: a package listed in requirements.txt /
+        # package.json mentions its own name there, which is not an
+        # import or any other use in real source code.
+        if Path(rel).name in MANIFEST_FILENAMES:
+            continue
         try:
             text = (root / rel).read_text(encoding="utf-8", errors="replace")
         except OSError:
@@ -420,7 +438,10 @@ def check_dependencies(root, files) -> list[Finding]:
     if not deps:
         return findings
 
-    source_files = [Path(f) for f in files]
+    # Manifest files are excluded from the usage search: a package name
+    # in its own manifest line is not usage in code (see is_used()).
+    source_files = [Path(f) for f in files
+                    if Path(f).name not in MANIFEST_FILENAMES]
     for dep in deps:
         findings.extend(_check_one(root, dep, source_files))
 

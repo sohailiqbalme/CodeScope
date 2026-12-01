@@ -424,15 +424,37 @@ def rule_r8_missing_db_table(table: SymbolTable) -> list[Finding]:
     return findings
 
 
+# Import names a deprecated package may appear under in code, where
+# the import name differs from the package name (e.g. pycrypto is
+# imported as Crypto). Identity entries (moment, nose) are listed so
+# the mapping is explicit and complete for the deprecated list.
+_R9_IMPORT_ALIASES = {
+    "pycrypto": ["Crypto"],
+    "moment": ["moment"],
+    "nose": ["nose"],
+    "pillow": ["PIL"],
+    "pyyaml": ["yaml"],
+    "beautifulsoup4": ["bs4"],
+}
+
+
 def rule_r9_deprecated_package(table: SymbolTable) -> list[Finding]:
     """R9: a deprecated package that is actually imported and used.
 
     A package only listed in a manifest but never imported is NOT
     reported (per the proposal: deprecated AND actually used).
+
+    Some packages are imported under a different name than the package
+    name (e.g. ``pycrypto`` is imported as ``Crypto``), so the check
+    also looks up those import names in the symbol table. The symbol
+    table itself is unchanged — it still records the name as imported.
     """
     findings: list[Finding] = []
     for package, replacement in sorted(DEPRECATED_PACKAGES.items()):
-        uses = table.package_imports.get(package)
+        uses = list(table.package_imports.get(package, []))
+        for alias in _R9_IMPORT_ALIASES.get(package, []):
+            uses.extend(table.package_imports.get(alias, []))
+        uses = sorted(set(uses))
         if not uses:
             continue
         first_by_file: dict[str, int] = {}

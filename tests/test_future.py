@@ -37,17 +37,6 @@ def test_deprecated_used_is_high(tmp_path):
     assert "actually used" in f1[0].message
 
 
-@pytest.mark.xfail(
-    reason="BUG in future.py (not fixed here): is_used() searches every "
-    "discovered file including requirements.txt itself, and its plain "
-    "word-boundary fallback matches the package name in its own manifest "
-    "line, so a listed-but-never-imported package is reported High "
-    "('actually used') instead of Low. See future.py:229 (is_used) and "
-    "future.py:423-425 (check_dependencies passes manifests in "
-    "source_files). The 'listed but never imported' Low branch in "
-    "_check_one is effectively unreachable.",
-    strict=True,
-)
 def test_deprecated_listed_but_unused_is_only_low(tmp_path):
     """nose listed but never imported -> Low only, never High."""
     findings = _project(

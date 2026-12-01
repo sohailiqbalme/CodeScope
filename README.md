@@ -26,8 +26,10 @@ python3.12 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
-Activate the venv for every run (several tools live inside it, and the
-fixer needs them on `PATH` — see "Known limits"):
+Activate the venv for every run (several tools live inside it). The
+scan runner and the fixer both fall back to `.venv/bin` when the venv
+is not activated, so a scan or apply also works with plain system
+Python — but activating is still the recommended way.
 
 ```bash
 source .venv/bin/activate
@@ -83,8 +85,9 @@ Run the tests:
 
 ```bash
 .venv/bin/python -m pytest tests/ -v
-# 2026-12-01: 32 passed, 2 xfailed (see tests/test_future.py and
-# tests/test_samples.py for the two known bugs they document)
+# 2026-12-01: 34 passed, 0 failed, 0 xfailed. The two tests that were
+# xfail (is_used manifest self-match, R9 pycrypto) now pass after the
+# 2026-12-01 bug fixes.
 ```
 
 ## How to add a custom rule (example: R11)
@@ -165,7 +168,7 @@ Method: each sample zipped, then scanned with
 |---|---:|---:|---:|---:|---:|---:|
 | sample-python | 7 | 15 | 2 | 7 | 6 | 0 |
 | sample-js | 4 | 15 | 6 | 2 | 5 | 2 |
-| sample-deps | 5 | 59 | 6 | 14 | 38 | 1 |
+| sample-deps | 5 | 61 | 6 | 16 | 38 | 1 |
 
 Findings by tool:
 
@@ -173,7 +176,7 @@ Findings by tool:
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | sample-python | 9 | 3 | 2 | 1 | 0 | 0 | 0 | 0 | 0 |
 | sample-js | 4 | 0 | 10 | 0 | 1 | 0 | 0 | 0 | 0 |
-| sample-deps | 8 | 0 | 2 | 0 | 0 | 7 | 42 | 0 | 0 |
+| sample-deps | 10 | 0 | 2 | 0 | 0 | 7 | 42 | 0 | 0 |
 
 A zero for a tool means it ran and found nothing in that sample, not
 that it was skipped (no tool warnings appeared in any scan log).
@@ -188,24 +191,27 @@ sample-js — R1 ✓, R3 ✓, R9 (`moment`) ✓, R10 (`/v1/`) ✓, jscpd
 duplicate block ✓, Biome unused variable ✓ and unused import ✓.
 `clean.js`: no own-rule findings (Biome reports formatting only).
 
-sample-deps — nose F1 High ✓ and R9 ✓; pycrypto F1 High ✓ (R9 misses
-it — see Known limits); requests F1 Low (outdated only) ✓; lodash F1
-Medium ✓; moment F1 High was produced by the dependency check but
-lost in the scan by dedup (see Known limits) — R9 still flags it ✓.
+sample-deps — nose F1 High ✓ and R9 ✓; pycrypto F1 High ✓ and R9 ✓
+(R9 now catches it through the import-alias map); requests F1 Low
+(outdated only) ✓; lodash F1 Medium ✓ and moment F1 High ✓ — both
+survive dedup now even though they share package.json:0.
 `clean.py`: no findings.
 
 ### Apply + rescan (sample-python)
 
 Applied the Ruff F401 fix (finding 9, `import os` in `main.py`) with
-the venv activated, then re-scanned:
+plain system Python and no venv activated — the fixer now falls back
+to `.venv/bin` — then re-scanned:
 
 - The fix worked: `import os` is gone from the working copy and scan 2
   has 14 findings (was 15) — F401 is the only finding that disappeared.
-- The CLI's rescan comparison reported **9 resolved / 6 remaining**,
-  which is wrong: removing one import line shifted every later finding
-  in `main.py` up by one line, and the comparison keys on exact
-  (file, line, rule_id), so 8 still-present findings were counted as
-  resolved. True result: **1 resolved, 14 remaining**. See Known limits.
+- The CLI's rescan comparison now reports **1 resolved / 14
+  remaining**, which is correct. Before the 2026-12-01 fix it reported
+  **9 resolved / 6 remaining**: it keyed on exact (file, line,
+  rule_id), so removing one import line shifted every later finding in
+  `main.py` up by one line and 8 still-present findings were counted as
+  resolved. It now matches on (file, rule_id, normalised message) and
+  ignores line shifts.
 
 ### Dashboard smoke test (2026-12-01)
 
@@ -241,31 +247,39 @@ curl -s -o /dev/null -w "HTTP %{http_code}\n" http://localhost:8502/
   findings (severity Critical in our mapping) on files whose only
   problem is formatting — including `README.md`, `config.json`, and
   the clean sample files. Those are style findings, not bugs.
-- **Dedup can merge distinct findings (bug, found 2026-12-01).**
-  `Finding.dedup_key()` in `codescope/models.py` keys on
+- **Dedup used to merge distinct findings (fixed 2026-12-01).**
+  `Finding.dedup_key()` in `codescope/models.py` used to key on
   (file, line, rule_id), so two different F1 findings on the same
-  file and line collapse into one: in sample-deps the moment F1 High
-  was dropped and only the lodash F1 Medium survived. Distinct
-  findings need the message (or package) in the key.
-- **`is_used()` counts the manifest itself (bug, found 2026-12-01).**
-  `future.py:229` searches every discovered file, including
-  `requirements.txt` / `package.json`, so a deprecated package that is
-  listed but never imported still counts as "actually used" and is
-  reported High instead of Low. The Low "listed but never imported"
-  branch is effectively unreachable until the manifest files are
-  excluded from that search.
-- **Rescan comparison miscounts after line shifts (bug, found
-  2026-12-01).** `fixer.rescan_compare()` (`codescope/fixer.py:339`)
-  keys on exact (file, line, rule_id), so any fix that adds or removes
-  a line makes all later findings in that file look "resolved". Use
-  the before/after finding counts, not the resolved count, until the
-  comparison matches findings by rule + message instead of line.
-- **The fixer needs the venv on `PATH` (found 2026-12-01).**
-  `fixer.py` runs bare `ruff` / `biome`, while the tool runner falls
-  back to `.venv/bin`. Running `python -m codescope apply` with
-  `.venv/bin/python` but without activating the venv fails with
-  "tool not found: ruff". Always `source .venv/bin/activate` first.
-- **R9 misses `pycrypto` (known limit).** The code imports it as
-  `Crypto`, so the symbol table records the import name `Crypto`,
-  which does not match the package name `pycrypto`. The F1 check
-  catches it through its alias table, so the scan still flags it.
+  file and line collapsed into one: in sample-deps the moment F1 High
+  was dropped and only the lodash F1 Medium survived. The key now
+  also includes the normalised message (first 120 chars, lowercased,
+  stripped), so distinct findings stay separate while true duplicates
+  (same file, line, rule and message) still merge.
+- **`is_used()` used to count the manifest itself (fixed 2026-12-01).**
+  `future.py` used to search every discovered file, including
+  `requirements.txt` / `package.json`, so a deprecated package that
+  is listed but never imported still counted as "actually used" and
+  was reported High instead of Low. Manifest files
+  (`requirements.txt`, `package.json`, `package-lock.json`, `pom.xml`,
+  `go.mod`, `Cargo.toml`, `pyproject.toml`) are now excluded from the
+  usage search, in `is_used()` and at the `check_dependencies` call
+  site; the Low "listed but never imported" branch is reachable.
+- **Rescan comparison used to miscount after line shifts (fixed
+  2026-12-01).** `fixer.rescan_compare()` (`codescope/fixer.py`)
+  used to key on exact (file, line, rule_id), so any fix that adds or
+  removes a line made all later findings in that file look
+  "resolved". It now matches on (file, rule_id, normalised message)
+  and ignores line numbers.
+- **The fixer used to need the venv on `PATH` (fixed 2026-12-01).**
+  `fixer.py` used to run bare `ruff` / `biome`, while the tool runner
+  falls back to `.venv/bin`. It now has the same fallback (PATH
+  first, then `<repo>/.venv/bin/<tool>`, resolved relative to the
+  fixer module file), so `python -m codescope apply` works with plain
+  system Python and no venv activated.
+- **R9 used to miss `pycrypto` (fixed 2026-12-01).** The code imports
+  it as `Crypto`, so the symbol table records the import name
+  `Crypto`, which does not match the package name `pycrypto`. R9 now
+  uses a small alias map in `codescope/rules.py` (`pycrypto` →
+  `Crypto`, `moment` → `moment`, `nose` → `nose`, `pillow` → `PIL`,
+  `pyyaml` → `yaml`, `beautifulsoup4` → `bs4`). The symbol table
+  itself is unchanged — it still records the name as imported.

@@ -6,8 +6,6 @@ rule engine. They use only symbol_table + rules (no network, no tools).
 """
 from pathlib import Path
 
-import pytest
-
 from codescope import input as input_mod
 from codescope import rules, symbol_table
 from conftest import SAMPLES_DIR
@@ -84,13 +82,6 @@ def test_sample_deps_clean_file():
     assert not flagged, f"clean.py wrongly flagged: {flagged}"
 
 
-@pytest.mark.xfail(
-    reason="Known limit: R9 misses pycrypto because the code imports it as "
-    "'Crypto', not 'pycrypto' (symbol_table records the import name "
-    "'Crypto'); the F1 check in future.py does catch it via its alias "
-    "table, so the end-to-end scan still flags it.",
-    strict=True,
-)
 def test_sample_deps_pycrypto_r9():
     """R9 should flag pycrypto, but the import-name mismatch hides it."""
     _, findings = _run_sample("sample-deps")
