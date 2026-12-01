@@ -1,0 +1,27 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Streamlit
+.streamlit/
+
+# Node (Biome/jscpd are global installs, but scanned projects may bring these)
+node_modules/
+
+# CodeScope scan work dirs / outputs
+scans/
+work/
+*.db
+*.sqlite
+*.sqlite3
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+*.log
