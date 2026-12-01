@@ -151,7 +151,8 @@ outdated / EOL dependency).
 Measured on 5 real projects (bottle, requests, click, chalk, `is`) —
 see `codescope-5-projects-test-2026-12-01.md` in the goal files for the
 full before/after table. Total findings fell from 4,113 to 982 (−76%)
-with no planted error lost in the samples (55 tests pass):
+in round 1 and to 613 in round 2 (see below), with no planted error
+lost in the samples (102 tests pass):
 
 - **R3 duplicate definition** now only fires for top-level (not
   method, not dunder, not nested) definitions in files that can
@@ -187,6 +188,90 @@ with no planted error lost in the samples (55 tests pass):
   files, neither of them a test file — duplicated test setup, docs
   and translation files (`.po`) are not code problems. 1,468 → 106.
 
+## Over-flagging fixes, round 2 (2026-12-01)
+
+The round-1 fixes left 982 findings; re-scanning the same 5 projects
+with the round-2 rules gives **613 (−38% this round, −85% from the
+original 4,113)**. All changes are universal rule changes — no
+project, file, or name was hard-coded. 102 tests pass (55 original +
+47 regression tests, one per fix):
+
+- **B1 undefined variable** — module dunder names set by the import
+  system (`__file__`, `__name__`, `__package__`, `__loader__`,
+  `__spec__`, `__cached__`, `__builtins__`, `__path__`) count as
+  defined everywhere (JS: `__dirname`, `__filename` are known
+  globals); lambda `*args`/`**kwargs` count as defined; names bound
+  anywhere in a block (including `if TYPE_CHECKING:` imports and
+  closure forward references) count as defined. 71 → 0.
+- **R2 wrong argument count** — only top-level non-method
+  non-nested definitions; Python builtins / JS globals are never
+  checked against project definitions; a call whose callee is bound
+  in the enclosing function (parameter, walrus/assignment target,
+  local variable — pytest fixtures, callbacks, `tell`) resolves to
+  that local binding; only fires when the defining and calling files
+  are in the same connected component of the local-import graph. JS:
+  optional (`?`), default-valued and rest (`...`) parameters are not
+  required. 71 → 0.
+- **R5 dead function** — also skipped when the function is loaded
+  anywhere without being called (passed as a callback, stored in a
+  dict, assigned to a variable, read as `module.func`), when it is
+  imported under an alias, when it lives in vendored code (a
+  `vendor/` directory), or when it is defined in a JS/TS test file.
+  Severity is Low, not Medium: after those checks, what is left is
+  mostly a library's public API, and the rule cannot tell "public
+  API for downstream users" from "dead code" — the finding text says
+  so. 25 → 7.
+- **B4 missing import** — `setuptools` in a file named `setup.py`
+  is not flagged (setup.py runs with setuptools by definition), and
+  no import in a Sphinx docs config (`conf.py` under a `docs`/`doc`/
+  `documentation` directory) is flagged. 3 → 0.
+- **Biome format** — pure `format` findings are now dropped
+  entirely, not downgraded: formatting adds no code-quality signal.
+  Real lint findings are kept. Format findings 29 → 0 (Biome total
+  121 → 92).
+- **jscpd** — same-file duplicates are now dropped: repeated API
+  wrappers and platform `if`/`else` branches inside one file are
+  not duplication worth reporting. 106 → 19, all cross-file.
+- **B2 duplicate definition** — `@overload` definitions are
+  skipped; definitions in different `if`/`elif`/`else` or
+  `try`/`except` branches are alternatives, not duplicates; a
+  same-branch repeat only fires when the earlier definition was
+  never loaded between the two and was not decorated; `_` is exempt.
+  81 → 0. **B3** uses the same treatment as R2 (top-level only,
+  builtins/imported/locally-bound calls skipped). 6 → 2 — the 2
+  remaining are genuine: bottle's `depr()` called with 3 arguments
+  where 4–5 are required, in two unmaintained server adapters.
+  **B5**: a bare `yield` after a terminator is exempt (it marks a
+  generator). 1 → 0. **B6**: skipped in test files. 5 → 0.
+- **R3 duplicate definition (redesigned)** — the round-1 "same
+  connected component" rule was too loose inside a package
+  (everything connects through `__init__.py`): fixing the import
+  resolver surfaced 18 R3 findings in click, all false positives
+  (example commands vs library functions, lazy-import wrappers,
+  platform fallbacks, same-named tests). R3 now fires only when two
+  top-level, non-`@overload`, non-test definitions can actually hide
+  each other at import time: a direct top-level (unguarded) local
+  import runs between the two files, or some third file imports the
+  name from both. A file that imports the name from the other file
+  and defines it itself is a deliberate wrapper, not a duplicate.
+  18 → 0; the sample-js `formatDate` case still fires.
+- **R4 circular import (redesigned)** — only top-level, unguarded
+  imports form the graph: a cycle through `if TYPE_CHECKING:`
+  imports (erased at runtime), a function body, or an `if`/`try`
+  cannot deadlock the import. The resolver is also stdlib-aware: an
+  absolute import of a stdlib module (`from types import
+  TracebackType`) is stdlib, never a project file of the same name
+  (click's `types.py ↔ _compat.py` "cycle" was this bug). 21 → 0;
+  the sample-python helpers/db cycle still fires.
+- **Optimisation** — the 8 external tools now run in parallel
+  (ThreadPoolExecutor, 8 workers) instead of one after another.
+  Measured on click (biggest project, same machine): tools stage
+  26.1s → 15.4s / 16.3s on two runs (−39%); wall time is now
+  Semgrep alone. Own rules take ~1.0s and the future check ~0.0s,
+  so no further optimisation was attempted there. Full GitHub
+  re-scans with the final code: bottle 33s, requests 37s, click
+  26s, chalk 26s, `is` 34s.
+
 ## Sample projects
 
 - `samples/sample-python/` — small Python project, 9 planted rule
@@ -207,17 +292,17 @@ Method: each sample zipped, then scanned with
 
 | Sample | Files | Total findings | Critical | High | Medium | Low |
 |---|---:|---:|---:|---:|---:|---:|
-| sample-python | 7 | 15 | 2 | 7 | 6 | 0 |
-| sample-js | 4 | 15 | 6 | 2 | 5 | 2 |
-| sample-deps | 5 | 61 | 6 | 16 | 38 | 1 |
+| sample-python | 7 | 13 | 0 | 7 | 5 | 1 |
+| sample-js | 4 | 10 | 1 | 2 | 5 | 2 |
+| sample-deps | 5 | 60 | 4 | 16 | 39 | 1 |
 
 Findings by tool:
 
 | Sample | codescope (own rules + F1) | ruff | biome | lizard | jscpd | trivy | osv | semgrep | gitleaks |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| sample-python | 9 | 3 | 2 | 1 | 0 | 0 | 0 | 0 | 0 |
-| sample-js | 4 | 0 | 10 | 0 | 1 | 0 | 0 | 0 | 0 |
-| sample-deps | 10 | 0 | 2 | 0 | 0 | 7 | 42 | 0 | 0 |
+| sample-python | 9 | 3 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
+| sample-js | 4 | 0 | 5 | 0 | 1 | 0 | 0 | 0 | 0 |
+| sample-deps | 10 | 1 | 0 | 0 | 0 | 7 | 42 | 0 | 0 |
 
 A zero for a tool means it ran and found nothing in that sample, not
 that it was skipped (no tool warnings appeared in any scan log).
@@ -230,7 +315,8 @@ B6 ✓, complex function (Lizard CCN 19 > 15) ✓, Ruff F401 unused
 
 sample-js — R1 ✓, R3 ✓, R9 (`moment`) ✓, R10 (`/v1/`) ✓, jscpd
 duplicate block ✓, Biome unused variable ✓ and unused import ✓.
-`clean.js`: no own-rule findings (Biome reports formatting only).
+`clean.js`: no own-rule findings (one Biome lint finding,
+`useTemplate`, Low).
 
 sample-deps — nose F1 High ✓ and R9 ✓; pycrypto F1 High ✓ and R9 ✓
 (R9 now catches it through the import-alias map); requests F1 Low
@@ -245,8 +331,8 @@ plain system Python and no venv activated — the fixer now falls back
 to `.venv/bin` — then re-scanned:
 
 - The fix worked: `import os` is gone from the working copy and scan 2
-  has 14 findings (was 15) — F401 is the only finding that disappeared.
-- The CLI's rescan comparison now reports **1 resolved / 14
+  has 12 findings (was 13) — F401 is the only finding that disappeared.
+- The CLI's rescan comparison now reports **1 resolved / 12
   remaining**, which is correct. Before the 2026-12-01 fix it reported
   **9 resolved / 6 remaining**: it keyed on exact (file, line,
   rule_id), so removing one import line shifted every later finding in
@@ -288,25 +374,29 @@ curl -s -o /dev/null -w "HTTP %{http_code}\n" http://localhost:8502/
   Semgrep `--config auto` needs internet on its first run (ruleset is
   cached after that).
 - **Biome format findings are style, not bugs.** Pure `format`
-  findings on code files are downgraded to Low, and Biome findings
-  on documentation/asset files (`.md`, `.svg`, `.yaml`, `.yml`,
-  `.html`) are dropped entirely. Real lint findings are kept as
-  reported.
+  findings are dropped entirely (formatting adds no code-quality
+  signal), and Biome findings on documentation/asset files
+  (`.md`, `.svg`, `.yaml`, `.yml`, `.html`) are dropped too. Real
+  lint findings are kept as reported.
 - **R5 cannot see a library's public API.** A function that is part
   of a library's public surface but never called inside the project
   itself (e.g. `requests.utils` helpers, `bottle.cookie_encode`)
   still reads as dead code — the rule can only see calls inside the
-  project. The remaining 25 R5 findings on the 5 real projects are
-  mostly this case; the finding text says "never called anywhere in
-  the project", which is accurate.
+  project. The remaining 7 R5 findings on the 5 real projects are
+  all this case (now Low severity); the finding text says "never
+  called anywhere in the project (dead code — or public API for
+  downstream users; check before removing)".
 - **R3 reports zero on the 5 real projects.** That is the honest
   result of the narrowed rule (top-level + import-connected only),
   not a disabled rule: the sample-js `formatDate` case still fires
   (regression-tested), and these five mature projects simply have
-  no two top-level definitions that can collide.
-- **jscpd still reports real duplication.** The remaining 106
-  jscpd findings on the 5 projects are all between real source
-  files (e.g. 74 in click's `src/`).
+  no two top-level definitions that can hide each other at import
+  time. R4 is also zero: every cycle in these projects runs through
+  a guarded import (mostly `if TYPE_CHECKING:`) or a stdlib import
+  misread as local.
+- **jscpd still reports real duplication.** The remaining 19
+  jscpd findings on the 5 projects are all cross-file (e.g. 13 in
+  click's `src/`); the 1 chalk survivor is vendor-vs-vendor code.
 - **Dedup used to merge distinct findings (fixed 2026-12-01).**
   `Finding.dedup_key()` in `codescope/models.py` used to key on
   (file, line, rule_id), so two different F1 findings on the same

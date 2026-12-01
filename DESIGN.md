@@ -17,46 +17,124 @@ Code uses the TASK numbering below. README must carry a mapping table to the
 proposal numbering (proposal R1=wrong-args, R2=undefined, R3=dead, R4=banned,
 R5=config, R6=db-table, R7=deprecated-used, R8=old-API, R9=circular, R10=duplicate).
 - R1 cross-file undefined function/variable (proposal R2)
-- R2 cross-file wrong argument count (proposal R1)
+- R2 cross-file wrong argument count (proposal R1) — NARROWED
+  2026-12-01 (round 2): only top-level non-method non-nested
+  definitions; Python builtins / JS globals are never checked
+  against project definitions; a call whose callee name is bound in
+  the enclosing function (parameter, walrus/assignment target, local
+  variable — e.g. a pytest fixture) resolves to that local binding,
+  not to a top-level definition; only fires when the defining file
+  and the calling file are in the same connected component of the
+  local-import graph. JS: optional (`?`), default-valued and rest
+  (`...`) parameters are not required.
 - R3 duplicate definition across files (proposal R10) — NARROWED
-  2026-12-01: only top-level (not method, not dunder, not nested)
-  definitions in files that can actually collide, i.e. files in the
-  same connected component of the local-import graph. The same name
-  in two standalone scripts or test files is normal, not an error.
-- R4 circular import (proposal R9)
+  2026-12-01 (round 2): only top-level (not method, not nested,
+  not dunder, not `@overload` / TS overload signatures, not in test
+  files or `conftest.py`) definitions that can actually hide each
+  other at import time: either a direct top-level (unguarded) local
+  import runs between the two defining files in either direction, or
+  some third file imports the name from both files. NOT a collision
+  when one file imports the name from the other and defines it
+  itself — a deliberate wrapper / re-export (click's `termui.getchar`
+  lazily imports `_termui_impl.getchar`; `_compat` imports
+  `_get_windows_console_stream` on Windows and defines a fallback
+  elsewhere). The same name in two standalone scripts, example
+  programs, or test files is normal, not an error.
+- R4 circular import (proposal R9) — NARROWED 2026-12-01 (round 2):
+  only top-level, unguarded imports form the graph. A guarded import
+  (inside `if TYPE_CHECKING:` — erased at runtime — inside a
+  function, or inside `if`/`try`) cannot deadlock the import, so a
+  cycle that exists only through guarded imports is not reported.
+  The resolver is stdlib-aware: an absolute import of a stdlib
+  module (`from types import TracebackType`) is stdlib, never a
+  project file of the same name (only a top-level module of that name
+  at the project root would shadow stdlib). `from . import submodule`
+  resolves to the submodule file.
 - R5 dead function never called in whole project (proposal R3) —
   NARROWED 2026-12-01: top-level only (not methods, not nested
   functions); skipped when decorated (framework/CLI entry point),
   imported by name from another file (public API), or listed in a
-  module-level `__all__`. A library's public API that is never called
-  inside the project itself still reads as dead — see README.
+  module-level `__all__`. Round 2: also skipped when the function is
+  loaded anywhere without being called (passed as a callback, stored
+  in a dict, assigned to a variable, read as `module.func`), when it
+  is imported under an alias, when it lives in vendored code (a
+  `vendor/` directory), or when it is defined in a JS/TS test file.
+  Severity is Low, not Medium: after those checks, what is left is
+  mostly a library's public API that no code inside the project
+  itself happens to call, and the rule cannot tell "public API for
+  downstream users" from "dead code" — the finding says so.
 - R6 company-banned old function, configurable list e.g. connect_db_v1, login_old (proposal R4)
 - R7 missing config key, config.json vs code (proposal R5)
 - R8 missing DB table, schema/migrations vs SQL strings in code (proposal R6)
 - R9 deprecated package actually used in code, e.g. moment, nose (proposal R7)
 - R10 old API version v1 in code (proposal R8)
-Basic rules (prefix B): B1 undefined variable (single file), B2 duplicate definition
-(same scope), B3 wrong argument count (same file), B4 missing import/module —
-NARROWED 2026-12-01: guarded imports (inside try/except ImportError, an `if`,
-or a function/method body — optional/lazy imports) are not flagged, and
-dotted imports resolve by suffix (`complex.cli` →
-`examples/complex/complex/cli.py`),
-B5 unreachable code after return, B6 possible division by zero.
+Basic rules (prefix B): B1 undefined variable (single file),
+B2 duplicate definition (same scope), B3 wrong argument count
+(same file), B4 missing import/module, B5 unreachable code after
+return, B6 possible division by zero.
+- B1 — NARROWED 2026-12-01 (round 2): module dunder names set by
+  the import system (`__file__`, `__name__`, `__package__`,
+  `__loader__`, `__spec__`, `__cached__`, `__builtins__`,
+  `__path__`) count as defined everywhere (JS: `__dirname`,
+  `__filename` are known globals); lambda `*args`/`**kwargs` count
+  as defined; names bound anywhere in a block (including
+  `if TYPE_CHECKING:` imports and closure forward references) count
+  as defined in that block.
+- B2 — NARROWED 2026-12-01 (round 2): `@overload` definitions are
+  skipped; definitions in different `if`/`elif`/`else` or
+  `try`/`except` branches are alternatives, not duplicates; a
+  same-branch repeat only fires when the earlier definition was
+  never loaded between the two and was not decorated; the name `_`
+  is exempt.
+- B3 — NARROWED 2026-12-01 (round 2): same treatment as R2 — only
+  top-level non-method non-nested same-file definitions, builtins
+  skipped, names imported into the file skipped, locally-bound
+  calls skipped.
+- B4 — NARROWED 2026-12-01: guarded imports (inside try/except
+  ImportError, an `if`, or a function/method body — optional/lazy
+  imports) are not flagged, and dotted imports resolve by suffix
+  (`complex.cli` → `examples/complex/complex/cli.py`). Round 2:
+  `setuptools` in a file named `setup.py` is not flagged, and no
+  import in a Sphinx docs config (`conf.py` under a `docs`/`doc`/
+  `documentation` directory) is flagged.
+- B5 — NARROWED 2026-12-01 (round 2): a bare `yield` / `yield from`
+  expression statement after a terminator is exempt — it is the
+  idiom that marks a function as a generator, not dead code.
+- B6 — NARROWED 2026-12-01 (round 2): skipped in test files
+  (deliberate `1/0` to trigger an error path is a test, not a bug).
 Plus: syntax errors SYNTAX (file, line, message), and future-error rules F1
 (deprecated/outdated/EOL dependency, see future.py).
 
-## Tool-output noise rules (2026-12-01)
+## Tool-output noise rules (2026-12-01, round 2)
 - Biome: findings on documentation/asset files (.md, .svg, .yaml,
-  .yml, .html) are dropped; pure `format` findings on code files are
-  downgraded to Low. Real lint findings are kept as reported.
+  .yml, .html) are dropped; pure `format` findings are dropped
+  entirely — formatting adds no code-quality signal, and real lint
+  findings are kept as reported.
 - jscpd: duplication is only reported between two real code files,
-  neither of them a test file. Duplicated test setup, docs and
-  translation files (.po) are not code problems.
+  neither of them a test file, and never within the same file
+  (repeated API wrappers and platform `if`/`else` branches inside
+  one file are not duplication worth reporting).
 - JS/TS collection (symbol_table.py): Tree-sitter offsets are BYTE
   offsets into UTF-8 — slice the UTF-8 bytes and decode, never slice
   the Python str. Function parameters (including bare callback
   parameters, `x => x(v)`) and imported binding names count as
   defined names. Known globals include `structuredClone`.
+  Round 2: `FunctionDef.is_overload` (Python `@overload`, TS
+  overload signatures with no body); `Import.source_names`
+  (pre-`as` names) and `Import.level` (relative-import level);
+  `SymbolTable.name_uses` (bare + attribute loads — a reference is a
+  use, not just a call) and `SymbolTable.imported_original_names`;
+  `CallSite.locally_bound` (callee bound in the enclosing function).
+- Import resolution (rules.py `_resolve_local_import`): suffix
+  matching resolves imports under a wrapper directory (a ZIP scan
+  extracts to `<work>/<project>/`); absolute imports of stdlib
+  module names never resolve to a same-named project file;
+  `from . import submodule` resolves to the submodule.
+- `future.parse_manifests` searches recursively (not just the
+  project root), so a `docs/requirements.txt` is found too.
+- `tools.run_all` runs the 8 tools in parallel (ThreadPoolExecutor,
+  max 8 workers) and reassembles results in TOOL_KEYS order; each
+  tool uses its own temp file/dir, so runs cannot interfere.
 
 ## Finding — THE one common format (all tools + own rules produce this)
 ```python
@@ -80,7 +158,7 @@ Every normaliser/parser MUST return `list[Finding]`. Dedup key:
 finding, prefer the "codescope" one on ties, record other tools in message if needed.
 Severity mapping: tool "error"/"critical"->Critical, "warning"->Medium,
 "high"->High, "low"->Low, "info"/"note"->Low. Own rules: R1,R2,R4,R7,R8 = High
-(R2 High, R1 High); R3,R10 = Medium; R5 = Medium; R6 = High; R9,R10 = future-error
+(R2 High, R1 High); R3,R10 = Medium; R5 = Low; R6 = High; R9,R10 = future-error
 category, severity High (R9) / Medium (R10); B1,B4 = High; B2,B3,B5 = Medium;
 B6 = Medium; SYNTAX = Critical; F1 future-error = High if deprecated+EOL/used,
 Medium if outdated only.
