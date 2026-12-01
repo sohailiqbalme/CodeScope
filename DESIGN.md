@@ -303,6 +303,7 @@ Medium if outdated only.
     models.py    # Finding dataclass + to_dict/from_dict (LOCKED, do not change fields)
     input.py     # GitHub clone (git clone, no API) / ZIP safe extract / file discovery
     parser.py    # Python ast+tokenize, Tree-sitter JS/TS (graceful fallback if tree-sitter missing)
+    scan_context.py # single-pass parse context (Phase 5): read once, parse once, reuse
     symbol_table.py  # whole-project symbol table
     rules.py     # own rule engine R1-R10 + B1-B6 + SYNTAX
     future.py    # dependency parsing + registry/EOL/outdated checks
@@ -321,6 +322,15 @@ Medium if outdated only.
   a .zip path; clones/extracts SAFELY (zip-slip guard, no symlinks, size cap
   200 MB / 5000 files) into dest_dir/work; returns working-copy Path.
   `input.discover_files(root) -> list[Path]` — relative paths, skips EXCLUDE_DIRS.
+  `input.discover_project(root, profiler=None) -> DiscoveryResult` (Phase 3) —
+  ONE scandir traversal returning the rule-run list, the vendored-included
+  list, the total file count, the manifest list, the skipped files with
+  their exact exclusion reason, and the per-file guard classifications.
+- `scan_context.build_scan_context(root, files, profiler=None) -> ScanContext`
+  (Phase 5) — reads, fingerprints (SHA-256) and parses every file exactly
+  once; `ScanContext.tree(rel)` / `.text(rel)` / `.error(rel)` serve the
+  stored parse. `context.clear()` drops trees + texts after the rules
+  (fingerprints survive). Nothing from the context is ever serialised.
 - `parser.parse_python(path, text) -> ast.Module | None` + syntax error info;
   `parser.parse_js(path, text) -> tree | None` (Tree-sitter, None + recorded
   error if unavailable/unparseable — never crash the scan).
@@ -334,9 +344,43 @@ Medium if outdated only.
   `kwonly_count: int`; `SymbolTable.all_files` lists every
   source/manifest file in the working copy, vendored included,
   for B4's existence check only.
-- `rules.run_all(root, files, table, profiler=None) -> list[Finding]` — runs R1-R10 + B1-B6 + SYNTAX.
-- `future.check_dependencies(root, files, profiler=None) -> list[Finding]` — F1 findings only;
+  Phase 6: `symbol_table.build(..., context=None)` consumes the shared
+  parse context (no re-read / re-parse); the table carries the
+  reverse indexes `reverse_imports` (target file -> importer files)
+  and `name_callers` (function name -> files calling it), plus the
+  per-file maps `name_uses_by_file` / `exported_by_file` /
+  `dunder_all_by_file` (the global sets are their unions — see
+  `rebuild_derived`). `table.file_record(rel) -> dict` is the compact
+  JSON-serialisable per-file record (see "Per-file symbol records"
+  below); `table.load_file_record(record, rebuild=True)` merges one
+  back; `table.purge_file(rel, rebuild=True)` drops a deleted /
+  renamed file; `table.rebuild_derived()` rebuilds every derived set
+  and index from the per-file data (bulk loaders: rebuild=False per
+  record, then one rebuild_derived at the end).
+  Import resolution lives in symbol_table now: `ImportResolver(files)`
+  (one exact + suffix index per file list) and `resolve_local_import`
+  / `js_local_target` / `resolved_local_target` (moved from rules.py,
+  same semantics, O(1) lookups instead of a scan per import).
+- `rules.run_all(root, files, table, profiler=None, context=None,
+  rule_errors=None) -> list[Finding]` — runs R1-R10 + B1-B6 + SYNTAX.
+  With a scan context, SYNTAX and the B-rules use its stored trees.
+  Rule isolation: each rule runs in its own guard; a raising rule
+  appends `(stage_name, exception)` to `rule_errors` and the scan
+  continues with the other rules' findings. R3 is a union-find over
+  direct-import pairs + shared-importer groups (inverted importer
+  index), R4 is an iterative DFS, B4 uses precomputed module-stem
+  suffix sets + a cached `find_spec` per top module — same findings,
+  no quadratic pair loop.
+- `future.check_dependencies(root, files, profiler=None, warnings=None,
+  manifest_paths=None) -> list[Finding]` — F1 findings only;
   network calls must have 10s timeout and fail OPEN (no finding, log warning).
+  `future.scan_usage(root, files, deps, profiler=None) -> list[bool]` —
+  one pass over the source files for ALL dependencies (was one
+  re-read per dependency); `future.lookup_registries_parallel(deps,
+  profiler=None)` — thread pool (8 workers, per-registry caps of 4)
+  with the overall stage budget `REGISTRY_STAGE_BUDGET_SECONDS`
+  (180 s); returns `(infos, incomplete, budget_skipped)`, and
+  incomplete checks are reported in `warnings`, never blocking.
 - `tools.run_all(root, timeout=300, profiler=None) -> dict[str, dict]` — keys semgrep/trivy/
   gitleaks/ruff/biome/lizard/jscpd/osv; each value {ok, returncode, stdout,
   stderr, elapsed, skipped_reason}. Tool missing => ok False, skipped_reason set.
@@ -345,13 +389,19 @@ Medium if outdated only.
 - `store.init_db(path)`, `store.create_scan(conn, source, source_type) -> int`,
   `store.save_findings(conn, scan_id, findings)`, `store.get_scan(conn, scan_id)`,
   `store.list_scans(conn)`.
-- `symbol_table.build(root, files, all_files=None, profiler=None) -> SymbolTable`
+- `symbol_table.build(root, files, all_files=None, profiler=None, context=None) -> SymbolTable`
 - `input.discover_files(root, include_vendored=False, profiler=None) -> list[Path]`
 - `scanner.scan(source, db_path, work_root=None, progress_callback=None,
   should_cancel=None, profiler=None) -> dict` with keys
   {scan_id, source, files_scanned, files_total, files_with_findings,
   findings: list[Finding], counts by severity/category,
   performance: dict, performance_path: str | None}.
+  The scan builds a shared parse context in a `parse_context` stage
+  (see Phase 5) and passes it to the symbol table and the rules; a
+  rule that raises becomes a warning and the other rules' findings
+  survive (see Rule isolation). `warnings` on the result includes
+  one entry per failed rule and one for incomplete dependency
+  registry checks.
   progress_callback(stage_name, stage_index, files_scanned,
   findings_so_far) is called at each STAGES entry in order; raising
   TimeoutError from it aborts the scan. should_cancel() returning
@@ -387,9 +437,12 @@ unchanged with the profiler on, full suite green).
 (process high-water mark at the end of the stage, from
 `resource.getrusage` — read it as "peak memory so far", not the
 stage's own allocation). Stages: `db_init`, `source_prepare`
-(clone or ZIP extraction), `discovery`, `discovery_all_files`
-(vendored-included list for B4), `count_all_files`, `filtering`
-(accumulated vendored-check time + `excluded` count),
+(clone or ZIP extraction), `discovery` (the single-pass
+traversal — rule files, vendored-included list, total count and
+manifests are all collected in it), `discovery_all_files` and
+`count_all_files` (0.0-duration records noting they are folded into
+`discovery`; the stage names are kept for the cache worker),
+`filtering` (accumulated vendored-check time + `excluded` count),
 `fingerprinting` (SHA-256 of every file — see below), `file_reading`,
 `lexical_analysis` (recorded with duration 0 and status `not_used`:
 `parser.tokenize_python` exists but nothing in the scan pipeline
@@ -399,16 +452,18 @@ collector walks over the finished trees), `config_tables`,
 `symbol_table` (the whole `build()` call), one `rule_*` stage per
 rule (`rule_syntax`, `rule_r1` … `rule_r10`,
 `rule_b1_b2_b3_b5_b6`, `rule_b4`, plus `rules_dedup_sort`),
-`dependency_manifest_parsing`, `dependency_usage_scan` (accumulated
-`is_used` time; its `files` count is file *touches* — deps × files —
-not distinct files), one `dependency_registry_<ecosystem>` bucket per
-ecosystem (`pypi`, `npm`, `crates`, `rubygems`, `packagist`, with a
-`lookups` count), `dependency_runtime_eol`, `tools` (parallel wall
-time), one `tool_<key>` stage per tool (from the tool's own measured
-elapsed time, with stdout bytes and `skipped_reason` when skipped —
-per-tool durations overlap in wall time, so they sum to more than the
-`tools` wall stage, by design), one `normalize_<tool>` stage per
-tool, `dedup`, `sqlite_persistence`.
+`dependency_manifest_parsing`, `dependency_usage_scan` (accumulated single-pass usage-scan time;
+its `files` count is the DISTINCT files read — the old per-dependency
+`is_used` loop's `files` was file *touches* — deps × files — the new
+value is the honest count of files read once), one
+`dependency_registry_<ecosystem>` bucket per ecosystem (`pypi`,
+`npm`, `crates`, `rubygems`, `packagist`, with a `lookups` count),
+`dependency_runtime_eol`, `tools` (parallel wall time), one
+`tool_<key>` stage per tool (from the tool's own measured elapsed
+time, with stdout bytes and `skipped_reason` when skipped — per-tool
+durations overlap in wall time, so they sum to more than the `tools`
+wall stage, by design), one `normalize_<tool>` stage per tool,
+`dedup`, `sqlite_persistence`.
 
 **Fingerprinting.** The scanner SHA-256s every discovered file once
 (`ScanProfiler.fingerprint`, 1 MiB chunk reads) and keeps the
@@ -444,6 +499,140 @@ ones: the `tools` wall time is the only tools number that adds to
 the end-to-end total. `peak_rss_kib` is a high-water mark — compare
 the *last* stage's value for the scan's peak, and the per-stage
 values for where the peak was reached.
+
+## Single-pass discovery (speed programme, Phase 3, 2026-12-01)
+
+`input.discover_project(root, profiler=None) -> DiscoveryResult`
+replaces the old three-walk discovery (one `os.walk` for the rule
+files, one for the vendored-included list, one for the total count).
+One iterative `os.scandir` stack — no recursion limit, no repeated
+path resolution: relative paths are built as strings, `DirEntry`
+answers the type questions, and excluded directories are pruned
+BEFORE descending. The result:
+
+- `files` — the rule-run list (source + manifest files, vendored
+  excluded), `all_files` — the same list with vendored files added
+  back (B4 resolves imports against this list),
+  `total_files` — every file in the working copy except the excluded
+  directories, `manifests` — the manifest files (`MANIFEST_FILES`
+  names at any depth, plus `.python-version`), each as a relative
+  path string.
+- `skipped` — the skipped files with the EXACT exclusion reason
+  (`excluded_dir:<name>`, `unsupported_extension:<suffix|none>`,
+  `vendored:path` / `vendored:header-or-copyright`,
+  `symlink_dir`, `symlink_outside_root`, `symlink_broken`,
+  `unreadable`), capped at 10,000 stored records — `skipped_counts`
+  always has the complete counts.
+- `classifications` — per-file guard results, from an 8 KiB head
+  read only: `is_binary` (NUL byte), `is_generated` (marker in the
+  first 2 KiB), `is_minified` (longest line > 2000 chars and under
+  5 lines), `utf8_ok`. Guards CLASSIFY, they never exclude: no size
+  limits, no vendored/generated/minified exclusion from the
+  security and dependency scanners — speed is the fix, not limits
+  (Sohail's ruling). The ZIP `MAX_FILES=5000` cap is unchanged.
+- Symlinks are resolved, never followed blindly: a link to a
+  directory is never descended into, a link outside the working
+  copy is skipped, a link to a file inside the copy is treated as
+  that file. `discover_files` keeps its old signature and delegates
+  to `discover_project`.
+
+## Single-pass parsing and the shared scan context (Phase 5, 2026-12-01)
+
+`codescope/scan_context.py` — `build_scan_context(root, files,
+profiler=None) -> ScanContext`. One pass per file: read the bytes
+once, SHA-256 them (the fingerprint), decode once, parse once
+(Python `ast` / Tree-sitter JS-TS). The scanner builds the context
+in its own `parse_context` stage, passes it to the symbol table and
+to the rules (SYNTAX and the B-rules read the stored trees / syntax
+errors), then calls `context.clear()` after the rules — the trees
+and texts are dropped before the tools stage, the fingerprints
+survive for the cache phase. Before this, Python files were parsed
+3 times (symbol table, SYNTAX, B-rules) and re-read once per
+dependency by `is_used`.
+
+- `ParsedFile` — `(rel, language, text, tree, error, sha256)`; `tree`
+  is the `ast.Module` for Python or the Tree-sitter tree for JS/TS,
+  `error` is `parser.py`'s syntax-error info (or `None`).
+- `ScanContext` — `files` (sorted relative paths), `parsed` (rel ->
+  ParsedFile), `fingerprints` (rel -> hex), `total_bytes`;
+  `get(rel)` / `tree(rel)` / `text(rel)` / `error(rel)`;
+  `clear()` drops trees + texts, keeps fingerprints.
+- Bounded memory: the context lives only for the active scan and
+  only until the rules finish; full ASTs are never serialised into
+  SQLite and never retained past the scan. The scanner records a
+  `fingerprinting` stage from the context build (file count + total
+  bytes; see the Profiler section for the stage list).
+
+## Symbol table — one pass, reverse indexes, compact records (Phase 6 in-scan, 2026-12-01)
+
+`symbol_table.build(..., context=None)` builds the table from the
+shared parse context — no re-read, no re-parse. The table now
+carries the reverse indexes the incremental cache phase needs: a
+changed definition revalidates its callers across files through
+`reverse_imports` (resolved target file -> importer files) and
+`name_callers` (function name -> files with a call site), plus the
+per-file maps `name_uses_by_file`, `exported_by_file` and
+`dunder_all_by_file` (the global sets are their unions, rebuilt by
+`rebuild_derived()`). Import resolution lives here now, not in
+rules.py: `ImportResolver(files)` holds one exact + suffix index per
+file list, and `resolve_local_import` / `js_local_target` /
+`resolved_local_target` are O(1) lookups with the same semantics as
+the old per-import scans (relative imports exact only, stdlib tops
+exact only, other absolute imports exact-or-suffix).
+
+**Per-file symbol records (the shape the cache worker will
+persist).** `SymbolTable.file_record(rel) -> dict` — compact,
+JSON-serialisable, no ASTs:
+
+```
+{ rel, functions: [{name, file, line, params, positional_count,
+                    kwonly_count, calls}],
+  imports: [{module, file, line, is_local, guarded, names,
+             source_names, level}],
+  calls: [names called in this file],
+  variables: [names assigned],
+  name_uses: [names used], exported: [names exported],
+  dunder_all: [names in __all__],
+  config_uses: [config keys used], sql_uses: [tables used],
+  api_uses: [package imports used] }
+```
+
+`load_file_record(record, rebuild=True)` merges one record back
+(pass `rebuild=False` while loading many, then one
+`rebuild_derived()` at the end); `purge_file(rel, rebuild=True)`
+drops a deleted / renamed file and its derived index entries —
+in-memory handling only, the persistent handling comes with the
+cache phase. `rebuild_derived()` recomputes every derived set and
+index from the per-file data (including `imported_original_names`,
+derived from the import records).
+
+**Rule isolation (the accuracy bug this phase fixed).** Before this
+phase the rules ran in one unguarded block in `scanner.scan`, so
+R4's `RecursionError` on an import chain deeper than ~1,000 files
+discarded EVERY own-rule finding — the baseline synth-big report
+(29,349 findings) is F1 + tools only, R3's 6,198 findings thrown
+away. Now `rules.run_all` runs each rule in its own guard: a
+raising rule appends `(stage_name, exception)` to `rule_errors`,
+its profiler stage is marked `error`, the scan continues, and the
+scanner turns each error into a warning ("own rule {stage} failed
+(...); the other rules' findings were kept"). R4 itself is an
+iterative DFS (explicit stack) with the same cycle normalisation
+(rotate to the smallest file) and one finding per distinct cycle.
+R3 is a union-find over direct-import pairs + shared-importer
+groups (inverted importer index — no pair loop, same findings:
+6,198 on synth-big). B4 uses precomputed module-stem suffix sets
+and a `find_spec` cached per top module (same finding set).
+
+**Dependency checks (Hot Fix 4).** `future.scan_usage` reads each
+source file once and matches ALL dependencies in that pass (the
+old `is_used` re-read every file once per dependency). Registry
+lookups run in parallel (`lookup_registries_parallel`: 8 workers,
+per-ecosystem caps of 4, overall stage budget
+`REGISTRY_STAGE_BUDGET_SECONDS` = 180 s); the result is
+`(infos, incomplete, budget_skipped)`, and the scanner reports
+incomplete checks as a warning — a registry being offline never
+blocks a scan. Behaviour is unchanged: a Future Error fires only
+when a package is deprecated AND actually used.
 
 ## HTTP API (codescope/server.py, `python -m codescope serve`)
 

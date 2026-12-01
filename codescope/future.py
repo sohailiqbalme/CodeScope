@@ -23,7 +23,7 @@ import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from .config import DEPRECATED_PACKAGES, NETWORK_TIMEOUT
+from .config import DEPRECATED_PACKAGES, NETWORK_TIMEOUT, REGISTRY_STAGE_BUDGET_SECONDS
 from .models import Finding
 
 logger = logging.getLogger(__name__)
@@ -377,19 +377,33 @@ def _find_manifests(root: Path, name: str) -> list[Path]:
     return found
 
 
-def parse_manifests(root: Path) -> list[Dependency]:
+def parse_manifests(root: Path, manifest_paths=None) -> list[Dependency]:
     """Parse every recognised manifest under root (any depth).
 
     A manifest inside a vendored tree (e.g. ``vendor/foo/Cargo.toml``)
     belongs to the vendored library, not to this project, so it is
     skipped — its dependencies are not this project's F1 findings.
+
+    With *manifest_paths* given (the single-pass discovery result —
+    relative paths), those are used instead of re-walking the tree
+    once per manifest name.
     """
     from .vendored import is_vendored
 
     root = Path(root)
     deps: list[Dependency] = []
+    if manifest_paths is None:
+        by_name: dict[str, list[Path]] = {}
+        for name in _MANIFEST_PARSERS:
+            by_name[name] = _find_manifests(root, name)
+    else:
+        by_name = {name: [] for name in _MANIFEST_PARSERS}
+        for rel in manifest_paths:
+            rel_path = Path(rel)
+            if rel_path.name in by_name:
+                by_name[rel_path.name].append(root / rel_path)
     for name, parser in _MANIFEST_PARSERS.items():
-        for path in _find_manifests(root, name):
+        for path in by_name[name]:
             rel = path.relative_to(root).as_posix()
             if is_vendored(root, rel):
                 continue
@@ -421,11 +435,12 @@ def _import_names(pkg: str) -> list[str]:
     return sorted(set(names))
 
 
-def is_used(pkg: str, files: list[Path], root: Path) -> bool:
-    """True if any source file imports/requires the package (text search).
+def _compile_usage_patterns(pkg: str):
+    """Compiled (patterns, plain) for one package, as :func:`is_used` uses.
 
-    Manifest files (requirements.txt, package.json, ...) are excluded:
-    the package name in its own manifest line is not usage in code.
+    The import patterns match ``import NAME`` / ``from NAME`` /
+    ``require('NAME')`` / ``from 'NAME'`` / ``import('NAME')``; the
+    plain pattern is a word-boundary mention of the first import name.
     """
     patterns = []
     for name in _import_names(pkg):
@@ -441,6 +456,111 @@ def is_used(pkg: str, files: list[Path], root: Path) -> bool:
     # Fall back to a plain word-boundary mention for packages whose import
     # name is the package name itself (covers e.g. `import nose`).
     plain = re.compile(rf"\b{re.escape(_import_names(pkg)[0])}\b")
+    return patterns, plain
+
+
+def _usage_matches(text: str, compiled) -> bool:
+    """True if the compiled usage patterns for one package match *text*."""
+    patterns, plain = compiled
+    return any(p.search(text) for p in patterns) or bool(plain.search(text))
+
+
+def scan_usage(root, files, deps, profiler=None) -> list[bool]:
+    """Single-pass usage scan: read each source file ONCE, test ALL deps.
+
+    The old :func:`is_used` re-read every source file once per
+    dependency (105 deps x 3,031 files = 318k file reads on
+    synth-big). This reads each file once and matches every
+    dependency against that one text: a combined alternation over
+    all import names prefilters each file (any exact match contains
+    one of the names as a substring, so the prefilter can never
+    miss), and only the candidate dependencies for that file get
+    the full pattern check. Same results as calling :func:`is_used`
+    per dependency — verified by the parity check on the samples
+    and the synth fixtures.
+
+    *files* are the scanned source files (relative Paths, manifests
+    already excluded by the caller). Returns a ``used`` flag per
+    dependency, aligned with *deps*. *profiler* records one
+    ``dependency_usage_scan`` bucket (files = distinct files read,
+    ``candidate_checks`` = exact (dep, file) checks actually run —
+    the old bucket's ``files`` count was file *touches*).
+    """
+    import time as _time
+
+    root = Path(root)
+    t0 = _time.monotonic()
+    compiled = []
+    name_to_deps: dict[str, list[int]] = {}
+    all_names: set[str] = set()
+    for i, dep in enumerate(deps):
+        compiled.append(_compile_usage_patterns(dep.name))
+        for name in _import_names(dep.name):
+            name_to_deps.setdefault(name, []).append(i)
+            all_names.add(name)
+    prefilter = None
+    prefix_of: dict[str, list[str]] = {}
+    if all_names:
+        prefilter = re.compile(
+            "|".join(re.escape(n) for n in
+                     sorted(all_names, key=len, reverse=True)))
+        # Prefix expansion: at one text position the alternation
+        # reports only the longest matching name, but a shorter name
+        # that is a prefix of it — followed by '-' or '.', i.e. a
+        # word boundary — can still match exactly there (text
+        # "foo-bar": dep "foo" matches ``\bfoo\b`` even though the
+        # prefilter matched "foo-bar"). Expand each match to those
+        # prefix names, so no candidate is ever missed. A prefix
+        # followed by a word character cannot match (no boundary),
+        # so it needs no expansion.
+        for longer in all_names:
+            for shorter in all_names:
+                if shorter != longer and longer.startswith(shorter) \
+                        and longer[len(shorter)] in "-.":
+                    prefix_of.setdefault(longer, []).append(shorter)
+    used = [False] * len(deps)
+    remaining = len(deps)
+    candidate_checks = 0
+    for rel in files:
+        if remaining == 0:
+            break  # every dependency already found used
+        if Path(rel).name in MANIFEST_FILENAMES:
+            continue
+        try:
+            text = (root / rel).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if prefilter is None:
+            continue
+        matched = {m.group(0) for m in prefilter.finditer(text)}
+        if not matched:
+            continue
+        candidates: set[int] = set()
+        for name in matched:
+            candidates.update(name_to_deps.get(name, ()))
+            for extra in prefix_of.get(name, ()):
+                candidates.update(name_to_deps.get(extra, ()))
+        for i in candidates:
+            if used[i]:
+                continue
+            candidate_checks += 1
+            if _usage_matches(text, compiled[i]):
+                used[i] = True
+                remaining -= 1
+    if profiler is not None:
+        profiler.add("dependency_usage_scan",
+                     (_time.monotonic() - t0) * 1000.0,
+                     files=len(files), candidate_checks=candidate_checks)
+    return used
+
+
+def is_used(pkg: str, files: list[Path], root: Path) -> bool:
+    """True if any source file imports/requires the package (text search).
+
+    Manifest files (requirements.txt, package.json, ...) are excluded:
+    the package name in its own manifest line is not usage in code.
+    """
+    patterns, plain = _compile_usage_patterns(pkg)
     for rel in files:
         # Skip manifests: a package listed in requirements.txt /
         # package.json mentions its own name there, which is not an
@@ -676,16 +796,25 @@ def eol_info(product: str, release: str) -> dict | None:
     }
 
 
-def detect_runtime_versions(root: Path) -> list[tuple[str, str, str]]:
+def detect_runtime_versions(root: Path, manifest_paths=None) -> list[tuple[str, str, str]]:
     """Detect runtime versions from well-known files (best effort).
 
     Returns [(product, release, manifest_rel_path)] e.g.
     [("python", "3.9", ".python-version")]. The path is relative to
     the project root, so it stays correct when the project lives
-    under a wrapper directory.
+    under a wrapper directory. With *manifest_paths* given (the
+    single-pass discovery result), those are searched instead of
+    re-walking the tree.
     """
     found: list[tuple[str, str, str]] = []
-    py_versions = _find_manifests(root, ".python-version")
+    if manifest_paths is None:
+        py_versions = _find_manifests(root, ".python-version")
+        pkg_jsons = _find_manifests(root, "package.json")
+    else:
+        py_versions = [root / Path(p) for p in manifest_paths
+                       if Path(p).name == ".python-version"]
+        pkg_jsons = [root / Path(p) for p in manifest_paths
+                     if Path(p).name == "package.json"]
     if py_versions:
         text = py_versions[0].read_text(encoding="utf-8", errors="replace").strip()
         m = re.match(r"(\d+\.\d+)", text)
@@ -712,27 +841,141 @@ def detect_runtime_versions(root: Path) -> list[tuple[str, str, str]]:
 # Main entry point
 # ---------------------------------------------------------------------------
 
-def check_dependencies(root, files, profiler=None) -> list[Finding]:
+# Per-registry concurrency caps for the parallel lookup stage: the
+# registries are independent services, so lookups overlap, but each
+# registry gets at most this many in flight at once (PyPI/npm are
+# the ones with rate limits worth respecting).
+_REGISTRY_CONCURRENCY = {
+    "pypi": 4, "npm": 4, "crates": 4, "rubygems": 4, "packagist": 4,
+}
+# Threads in the lookup pool (lookups are network / subprocess bound,
+# so they overlap; the caps above bind each registry separately).
+_REGISTRY_MAX_WORKERS = 8
+
+
+def _registry_lookup_for(dep: Dependency):
+    """(lookup_fn, ecosystem) for a dependency's manifest, or (None, None).
+
+    pom.xml / go.mod have no registry client yet, so outdated/stale
+    checks for Java/Go dependencies fail open — only the
+    deprecated-list check can fire for them.
+    """
+    if dep.manifest == "package.json":
+        return npm_info, "npm"
+    if dep.manifest in ("requirements.txt", "pyproject.toml"):
+        return pypi_info, "pypi"
+    if dep.manifest == "Cargo.toml":
+        return crates_info, "crates"
+    if dep.manifest == "Gemfile":
+        return rubygems_info, "rubygems"
+    if dep.manifest == "composer.json":
+        return packagist_info, "packagist"
+    return None, None
+
+
+def lookup_registries_parallel(deps, profiler=None):
+    """Look up every dependency's registry info in parallel.
+
+    Returns ``(infos, incomplete, budget_skipped)`` where ``infos``
+    is a per-dep dict-or-None aligned with *deps* (None = no client
+    for that ecosystem, or the lookup failed — fail open, as before),
+    ``incomplete`` counts lookups that were attempted but returned
+    nothing (registry offline / timed out), and ``budget_skipped``
+    counts lookups not started before the overall stage budget
+    (``REGISTRY_STAGE_BUDGET_SECONDS``) ran out. Lookups run in a
+    thread pool (network / subprocess bound, so they genuinely
+    overlap) with a per-registry concurrency cap. *profiler*
+    records one ``dependency_registry_<ecosystem>`` bucket per
+    ecosystem, with a ``lookups`` count and an ``incomplete`` count
+    (recorded from the main thread — the profiler's buckets are not
+    thread-safe to update from workers).
+    """
+    import threading
+    import time as _time
+    from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+
+    semaphores = {
+        eco: threading.Semaphore(cap)
+        for eco, cap in _REGISTRY_CONCURRENCY.items()
+    }
+    infos: list[dict | None] = [None] * len(deps)
+    incomplete = 0
+    budget_skipped = 0
+    timings: dict[str, list] = {}
+
+    def _run(i: int, dep: Dependency):
+        lookup, eco = _registry_lookup_for(dep)
+        if lookup is None:
+            return i, None, eco, 0.0
+        t0 = _time.monotonic()
+        with semaphores[eco]:
+            result = lookup(dep.name)
+        return i, result, eco, (_time.monotonic() - t0) * 1000.0
+
+    deadline = _time.monotonic() + REGISTRY_STAGE_BUDGET_SECONDS
+    with ThreadPoolExecutor(max_workers=_REGISTRY_MAX_WORKERS) as pool:
+        futures = {
+            pool.submit(_run, i, dep): i
+            for i, dep in enumerate(deps)
+            if _registry_lookup_for(dep)[0] is not None
+        }
+        pending = set(futures)
+        while pending:
+            remaining = deadline - _time.monotonic()
+            if remaining <= 0:
+                break
+            done, pending = wait(pending, timeout=remaining,
+                                 return_when=FIRST_COMPLETED)
+            for fut in done:
+                try:
+                    i, result, eco, elapsed = fut.result()
+                except Exception as exc:  # lookup raised: fail open
+                    logger.warning("registry lookup failed: %s", exc)
+                    i = futures[fut]
+                    _lookup, eco = _registry_lookup_for(deps[i])
+                    result, elapsed = None, 0.0
+                infos[i] = result
+                timings.setdefault(eco, []).append((elapsed, result is None))
+        for fut in pending:
+            fut.cancel()
+            budget_skipped += 1
+    for eco, entries in timings.items():
+        incomplete += sum(1 for _elapsed, failed in entries if failed)
+        if profiler is not None:
+            profiler.add(f"dependency_registry_{eco}",
+                         sum(e for e, _f in entries),
+                         lookups=len(entries),
+                         incomplete=sum(1 for _e, f in entries if f))
+    return infos, incomplete, budget_skipped
+
+
+def check_dependencies(root, files, profiler=None, warnings=None,
+                       manifest_paths=None) -> list[Finding]:
     """Check every manifest dependency; return F1 findings.
 
     ``root`` is the working-copy root (Path or str); ``files`` is the list of
     scanned source files (relative Paths, as returned by input.discover_files).
     *profiler* (optional :class:`codescope.profiler.ScanProfiler`)
     records ``dependency_manifest_parsing`` (one stage),
-    ``dependency_usage_scan`` (accumulated ``is_used`` time — the
-    per-dependency re-read of every source file),
+    ``dependency_usage_scan`` (one single-pass scan — see
+    :func:`scan_usage`),
     ``dependency_registry_<ecosystem>`` (accumulated lookup time per
-    ecosystem, with a ``lookups`` count) and
+    ecosystem, with a ``lookups`` count and an ``incomplete`` count) and
     ``dependency_runtime_eol`` (one stage). Passing no profiler
     changes nothing about the findings.
+    *warnings* (optional list) receives one entry when registry
+    lookups were incomplete (registry offline / timed out / stage
+    budget reached): the outdated / stale checks could not run for
+    those dependencies, and the scan degrades gracefully instead of
+    blocking. Passing no list changes nothing about the findings.
     """
     root = Path(root)
     findings: list[Finding] = []
     if profiler is None:
-        deps = parse_manifests(root)
+        deps = parse_manifests(root, manifest_paths=manifest_paths)
     else:
         with profiler.stage("dependency_manifest_parsing") as st:
-            deps = parse_manifests(root)
+            deps = parse_manifests(root, manifest_paths=manifest_paths)
             st.findings = len(deps)
             st.meta["dependencies"] = len(deps)
     if not deps:
@@ -742,15 +985,32 @@ def check_dependencies(root, files, profiler=None) -> list[Finding]:
     # in its own manifest line is not usage in code (see is_used()).
     source_files = [Path(f) for f in files
                     if Path(f).name not in MANIFEST_FILENAMES]
-    for dep in deps:
-        findings.extend(_check_one(root, dep, source_files, profiler=profiler))
+    # One pass over the source files for ALL dependencies (was one
+    # re-read of every file per dependency).
+    used = scan_usage(root, source_files, deps, profiler=profiler)
+    # Registry lookups in parallel, with per-registry caps and an
+    # overall stage budget (was one blocking lookup per dependency,
+    # in turn).
+    infos, incomplete, budget_skipped = lookup_registries_parallel(
+        deps, profiler=profiler)
+    if (incomplete or budget_skipped) and warnings is not None:
+        warnings.append(
+            f"Dependency registry checks incomplete for "
+            f"{incomplete + budget_skipped} of {len(deps)} dependencies"
+            + (f" ({budget_skipped} skipped: registry stage budget of "
+               f"{REGISTRY_STAGE_BUDGET_SECONDS}s reached)"
+               if budget_skipped else " (registry offline or timed out)")
+            + "; outdated / stale checks were skipped for those."
+        )
+    for dep, is_used_flag, info in zip(deps, used, infos):
+        findings.extend(_findings_for_dep(dep, is_used_flag, info))
 
     # Runtime EOL (Python / Node) when a version is detectable.
     if profiler is None:
-        runtime = detect_runtime_versions(root)
+        runtime = detect_runtime_versions(root, manifest_paths=manifest_paths)
     else:
         with profiler.stage("dependency_runtime_eol") as st:
-            runtime = detect_runtime_versions(root)
+            runtime = detect_runtime_versions(root, manifest_paths=manifest_paths)
             st.meta["runtimes"] = len(runtime)
     for product, release, manifest_rel in runtime:
         info = eol_info(product, release)
@@ -770,10 +1030,16 @@ def check_dependencies(root, files, profiler=None) -> list[Finding]:
 
 def _check_one(root: Path, dep: Dependency, files: list[Path],
                profiler=None) -> list[Finding]:
+    """Check one dependency (sequential path, kept for compatibility).
+
+    New code uses :func:`scan_usage` + :func:`lookup_registries_parallel`
+    + :func:`_findings_for_dep` instead; this wrapper preserves the old
+    per-dependency behaviour (including its profiler buckets) for
+    direct callers.
+    """
     import time as _time
 
     name = dep.name
-    key = _norm(name)
     if profiler is None:
         used = is_used(name, files, root)
     else:
@@ -782,35 +1048,36 @@ def _check_one(root: Path, dep: Dependency, files: list[Path],
         profiler.add("dependency_usage_scan",
                      (_time.monotonic() - _t0) * 1000.0,
                      files=len(files), lookups=1)
-    replacement = KNOWN_DEPRECATED.get(key) or KNOWN_DEPRECATED.get(name)
-    findings: list[Finding] = []
-
-    # Registry lookup per ecosystem, by manifest.
+    lookup, ecosystem = _registry_lookup_for(dep)
     info: dict | None = None
-    deprecated_msg: str | None = None
-    _lookup = None
-    _ecosystem = None
-    if dep.manifest == "package.json":
-        _lookup, _ecosystem = npm_info, "npm"
-    elif dep.manifest in ("requirements.txt", "pyproject.toml"):
-        _lookup, _ecosystem = pypi_info, "pypi"
-    elif dep.manifest == "Cargo.toml":
-        _lookup, _ecosystem = crates_info, "crates"
-    elif dep.manifest == "Gemfile":
-        _lookup, _ecosystem = rubygems_info, "rubygems"
-    elif dep.manifest == "composer.json":
-        _lookup, _ecosystem = packagist_info, "packagist"
-    # pom.xml / go.mod: no registry client yet, so outdated/stale
-    # checks for Java/Go dependencies fail open — only the
-    # deprecated-list check above can fire for them.
-    if _lookup is not None:
+    if lookup is not None:
         if profiler is None:
-            info = _lookup(name)
+            info = lookup(name)
         else:
             _t0 = _time.monotonic()
-            info = _lookup(name)
-            profiler.add(f"dependency_registry_{_ecosystem}",
-                         (_time.monotonic() - _t0) * 1000.0, lookups=1)
+            info = lookup(name)
+            profiler.add(f"dependency_registry_{ecosystem}",
+                         (_time.monotonic() - _t0) * 1000.0, lookups=1,
+                         incomplete=1 if info is None else 0)
+    return _findings_for_dep(dep, used, info)
+
+
+def _findings_for_dep(dep: Dependency, used: bool,
+                      info: dict | None) -> list[Finding]:
+    """F1 findings for one dependency, given its usage flag and registry info.
+
+    ``info`` is None when the ecosystem has no registry client
+    (pom.xml / go.mod) or the lookup failed — both fail open, as
+    before: only the deprecated-list check can fire without registry
+    data. ``used`` is False only when the package is listed but never
+    imported in the scanned code (deprecated AND actually used is
+    what fires High).
+    """
+    name = dep.name
+    key = _norm(name)
+    replacement = KNOWN_DEPRECATED.get(key) or KNOWN_DEPRECATED.get(name)
+    findings: list[Finding] = []
+    deprecated_msg: str | None = None
     if info and info.get("deprecated"):
         deprecated_msg = str(info["deprecated"])
 

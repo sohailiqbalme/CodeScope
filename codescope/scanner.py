@@ -178,6 +178,27 @@ def _discover_files(root: Path, include_vendored: bool = False,
     return found
 
 
+def _discover_project(root: Path, profiler=None):
+    """One single-pass traversal: rule files, all files, total count,
+    manifests and skipped-file reasons (see input.discover_project).
+
+    Falls back to the three separate walks when the input module is
+    unavailable (same fallback as _discover_files).
+    """
+    if input_mod is not None and hasattr(input_mod, "discover_project"):
+        return input_mod.discover_project(root, profiler=profiler)
+    files = _discover_files(root, profiler=profiler)
+    all_files = _discover_files(root, include_vendored=True,
+                                profiler=profiler)
+    from .input import DiscoveryResult
+
+    return DiscoveryResult(
+        files=files, all_files=all_files,
+        total_files=_count_all_files(root),
+        manifests=[p for p in all_files if p.name in MANIFEST_FILES],
+    )
+
+
 def _count_all_files(root: Path) -> int:
     """Every file in the working copy except EXCLUDE_DIRS.
 
@@ -186,6 +207,8 @@ def _count_all_files(root: Path) -> int:
     scans everything — so it is the honest denominator next to
     files_scanned (the source files the own rules analysed).
     """
+    if input_mod is not None and hasattr(input_mod, "discover_project"):
+        return input_mod.discover_project(root).total_files
     count = 0
     for path in root.rglob("*"):
         if not path.is_file():
@@ -334,16 +357,30 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
 
         _report(progress_callback, should_cancel,
                 "Discovering files", 1, 0, 0)
+        # One single-pass traversal (Phase 3): the rule-run list, the
+        # vendored-included list, the total file count and the
+        # manifest list all come from the same walk — the old code
+        # walked the tree three times here.
         with profiler.stage("discovery") as st:
-            files = _discover_files(root, profiler=profiler)
+            discovery = _discover_project(root, profiler=profiler)
+            files = discovery.files
+            all_files = discovery.all_files
+            files_total = discovery.total_files
             st.files = len(files)
-        with profiler.stage("count_all_files") as st:
-            files_total = _count_all_files(root)
-            st.files = files_total
-        # SHA-256 fingerprints for the later cache phase (cheap: one
-        # read per file). The map lives on the profiler; the report
-        # records only the file count and total bytes.
-        profiler.fingerprint(root, files)
+            st.meta["all_files"] = len(all_files)
+            st.meta["total_files"] = files_total
+            st.meta["manifests"] = len(discovery.manifests)
+            st.meta["skipped"] = dict(discovery.skipped_counts)
+        # discovery_all_files / count_all_files no longer walk the
+        # tree themselves — they are folded into the single pass
+        # above (recorded at zero duration, with a note, so the
+        # report keeps the same stage names the cache phase reads).
+        profiler.record("discovery_all_files", 0.0, files=len(all_files),
+                        status="ok",
+                        note="folded into the single-pass discovery stage")
+        profiler.record("count_all_files", 0.0, files=files_total,
+                        status="ok",
+                        note="folded into the single-pass discovery stage")
         store.set_files_scanned(conn, scan_id, len(files), files_total)
         findings = []
 
@@ -357,15 +394,23 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
                 "Running own rules", 3, len(files), 0)
         if rules_mod is not None and symbol_table_mod is not None:
             try:
-                # all_files (vendored included) is only the module-
-                # existence list for B4; no rule runs on vendored files.
-                with profiler.stage("discovery_all_files") as st:
-                    all_files = _discover_files(
-                        root, include_vendored=True, profiler=profiler)
-                    st.files = len(all_files)
+                # Single-pass parse context (Phase 5): every file is
+                # read, fingerprinted and parsed exactly once here;
+                # the symbol table and the rules consume the stored
+                # trees instead of re-reading and re-parsing. The
+                # fingerprinting stage is recorded inside the build
+                # (same stage name, same counts as before).
+                from . import scan_context as scan_context_mod
+
+                with profiler.stage("parse_context") as st:
+                    context = scan_context_mod.build_scan_context(
+                        root, files, profiler=profiler)
+                    st.files = len(files)
+                    st.n_bytes = context.total_bytes
                 with profiler.stage("symbol_table") as st:
                     table = symbol_table_mod.build(
-                        root, files, all_files=all_files, profiler=profiler)
+                        root, files, all_files=all_files, profiler=profiler,
+                        context=context)
                     st.files = len(files)
                 # There is no lexical stage in a real scan:
                 # parser.tokenize_python exists but nothing in the
@@ -374,8 +419,20 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
                     "lexical_analysis", 0.0, status="not_used",
                     note="tokenize_python exists but the scan pipeline "
                          "never calls it — no lexical stage in a real scan")
+                rule_errors: list = []
                 findings.extend(rules_mod.run_all(
-                    root, files, table, profiler=profiler))
+                    root, files, table, profiler=profiler, context=context,
+                    rule_errors=rule_errors))
+                for stage_name, exc in rule_errors:
+                    warnings.append(
+                        f"own rule {stage_name} failed "
+                        f"({type(exc).__name__}: {exc}); the other rules' "
+                        f"findings were kept.")
+                # The parse trees have served their purpose: drop
+                # them before the long external-tools stage, so the
+                # scan does not carry 10k ASTs in memory (the compact
+                # symbol table is what survives).
+                context.clear()
             except Exception as exc:  # a rule bug must not kill the scan
                 warnings.append(f"core rules failed: {exc}")
                 logger.warning("core rules failed: %s", exc)
@@ -389,7 +446,8 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
                 "Checking dependencies", 4, len(files), len(findings))
         try:
             findings.extend(future.check_dependencies(
-                root, files, profiler=profiler))
+                root, files, profiler=profiler, warnings=warnings,
+                manifest_paths=[p.as_posix() for p in discovery.manifests]))
         except Exception as exc:
             warnings.append(f"dependency check failed: {exc}")
             logger.warning("dependency check failed: %s", exc)

@@ -18,6 +18,7 @@ from __future__ import annotations
 import ast
 import json
 import re
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -173,6 +174,195 @@ class SymbolTable:
     # ``is_prepared`` even though the binding in the importing file is
     # ``_is_prepared`` — R5 must not call it dead.
     imported_original_names: set[str] = field(default_factory=set)
+    # --- Per-file attribution of the global sets above (Phase 6) ---
+    # The cache phase persists per-file records and rebuilds the
+    # table from them, so every global set needs a per-file source:
+    # ``name_uses_by_file[file]`` (loads in that file),
+    # ``exported_by_file[file]`` (JS exports / ``__all__`` entries
+    # are kept separately as ``dunder_all_by_file[file]``). The
+    # global sets are always the union of the per-file maps —
+    # see ``rebuild_derived``.
+    name_uses_by_file: dict[str, set[str]] = field(default_factory=dict)
+    exported_by_file: dict[str, set[str]] = field(default_factory=dict)
+    dunder_all_by_file: dict[str, set[str]] = field(default_factory=dict)
+    # --- Reverse-dependency indexes (Phase 6) ---
+    # ``reverse_imports[target]`` = files importing target (resolved
+    # file paths, not module strings), so a changed definition
+    # revalidates exactly its importers; ``name_callers[name]`` =
+    # files with a call site for that name, so a changed function
+    # revalidates its callers. Rebuilt by ``rebuild_derived``.
+    reverse_imports: dict[str, set[str]] = field(default_factory=dict)
+    name_callers: dict[str, set[str]] = field(default_factory=dict)
+
+    # -- per-file records (Phase 6, compact + serialisable) --------
+    def file_record(self, rel: str) -> dict:
+        """Compact, JSON-serialisable record of one file's symbols.
+
+        The shape the later cache phase persists per file (see
+        DESIGN.md "Per-file symbol records"): definitions, imports,
+        references (calls + name loads), variables, ``__all__`` /
+        exports, and the config / SQL / API uses. Everything is
+        plain dicts / lists / strings / numbers — no ASTs, no sets,
+        no objects — so it round-trips through ``json`` unchanged.
+        The global sets (``name_uses``, ``dunder_all``,
+        ``exported_functions``, ``imported_original_names``) are NOT
+        stored per record; they are rebuilt from the records by
+        :meth:`rebuild_derived`.
+        """
+        functions = [
+            _dataclass_dict(d)
+            for defs in self.functions.values()
+            for d in defs if d.file == rel
+        ]
+        return {
+            "file": rel,
+            "functions": functions,
+            "imports": [
+                _dataclass_dict(imp)
+                for imp in self.imports.get(rel, [])
+            ],
+            "calls": [
+                _dataclass_dict(site)
+                for site in self.calls.get(rel, [])
+            ],
+            "variables": sorted(self.variables.get(rel, set())),
+            "name_uses": sorted(self.name_uses_by_file.get(rel, set())),
+            "exported": sorted(self.exported_by_file.get(rel, set())),
+            "dunder_all": sorted(self.dunder_all_by_file.get(rel, set())),
+            "config_uses": [
+                _dataclass_dict(u) for u in self.config_uses
+                if u.file == rel
+            ],
+            "sql_uses": [
+                _dataclass_dict(u) for u in self.sql_uses if u.file == rel
+            ],
+            "api_uses": [
+                _dataclass_dict(u) for u in self.api_uses if u.file == rel
+            ],
+        }
+
+    def load_file_record(self, record: dict, rebuild: bool = True) -> None:
+        """Merge one :meth:`file_record` back into the table.
+
+        Replaces any previous entries for that file (a re-scan of a
+        changed file), then restores its definitions / imports /
+        references. With ``rebuild=True`` (default) the derived
+        sets and reverse indexes are rebuilt at once; a bulk loader
+        should pass ``rebuild=False`` per record and call
+        :meth:`rebuild_derived` once at the end.
+        """
+        rel = record["file"]
+        self.purge_file(rel, rebuild=False)
+        for raw in record.get("functions", []):
+            funcdef = FunctionDef(**raw)
+            self.functions.setdefault(funcdef.name, []).append(funcdef)
+        for raw in record.get("imports", []):
+            self.imports.setdefault(rel, []).append(Import(**raw))
+        for raw in record.get("calls", []):
+            self.calls.setdefault(rel, []).append(CallSite(**raw))
+        if record.get("variables"):
+            self.variables[rel] = set(record["variables"])
+        if record.get("name_uses"):
+            self.name_uses_by_file[rel] = set(record["name_uses"])
+        if record.get("exported"):
+            self.exported_by_file[rel] = set(record["exported"])
+        if record.get("dunder_all"):
+            self.dunder_all_by_file[rel] = set(record["dunder_all"])
+        for raw in record.get("config_uses", []):
+            self.config_uses.append(ConfigUse(**raw))
+        for raw in record.get("sql_uses", []):
+            self.sql_uses.append(SqlUse(**raw))
+        for raw in record.get("api_uses", []):
+            self.api_uses.append(ApiUse(**raw))
+        if rel not in self.files:
+            self.files.append(rel)
+        if rel not in self.all_files:
+            # Records only exist for rule-run files, and every
+            # rule-run file is in all_files (all_files ⊇ files).
+            self.all_files.append(rel)
+        if rebuild:
+            self.rebuild_derived()
+
+    def purge_file(self, rel: str, rebuild: bool = True) -> None:
+        """Drop every per-file entry for *rel* (deleted / renamed file).
+
+        Removes its definitions, imports, calls, variables, name
+        loads, exports, ``__all__`` entries and config / SQL / API
+        uses, plus its entries in the file lists. With
+        ``rebuild=True`` (default) the derived sets and reverse
+        indexes are rebuilt at once; a bulk loader should pass
+        ``rebuild=False`` and call :meth:`rebuild_derived` once.
+        """
+        for defs in self.functions.values():
+            defs[:] = [d for d in defs if d.file != rel]
+        self.functions = {k: v for k, v in self.functions.items() if v}
+        self.imports.pop(rel, None)
+        self.calls.pop(rel, None)
+        self.variables.pop(rel, None)
+        self.name_uses_by_file.pop(rel, None)
+        self.exported_by_file.pop(rel, None)
+        self.dunder_all_by_file.pop(rel, None)
+        self.config_uses[:] = [u for u in self.config_uses if u.file != rel]
+        self.sql_uses[:] = [u for u in self.sql_uses if u.file != rel]
+        self.api_uses[:] = [u for u in self.api_uses if u.file != rel]
+        # Package-import entries are (file, line) pairs.
+        self.package_imports = {
+            k: [(f, ln) for f, ln in v if f != rel]
+            for k, v in self.package_imports.items()
+        }
+        self.package_imports = {k: v for k, v in self.package_imports.items() if v}
+        if rel in self.files:
+            self.files.remove(rel)
+        if rel in self.all_files:
+            self.all_files.remove(rel)
+        if rebuild:
+            self.rebuild_derived()
+
+    def rebuild_derived(self) -> None:
+        """Rebuild every derived set / index from the per-file data.
+
+        The global sets (``name_uses``, ``dunder_all``,
+        ``exported_functions``, ``imported_original_names``) are the
+        unions of their per-file maps, and the reverse indexes are
+        resolved from the import records. Called once at the end of
+        :func:`build` and after any bulk record load / purge.
+        """
+        self.name_uses = set().union(*self.name_uses_by_file.values()) \
+            if self.name_uses_by_file else set()
+        self.dunder_all = set().union(*self.dunder_all_by_file.values()) \
+            if self.dunder_all_by_file else set()
+        self.exported_functions = set().union(*self.exported_by_file.values()) \
+            if self.exported_by_file else set()
+        # The file lists stay in discovery (sorted POSIX) order even
+        # after a record is loaded back in at the end.
+        self.files.sort()
+        self.all_files.sort()
+        originals: set[str] = set()
+        for imports in self.imports.values():
+            for imp in imports:
+                originals.update(imp.source_names)
+                if imp.names and not imp.source_names:
+                    # Plain ``import x``: the top-level module name.
+                    originals.add(imp.module.split(".")[0])
+        self.imported_original_names = originals
+        self.reverse_imports = {}
+        self.name_callers = {}
+        resolver = ImportResolver(self.files)
+        for importer, imports in self.imports.items():
+            for imp in imports:
+                target = resolved_local_target(importer, imp, self, resolver)
+                if target is not None and target != importer:
+                    self.reverse_imports.setdefault(target, set()).add(importer)
+        for file, sites in self.calls.items():
+            for site in sites:
+                self.name_callers.setdefault(site.name, set()).add(file)
+
+
+def _dataclass_dict(obj) -> dict:
+    """``dataclasses.asdict`` for one record (plain JSON-able dict)."""
+    from dataclasses import asdict
+
+    return asdict(obj)
 
 
 # ---------------------------------------------------------------------------
@@ -197,6 +387,18 @@ _CREATE_TABLE_RE = re.compile(
     r"\"?`?\[?([A-Za-z_][\w$]*)\"?`?\]?",
     re.IGNORECASE,
 )
+
+
+def _note_name_use(table: SymbolTable, file: str, name: str) -> None:
+    """Record a name load globally AND per file (Phase 6 records)."""
+    table.name_uses.add(name)
+    table.name_uses_by_file.setdefault(file, set()).add(name)
+
+
+def _note_exported(table: SymbolTable, file: str, name: str) -> None:
+    """Record a JS export globally AND per file (Phase 6 records)."""
+    table.exported_functions.add(name)
+    table.exported_by_file.setdefault(file, set()).add(name)
 
 
 def _scan_string_for_sql_and_api(text_value: str, file: str, line: int, table: SymbolTable):
@@ -227,6 +429,162 @@ def _is_local_module(module: str, local_stems: set[str], local_packages: set[str
         return False
     top = module.split(".")[0]
     return top in local_stems or top in local_packages
+
+
+def _is_python_file(rel: str) -> bool:
+    return Path(rel).suffix.lower() == ".py"
+
+
+def _is_js_file(rel: str) -> bool:
+    return Path(rel).suffix.lower() in {".js", ".jsx", ".ts", ".tsx"}
+
+
+# ---------------------------------------------------------------------------
+# Import resolution — one suffix index per file list (speed, Phase 3)
+# ---------------------------------------------------------------------------
+
+# Top-level modules of the Python standard library. An absolute import
+# of one of them (``from types import TracebackType``) is stdlib, never
+# a project file of the same name — the resolver must not map it to a
+# file such as src/click/types.py (see resolve_local_import).
+_STDLIB_TOP_LEVELS = frozenset(getattr(sys, "stdlib_module_names", ()))
+
+
+class ImportResolver:
+    """Exact + suffix index over one project file list.
+
+    The old code scanned the whole file list per import
+    (``cand in files`` plus a suffix loop over all files) — cheap
+    once, but paid per import by R2/R3/R4/B4 and by the reverse-index
+    build. The index is built once per file list: every suffix of
+    every path maps to the first file (in list order) with that
+    suffix, so ``lookup`` answers in O(1) with the same first-match
+    semantics as the old scan (exact matches win over suffix
+    matches, exactly as before).
+    """
+
+    def __init__(self, files):
+        self.files = [Path(f).as_posix() for f in files]
+        self.file_set = set(self.files)
+        self._suffix: dict[str, str] = {}
+        for f in self.files:
+            parts = f.split("/")
+            for i in range(len(parts)):
+                self._suffix.setdefault("/".join(parts[i:]), f)
+
+    def lookup(self, cand: str) -> str | None:
+        """File whose path is *cand* or ends with ``'/' + cand``.
+
+        Exact matches win (the old code checked ``cand in files``
+        before the suffix loop); otherwise the first file in list
+        order with that suffix.
+        """
+        if cand in self.file_set:
+            return cand
+        return self._suffix.get(cand)
+
+    def lookup_exact(self, cand: str) -> str | None:
+        """File whose path is exactly *cand*, or None."""
+        return cand if cand in self.file_set else None
+
+
+def resolve_local_import(importer_file: str, imp, table,
+                         files: list[str], resolver: ImportResolver | None = None,
+                         ) -> str | None:
+    """Resolve a local import to the relative file it points at, or None.
+
+    Same resolution as before, via *resolver* (built from *files*
+    when not given): relative imports resolve against the importer's
+    directory (exact matches only); absolute imports of a stdlib top
+    level resolve exactly or not at all; other absolute imports
+    resolve exactly or by suffix (the project may live under a
+    wrapper directory, so the files are ``sample-python/db.py``
+    while the import says ``db``).
+    """
+    if resolver is None:
+        resolver = ImportResolver(files)
+    level = getattr(imp, "level", 0) or 0
+    if level > 0 or imp.module.startswith("."):
+        # Relative import: resolve against the importer's directory.
+        # The collector stores the module without leading dots and the
+        # level separately (``from ..x import y`` has level 2).
+        base = Path(importer_file).parent
+        if imp.module.startswith("."):
+            level = len(imp.module) - len(imp.module.lstrip("."))
+        for _ in range(level - 1):
+            base = base.parent
+        rest = imp.module.lstrip(".")
+        if rest:
+            stems = [rest.replace(".", "/")]
+        else:
+            # ``from . import submodule``: the submodule is the imported
+            # name itself, not the package __init__.
+            stems = list(getattr(imp, "source_names", []) or [])
+            stems.append("")  # fall back to the package __init__
+        for stem in stems:
+            candidates = (
+                [f"{stem}.py", f"{stem}/__init__.py"] if stem
+                else ["__init__.py"]
+            )
+            for cand in candidates:
+                target = (base / cand).as_posix()
+                if resolver.lookup_exact(target) is not None:
+                    return target
+        return None
+    top = imp.module.split(".")[0]
+    stem = imp.module.replace(".", "/")
+    if top in _STDLIB_TOP_LEVELS:
+        # An absolute import of a stdlib module is stdlib, not local:
+        # ``from types import TracebackType`` inside a package is an
+        # absolute import, and a file at src/click/types.py is never
+        # importable as bare ``types`` — only a top-level module of
+        # that name at the project root would shadow stdlib on
+        # sys.path, and that is the only case resolved here.
+        for cand in (f"{stem}.py", f"{stem}/__init__.py"):
+            if resolver.lookup_exact(cand) is not None:
+                return cand
+        return None
+    for cand in (f"{stem}.py", f"{stem}/__init__.py"):
+        found = resolver.lookup(cand)
+        if found is not None:
+            return found
+    return None
+
+
+def js_local_target(importer_file: str, module: str,
+                    files: list[str]) -> str | None:
+    """Resolve a JS/TS relative import to the file it points at, or None."""
+    if not module.startswith("."):
+        return None
+    base = Path(importer_file).parent
+    stem = (base / module).as_posix()
+    file_set = set(files)
+    for cand in (
+        stem,  # module already has an extension, e.g. './utils.js'
+        f"{stem}.js", f"{stem}.jsx", f"{stem}.ts", f"{stem}.tsx",
+        f"{stem}/index.js", f"{stem}/index.ts",
+        f"{stem}.d.ts",
+    ):
+        if cand in file_set:
+            return cand
+    return None
+
+
+def resolved_local_target(file: str, imp, table,
+                          resolver: ImportResolver | None = None,
+                          files: list[str] | None = None) -> str | None:
+    """Resolve one import to the project file it points at, or None."""
+    if _is_python_file(file):
+        if not imp.is_local:
+            return None
+        return resolve_local_import(
+            file, imp, table,
+            files if files is not None else table.files,
+            resolver=resolver)
+    if _is_js_file(file):
+        return js_local_target(
+            file, imp.module, files if files is not None else table.files)
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -488,6 +846,8 @@ class _PythonCollector(ast.NodeVisitor):
                     for elt in node.value.elts:
                         if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
                             self.table.dunder_all.add(elt.value)
+                            self.table.dunder_all_by_file.setdefault(
+                                self.file, set()).add(elt.value)
         for target in node.targets:
             for name in _target_names(target):
                 self._define(name)
@@ -549,6 +909,8 @@ class _PythonCollector(ast.NodeVisitor):
         # targets are bindings, not uses, and are not recorded.
         if isinstance(node.ctx, ast.Load):
             self.table.name_uses.add(node.id)
+            self.table.name_uses_by_file.setdefault(
+                self.file, set()).add(node.id)
 
     def visit_Call(self, node: ast.Call):
         self._record_call(node)
@@ -572,6 +934,8 @@ class _PythonCollector(ast.NodeVisitor):
         # (e.g. ``termui.hidden_prompt_func`` reads that function).
         if isinstance(node.ctx, ast.Load):
             self.table.name_uses.add(node.attr)
+            self.table.name_uses_by_file.setdefault(
+                self.file, set()).add(node.attr)
         if (
             isinstance(node.value, ast.Name)
             and node.value.id == "config"
@@ -590,6 +954,25 @@ class _PythonCollector(ast.NodeVisitor):
         self.table.variables[self.file] = self._defined
 
 
+def _collect_python_tree(table: SymbolTable, file: str, tree: ast.Module,
+                         profiler=None):
+    """Collect symbols from an already-parsed Python tree.
+
+    The ``ast_processing`` bucket (the collector walk) is timed here;
+    the ``ast.parse`` itself is timed by whoever parsed — either
+    :func:`_collect_python` below or the shared scan context
+    (:mod:`codescope.scan_context`, Phase 5), so it is never counted
+    twice.
+    """
+    t0 = time.monotonic()
+    collector = _PythonCollector(table, file)
+    collector.visit(tree)
+    collector.finish()
+    if profiler is not None:
+        profiler.add("ast_processing", (time.monotonic() - t0) * 1000.0,
+                     files=1)
+
+
 def _collect_python(table: SymbolTable, file: str, text: str, profiler=None):
     # Profiler buckets (no-op when profiler is None): "python_parsing"
     # is the ast.parse call itself, "ast_processing" is the collector
@@ -601,13 +984,7 @@ def _collect_python(table: SymbolTable, file: str, text: str, profiler=None):
                      files=1, n_bytes=len(text.encode("utf-8", errors="replace")))
     if tree is None:
         return
-    t0 = time.monotonic()
-    collector = _PythonCollector(table, file)
-    collector.visit(tree)
-    collector.finish()
-    if profiler is not None:
-        profiler.add("ast_processing", (time.monotonic() - t0) * 1000.0,
-                     files=1)
+    _collect_python_tree(table, file, tree, profiler=profiler)
 
 
 # ---------------------------------------------------------------------------
@@ -729,9 +1106,9 @@ def _collect_js_regex(table: SymbolTable, file: str, text: str,
     for match in re.finditer(r"\b(?:const|let|var)\s*\[([^\]]*)\]", text):
         defined.update(_regex_destructure_names(match.group(1)))
     for match in re.finditer(r"\bexport\s+(?:default\s+)?function\s+([A-Za-z_$][\w$]*)", text):
-        table.exported_functions.add(match.group(1))
+        _note_exported(table, file, match.group(1))
     for match in re.finditer(r"\bexport\s+(?:const|let|var|function|class)\s+([A-Za-z_$][\w$]*)", text):
-        table.exported_functions.add(match.group(1))
+        _note_exported(table, file, match.group(1))
     # Calls: name(  — skip keywords, definitions and method calls handled below.
     # A name preceded (ignoring whitespace) by "." is a method call
     # (obj.name(): the attribute regex below records it); recording it
@@ -755,7 +1132,7 @@ def _collect_js_regex(table: SymbolTable, file: str, text: str,
             CallSite(name=name, file=file, line=line, col=col,
                      arg_count=None, is_attribute=False)
         )
-        table.name_uses.add(name)
+        _note_name_use(table, file, name)
     # Attribute calls obj.name( — record the attribute name.
     for match in re.finditer(r"\.\s*([A-Za-z_$][\w$]*)\s*\(", text):
         name = match.group(1)
@@ -764,7 +1141,7 @@ def _collect_js_regex(table: SymbolTable, file: str, text: str,
             CallSite(name=name, file=file, line=line, col=0,
                      arg_count=None, is_attribute=True)
         )
-        table.name_uses.add(name)
+        _note_name_use(table, file, name)
     _collect_js_imports_and_strings(table, file, text)
     for imp in table.imports.get(file, []):
         defined.update(imp.names)
@@ -995,14 +1372,23 @@ def _record_js_import(table: SymbolTable, file: str, module: str, line: int,
 
 
 def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str,
-                            profiler=None):
-    """JS/TS collection using the Tree-sitter tree."""
-    t0 = time.monotonic()
-    tree, _error = parser_mod.parse_js(file, text)
-    if profiler is not None:
-        profiler.add("tree_sitter_parsing",
-                     (time.monotonic() - t0) * 1000.0, files=1,
-                     n_bytes=len(text.encode("utf-8", errors="replace")))
+                            profiler=None, tree=None):
+    """JS/TS collection using the Tree-sitter tree.
+
+    With *tree* given (the shared scan context, Phase 5) the stored
+    tree is used and nothing is re-parsed; otherwise the file is
+    parsed here and the ``tree_sitter_parsing`` bucket is timed.
+    When there is no tree at all (Tree-sitter unavailable, or the
+    file failed to parse) the regex fallback runs instead, exactly
+    as before.
+    """
+    if tree is None:
+        t0 = time.monotonic()
+        tree, _error = parser_mod.parse_js(file, text)
+        if profiler is not None:
+            profiler.add("tree_sitter_parsing",
+                         (time.monotonic() - t0) * 1000.0, files=1,
+                         n_bytes=len(text.encode("utf-8", errors="replace")))
     if tree is None:
         _collect_js_regex(table, file, text, profiler=profiler)
         table.js_fallback_files.append(file)
@@ -1165,18 +1551,18 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str,
             # a binding, not a use — recording it would make every
             # function look used and R5 would never fire.
             if parent_type not in _JS_DEF_PARENT_TYPES:
-                table.name_uses.add(node_text(node))
+                _note_name_use(table, file, node_text(node))
         elif ntype == "shorthand_property_identifier":
             # `{detect}` in an object literal reads `detect`; in a
             # destructuring pattern (`const {detect} = x`) it binds
             # it instead, which is not a use.
             if parent_type == "object":
-                table.name_uses.add(node_text(node))
+                _note_name_use(table, file, node_text(node))
         elif ntype == "property_identifier":
             # `obj.prop` reads `prop`; an object-literal key or a
             # method-definition name does not.
             if parent_type == "member_expression":
-                table.name_uses.add(node_text(node))
+                _note_name_use(table, file, node_text(node))
         elif ntype == "import_statement":
             src = node.child_by_field_name("source")
             if src is not None:
@@ -1188,7 +1574,7 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str,
         elif ntype == "export_statement":
             text_of = node_text(node)
             for m in re.finditer(r"function\s+([A-Za-z_$][\w$]*)", text_of):
-                table.exported_functions.add(m.group(1))
+                _note_exported(table, file, m.group(1))
         elif ntype == "string":
             raw = node_text(node).strip("\"'`")
             _scan_string_for_sql_and_api(
@@ -1370,22 +1756,39 @@ def _ts_params(func_node, text_bytes: bytes) -> tuple[list[str], int, bool, int]
 # ---------------------------------------------------------------------------
 
 
-def _collect_config_and_tables(table: SymbolTable, root: Path, files: list[str]):
+def _collect_config_and_tables(table: SymbolTable, root: Path, files: list[str],
+                               texts: dict[str, str | None] | None = None):
+    """Collect config keys (config.json) and DB tables (*.sql).
+
+    With *texts* given (the shared scan context, Phase 5) the texts
+    come from the context instead of being re-read from disk;
+    otherwise each file is read here, as before.
+    """
+    def _text(rel: str) -> str | None:
+        if texts is not None:
+            return texts.get(rel)
+        try:
+            return (root / rel).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+
     for rel in files:
         if Path(rel).name == "config.json":
             table.has_config = True
+            text = _text(rel)
+            if text is None:
+                continue
             try:
-                data = json.loads((root / rel).read_text(encoding="utf-8"))
-            except (ValueError, OSError):
+                data = json.loads(text)
+            except ValueError:
                 continue
             if isinstance(data, dict):
                 table.config_keys.update(str(k) for k in data.keys())
     for rel in files:
         if Path(rel).suffix.lower() == ".sql":
             table.has_schema = True
-            try:
-                text = (root / rel).read_text(encoding="utf-8", errors="replace")
-            except OSError:
+            text = _text(rel)
+            if text is None:
                 continue
             for match in _CREATE_TABLE_RE.finditer(text):
                 table.db_tables.add(match.group(2))
@@ -1403,7 +1806,8 @@ def _read_text(root: Path, rel: str) -> str | None:
         return None
 
 
-def build(root: str | Path, files, all_files=None, profiler=None) -> SymbolTable:
+def build(root: str | Path, files, all_files=None, profiler=None,
+          context=None) -> SymbolTable:
     """Build the whole-project symbol table for *files* under *root*.
 
     *files* are paths relative to *root* (as returned by
@@ -1417,6 +1821,11 @@ def build(root: str | Path, files, all_files=None, profiler=None) -> SymbolTable
     ``tree_sitter_parsing`` and ``ast_processing`` buckets, plus a
     ``config_tables`` bucket for the config/SQL pass. Passing no
     profiler changes nothing about the table.
+    *context* (optional :class:`codescope.scan_context.ScanContext`,
+    Phase 5) is the shared single-pass parse context: when given,
+    each file's text and parse tree come from the context — the file
+    is NOT re-read and NOT re-parsed here. Without it, every file is
+    read and parsed here, exactly as before.
     """
     root = Path(root)
     rel_files = [Path(f).as_posix() for f in files]
@@ -1438,6 +1847,31 @@ def build(root: str | Path, files, all_files=None, profiler=None) -> SymbolTable
     }
 
     for rel in rel_files:
+        if context is not None:
+            text = context.text(rel)
+            if text is None:
+                table.variables.setdefault(rel, set())
+                continue
+            suffix = Path(rel).suffix.lower()
+            if suffix == ".py":
+                tree = context.tree(rel)
+                if tree is not None:
+                    _collect_python_tree(table, rel, tree, profiler=profiler)
+            elif suffix in {".js", ".jsx", ".ts", ".tsx"}:
+                if parser_mod.tree_sitter_available():
+                    tree = context.tree(rel)
+                    if tree is not None:
+                        _collect_js_tree_sitter(
+                            table, rel, text, profiler=profiler, tree=tree)
+                    else:
+                        # Parse failed (or Tree-sitter gave no tree):
+                        # the regex fallback, as before.
+                        _collect_js_regex(table, rel, text, profiler=profiler)
+                        table.js_fallback_files.append(rel)
+                else:
+                    _collect_js_regex(table, rel, text, profiler=profiler)
+                    table.js_fallback_files.append(rel)
+            continue
         t0 = time.monotonic()
         text = _read_text(root, rel)
         if profiler is not None:
@@ -1463,10 +1897,18 @@ def build(root: str | Path, files, all_files=None, profiler=None) -> SymbolTable
             pass  # handled by _collect_config_and_tables
 
     if profiler is None:
-        _collect_config_and_tables(table, root, rel_files)
+        _collect_config_and_tables(
+            table, root, rel_files,
+            texts={rel: context.text(rel) for rel in rel_files
+                   if Path(rel).suffix.lower() in {".json", ".sql"}}
+            if context is not None else None)
     else:
         t0 = time.monotonic()
-        _collect_config_and_tables(table, root, rel_files)
+        _collect_config_and_tables(
+            table, root, rel_files,
+            texts={rel: context.text(rel) for rel in rel_files
+                   if Path(rel).suffix.lower() in {".json", ".sql"}}
+            if context is not None else None)
         profiler.add("config_tables", (time.monotonic() - t0) * 1000.0,
                      files=len(rel_files))
 
@@ -1485,6 +1927,10 @@ def build(root: str | Path, files, all_files=None, profiler=None) -> SymbolTable
                 imp.is_local = _is_local_module(
                     imp.module, local_stems, local_packages
                 )
+    # Derived sets + reverse indexes (Phase 6): the collectors fill
+    # the per-file maps; this rebuilds the global unions and the
+    # reverse-dependency indexes from them.
+    table.rebuild_derived()
     return table
 
 
@@ -1496,5 +1942,9 @@ __all__ = [
     "SqlUse",
     "ApiUse",
     "SymbolTable",
+    "ImportResolver",
+    "resolve_local_import",
+    "js_local_target",
+    "resolved_local_target",
     "build",
 ]

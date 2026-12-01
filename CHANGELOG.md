@@ -3,6 +3,124 @@
 History of the build, the test rounds, and the fixes. The README describes
 the project as it is now; this file records how it got there.
 
+## 2026-12-01 — Speed programme Phases 3, 5, 6 (in-scan) + hot fixes R3/R4/B4/F1
+
+Single-pass discovery, parse-once with a shared scan context, the
+symbol table built from that context with reverse indexes, and the
+four hot fixes. No scan behaviour changed except the one accuracy
+bug this phase fixed (see below): sample counts are still 13 / 8 /
+59 and the full suite is green (196 tests, 182 + 14 new in
+`tests/test_speed.py`).
+
+- **Phase 3 — discovery** (`codescope/input.py`).
+  `discover_project` replaces the old three-walk discovery with one
+  iterative `os.scandir` traversal: excluded directories are pruned
+  before descending, relative paths are built as strings, symlinks
+  are resolved never followed blindly (directory links never
+  descended into, outside links skipped, inside file links treated
+  as the file). It returns the rule-run list, the vendored-included
+  list, the total file count, the manifests, the skipped files with
+  their exact exclusion reason, and per-file guard classifications
+  (binary / generated / minified / UTF-8, from an 8 KiB head read).
+  Guards classify only — nothing is excluded by size or by being
+  vendored/generated/minified, and the ZIP `MAX_FILES=5000` cap is
+  unchanged. `discover_files` keeps its signature and delegates.
+- **Phase 5 — parse once** (`codescope/scan_context.py`, new).
+  `build_scan_context` reads, fingerprints (SHA-256) and parses
+  every file exactly once (Python `ast` / Tree-sitter JS-TS) and the
+  scanner passes the context to the symbol table and the rules
+  (SYNTAX and the B-rules read the stored trees), then drops the
+  trees and texts after the rules — fingerprints survive for the
+  cache phase. Python files were parsed 3 times before. Full ASTs
+  are never serialised into SQLite and never retained past the
+  rules. (A measurement bug in the first run recorded the whole
+  context build as the `fingerprinting` stage, 3.30 s on big; fixed
+  to hash-only time, 0.01 s — see DESIGN.md.)
+- **Phase 6 (in-scan parts)** (`codescope/symbol_table.py`).
+  The table builds from the shared context (no re-read / re-parse)
+  and carries the reverse indexes the cache phase needs:
+  `reverse_imports` (target file -> importer files) and
+  `name_callers` (function name -> files calling it), plus the
+  per-file maps the global sets are unions of. `file_record(rel)`
+  is the compact JSON-serialisable per-file record (functions /
+  imports / calls / variables / name uses / exports / `__all__` /
+  config / SQL / API uses — shape documented in DESIGN.md);
+  `load_file_record` merges one back, `purge_file` drops a deleted
+  / renamed file, `rebuild_derived` rebuilds every derived set and
+  index. Import resolution moved here from rules.py
+  (`ImportResolver`: one exact + suffix index per file list,
+  O(1) lookups, same semantics).
+- **Hot fix 1 — R3** (`codescope/rules.py`). The quadratic pair
+  loop is a union-find over direct-import pairs + shared-importer
+  groups, from an inverted importer index. Same findings, seconds
+  not hours: big 1,451.0 s -> 0.91 s (6,198 findings, identical);
+  huge projected 51,436 s (14.3 h) -> measured 11.00 s (20,898
+  findings).
+- **Hot fix 2 — R4 + rule isolation.** R4 is an iterative DFS
+  (explicit stack) with the same cycle normalisation and one
+  finding per distinct cycle. And each rule now runs in its own
+  guard in `run_all`: a raising rule is recorded in `rule_errors`,
+  its stage marked `error`, and the scan continues — the audit's
+  accuracy bug is fixed. Before this phase R4's `RecursionError`
+  discarded EVERY own-rule finding on big, so the 29,349 baseline
+  findings are F1 + tools only. After the fix the own-rule findings
+  survive: big gains 13,415 (R3 6,198 + R4 130 + R5 2,300 + B4
+  4,787); huge gains 21,098 (R3 20,898 + R4 200 — R5 3,000 and B4
+  16,019 were already in the huge per-stage baseline). Totals rise
+  on purpose: big 29,349 -> 42,764; huge 108,444 -> 129,542.
+- **Hot fix 3 — B4.** Precomputed module-stem suffix sets and a
+  `find_spec` cached per top module. Same finding set: big 9.1 s
+  -> 0.08 s (4,787 findings); huge 97.72 s -> 0.34 s (16,019
+  findings).
+- **Hot fix 4 — dependency checks** (`codescope/future.py`).
+  `scan_usage` reads each file once and matches ALL dependencies
+  in that pass (was one re-read per dependency): big 13.79 s ->
+  0.87 s (3,031 distinct files, was 318,255 touches); huge
+  43.61 s -> 4.70 s (10,101 distinct files, was 1,060,605
+  touches). Registry lookups run in parallel (8 workers,
+  per-ecosystem caps of 4, overall stage budget 180 s); a registry
+  being offline never blocks a scan — incomplete checks are
+  reported as a warning (seen live: `celery-beat` 404s on PyPI, 1
+  of 105 deps reported incomplete, scan completes). F1 counts
+  unchanged: 74 on big and huge. Note: per-lookup latency was
+  worse on the day of measurement (PyPI accumulated 129–190 s vs
+  51 s sequential baseline) — network-bound, not code; the parallel
+  wall time still beats the old sequential total (dependencies
+  ~95 s -> ~40 s wall on big, 121.6 s -> ~43 s on huge).
+- **Measured results (this VM).** synth-big (3,033 files):
+  **1,626.3 s -> 127.2 s** (first run 112.5 s; the spread is
+  registry network variance, findings identical), 29,349 ->
+  42,764 findings, peak RSS 335 -> 560 MiB. synth-huge (10,101
+  files): **389.7 s excluding R3 (51,436 s projected with it) ->
+  242.9 s including R3**, 108,444 -> 129,542 findings, peak RSS
+  460 -> 2,610 MiB. Perf reports:
+  `~/workspace/repro/perf/synth-big-v2/perf-scan-1.json` and
+  `~/workspace/repro/perf/synth-huge-v2/perf-scan-1.json`.
+  The tools stage is unchanged and is now the floor (Semgrep
+  ~68 s big / ~141 s huge wall).
+- **Still slow / unfinished, honestly.** Peak RSS rose sharply
+  (560 MiB big, 2,610 MiB huge) for two reasons: the parse context
+  holds every AST + text until after the rules (~600 MiB at 10k
+  files), and R3's finding messages total 1.74 GB on huge — each
+  R3 finding lists every file involved in that name (longest single
+  message 170 KB). That message format is the old logic, unchanged
+  by this phase; trimming it is the next scaling limit, not this
+  phase's job. The registry stage is network-bound (see above).
+  No persistent cache yet — that is the next worker's phase 4.
+- **Tests.** 14 new in `tests/test_speed.py`: R3 repeated-name
+  (400 files, 399 findings, 0.03 s vs 6.19 s old) + shared-importer
+  / wrapper cases; R4 deep chain (1,200 files, no RecursionError)
+  + deep cycle (exactly 1 finding) + rule-isolation (a crashing
+  rule keeps the other rules' findings); B4 `find_spec` cached per
+  top module + suffix imports; future single-pass usage incl. the
+  prefix-name case + parallel lookups with budget + incomplete
+  registry warnings; discovery single-pass with exact skip reasons;
+  parse-once counts across table + rules; symbol-record JSON
+  round-trip + purge with reverse-index updates.
+- Design: DESIGN.md "Single-pass discovery", "Single-pass parsing
+  and the shared scan context", "Symbol table — one pass, reverse
+  indexes, compact records".
+
 ## 2026-12-01 — Speed programme Phase 1+2: audit + profiler (no behaviour change)
 
 Audit (`~/workspace/repro/AUDIT.md`) and a real-time profiler

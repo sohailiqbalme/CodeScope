@@ -42,6 +42,11 @@ DEPRECATED_PACKAGES = {
 
 TOOL_TIMEOUT = 300
 NETWORK_TIMEOUT = 10
+# Overall wall-clock budget for the parallel registry-lookup stage of
+# the dependency checks (future.py): lookups not started by the
+# deadline are skipped and reported incomplete, never blocking the
+# scan. Per-lookup timeouts (NETWORK_TIMEOUT / npm 15 s) still apply.
+REGISTRY_STAGE_BUDGET_SECONDS = 180
 MAX_ZIP_MB = 200
 MAX_FILES = 5000
 

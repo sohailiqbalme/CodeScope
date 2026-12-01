@@ -34,6 +34,12 @@ from typing import TYPE_CHECKING
 from .config import BANNED_FUNCTIONS, DEPRECATED_PACKAGES
 from .models import Finding, dedup_findings
 from .parser import parse_js, parse_python
+from .symbol_table import (
+    ImportResolver,
+    js_local_target as _js_local_target,
+    resolve_local_import as _resolve_local_import,
+    resolved_local_target as _resolved_local_target,
+)
 
 if TYPE_CHECKING:
     from .symbol_table import SymbolTable
@@ -49,11 +55,9 @@ _PYTHON_BUILTINS = set(dir(builtins)) | {
     "self", "cls", "print",
 }
 
-# Top-level modules of the Python standard library. An absolute import
-# of one of them (``from types import TracebackType``) is stdlib, never
-# a project file of the same name — the resolver must not map it to a
-# file such as src/click/types.py (see _resolve_local_import).
-_STDLIB_TOP_LEVELS = frozenset(getattr(sys, "stdlib_module_names", ()))
+# Top-level modules of the Python standard library live with the
+# resolver now (symbol_table._STDLIB_TOP_LEVELS) — the import
+# resolver must not map a stdlib import to a same-named project file.
 
 # Module-level names the Python import system sets in every module —
 # they are defined by the runtime, not by code in the file, so B1
@@ -202,17 +206,24 @@ def _is_js(rel: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def rule_syntax(root: Path, files: list[str]) -> list[Finding]:
-    """SYNTAX: one Critical finding per file that fails to parse."""
+def rule_syntax(root: Path, files: list[str], context=None) -> list[Finding]:
+    """SYNTAX: one Critical finding per file that fails to parse.
+
+    With *context* (the shared scan context, Phase 5) the stored
+    parse error is used — the file is NOT re-read or re-parsed.
+    """
     findings: list[Finding] = []
     for rel in files:
         if not (_is_python(rel) or _is_js(rel)):
             continue
-        text = _read_text(root, rel)
-        if _is_python(rel):
-            _tree, error = parse_python(rel, text)
+        if context is not None:
+            error = context.error(rel)
         else:
-            _tree, error = parse_js(rel, text)
+            text = _read_text(root, rel)
+            if _is_python(rel):
+                _tree, error = parse_python(rel, text)
+            else:
+                _tree, error = parse_js(rel, text)
         if error is None:
             continue
         # A missing Tree-sitter install is a tooling gap, not a syntax error.
@@ -321,7 +332,9 @@ def _arity_text(funcdef) -> str:
     return f"{funcdef.min_args}-{_max_args(funcdef)}"
 
 
-def rule_r2_wrong_arg_count(table: SymbolTable) -> list[Finding]:
+def rule_r2_wrong_arg_count(table: SymbolTable,
+                            resolver: ImportResolver | None = None,
+                            ) -> list[Finding]:
     """R2: cross-file call with the wrong number of arguments.
 
     Only when the call can actually resolve to the definition it is
@@ -351,7 +364,7 @@ def rule_r2_wrong_arg_count(table: SymbolTable) -> list[Finding]:
     """
     findings: list[Finding] = []
     files = list(table.files)
-    component = _import_components(table, files)
+    component = _import_components(table, files, resolver=resolver)
     for file, sites in table.calls.items():
         for site in sites:
             if site.is_attribute or site.arg_count is None:
@@ -392,26 +405,8 @@ def rule_r2_wrong_arg_count(table: SymbolTable) -> list[Finding]:
     return findings
 
 
-def _js_local_target(importer_file: str, module: str,
-                     files: list[str]) -> str | None:
-    """Resolve a JS/TS relative import to the file it points at, or None."""
-    if not module.startswith("."):
-        return None
-    base = Path(importer_file).parent
-    stem = (base / module).as_posix()
-    file_set = set(files)
-    for cand in (
-        stem,  # module already has an extension, e.g. './utils.js'
-        f"{stem}.js", f"{stem}.jsx", f"{stem}.ts", f"{stem}.tsx",
-        f"{stem}/index.js", f"{stem}/index.ts",
-        f"{stem}.d.ts",
-    ):
-        if cand in file_set:
-            return cand
-    return None
-
-
-def _import_components(table: SymbolTable, files: list[str]) -> dict[str, int]:
+def _import_components(table: SymbolTable, files: list[str],
+                       resolver: ImportResolver | None = None) -> dict[str, int]:
     """Connected components of the project's local-import graph.
 
     Two files are in the same component when one imports the other
@@ -420,16 +415,13 @@ def _import_components(table: SymbolTable, files: list[str]) -> dict[str, int]:
     in different components, so a name defined in both cannot collide.
     Returns {file: component_id}.
     """
+    if resolver is None:
+        resolver = ImportResolver(files)
     file_set = set(files)
     neighbours: dict[str, set[str]] = {f: set() for f in files}
     for file in files:
         for imp in table.imports.get(file, []):
-            target = None
-            if _is_python(file):
-                if imp.is_local:
-                    target = _resolve_local_import(file, imp, table, files)
-            elif _is_js(file):
-                target = _js_local_target(file, imp.module, files)
+            target = _resolved_local_target(file, imp, table, resolver, files)
             if target is not None and target in file_set and target != file:
                 neighbours[file].add(target)
                 neighbours[target].add(file)
@@ -450,7 +442,9 @@ def _import_components(table: SymbolTable, files: list[str]) -> dict[str, int]:
     return component
 
 
-def rule_r3_duplicate_definition(table: SymbolTable) -> list[Finding]:
+def rule_r3_duplicate_definition(table: SymbolTable,
+                                 resolver: ImportResolver | None = None,
+                                 ) -> list[Finding]:
     """R3: the same top-level function is defined twice where the two
     definitions can actually collide — where one definition can hide
     the other at import time.
@@ -474,12 +468,41 @@ def rule_r3_duplicate_definition(table: SymbolTable) -> list[Finding]:
     ``_get_windows_console_stream`` on Windows and defines a fallback
     elsewhere). The wrapper import may be lazy or guarded; the hiding
     import must be top-level and unguarded.
+
+    Speed (Phase 3): the old code compared every pair of defining
+    files (C(k,2) per repeated name — 4.5M pairs for ``main`` in
+    3,000 files) and scanned ALL importer entries per pair. This
+    version unions the defining files instead: direct-import pairs
+    and shared-importer groups are united in a union-find, and a
+    file is "involved" exactly when its component has ≥2 members —
+    the same set the pair loop produced (a file is involved iff it
+    takes part in at least one counted pair). The shared-importer
+    check is an inverted index — ``{name: {target: {importers}}}``
+    — built once, so a pair check is a group lookup, never a scan.
+    Same logic, same findings; seconds instead of 24 minutes.
     """
     findings: list[Finding] = []
     files = list(table.files)
-    pairs = _direct_import_pairs(table, files)
-    name_targets = _name_import_targets(table, files, unguarded_only=True)
-    wrapper_targets = _name_import_targets(table, files, unguarded_only=False)
+    if resolver is None:
+        resolver = ImportResolver(files)
+    pairs = _direct_import_pairs(table, files, resolver=resolver)
+    name_targets = _name_import_targets(table, files, unguarded_only=True,
+                                        resolver=resolver)
+    wrapper_targets = _name_import_targets(table, files, unguarded_only=False,
+                                           resolver=resolver)
+    # Inverted importer index: {name: {target file: {importer files}}}.
+    importers_by_name: dict[str, dict[str, set[str]]] = {}
+    for importer, per_name in name_targets.items():
+        for name, targets in per_name.items():
+            by_target = importers_by_name.setdefault(name, {})
+            for target in targets:
+                by_target.setdefault(target, set()).add(importer)
+    # Direct-import adjacency, for the union step below.
+    neighbours: dict[str, set[str]] = {}
+    for pair in pairs:
+        file_a, file_b = tuple(pair)
+        neighbours.setdefault(file_a, set()).add(file_b)
+        neighbours.setdefault(file_b, set()).add(file_a)
     for name, defs in sorted(table.functions.items()):
         if name.startswith("__") and name.endswith("__"):
             continue
@@ -492,26 +515,56 @@ def rule_r3_duplicate_definition(table: SymbolTable) -> list[Finding]:
         if len({d.file for d in top_level}) < 2:
             continue
         def_files = sorted({d.file for d in top_level})
-        involved: set[str] = set()
-        for i, file_a in enumerate(def_files):
-            for file_b in def_files[i + 1:]:
-                connected = (
-                    frozenset((file_a, file_b)) in pairs
-                    or _shared_name_importer(
-                        name, file_a, file_b, name_targets)
-                )
-                if not connected:
-                    continue
-                # Wrapper / re-export: one file imports the name from
-                # the other and defines it itself.
-                wraps = (
-                    file_b in wrapper_targets.get(file_a, {}).get(name, set())
-                    or file_a in wrapper_targets.get(file_b, {}).get(name, set())
-                )
-                if wraps:
-                    continue
-                involved.add(file_a)
-                involved.add(file_b)
+        def_set = set(def_files)
+        parent = {f: f for f in def_files}
+
+        def find(x: str) -> str:
+            root = x
+            while parent[root] != root:
+                root = parent[root]
+            while parent[x] != root:
+                parent[x], x = root, parent[x]
+            return root
+
+        def union(a: str, b: str) -> None:
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                parent[rb] = ra
+
+        def wraps(a: str, b: str) -> bool:
+            # Wrapper / re-export: one file imports the name from the
+            # other and defines it itself.
+            return (
+                b in wrapper_targets.get(a, {}).get(name, set())
+                or a in wrapper_targets.get(b, {}).get(name, set())
+            )
+
+        # Direct, top-level local imports between defining files.
+        for file_a in def_files:
+            for file_b in neighbours.get(file_a, ()):
+                if file_b in def_set and file_b > file_a \
+                        and not wraps(file_a, file_b):
+                    union(file_a, file_b)
+        # Shared importers: group the defining files each importer
+        # imports the name from, and union each group (minus wrappers).
+        # A group is the set of targets one importer file imports the
+        # name from — in practice a handful of files (one import
+        # statement names one module), never the C(k,2) pair loop.
+        groups: dict[str, list[str]] = {}
+        for target in def_files:
+            for importer in importers_by_name.get(name, {}).get(target, ()):
+                groups.setdefault(importer, []).append(target)
+        for group in groups.values():
+            if len(group) < 2:
+                continue
+            for i, file_a in enumerate(group):
+                for file_b in group[i + 1:]:
+                    if not wraps(file_a, file_b):
+                        union(file_a, file_b)
+        component_sizes: dict[str, int] = {}
+        for f in def_files:
+            component_sizes[find(f)] = component_sizes.get(find(f), 0) + 1
+        involved = {f for f in def_files if component_sizes[find(f)] >= 2}
         if len(involved) < 2:
             continue
         ordered = sorted(
@@ -531,38 +584,32 @@ def rule_r3_duplicate_definition(table: SymbolTable) -> list[Finding]:
     return findings
 
 
-def _resolved_local_target(file: str, imp, table: SymbolTable,
-                           files: list[str]) -> str | None:
-    """Resolve one import to the project file it points at, or None."""
-    if _is_python(file):
-        if not imp.is_local:
-            return None
-        return _resolve_local_import(file, imp, table, files)
-    if _is_js(file):
-        return _js_local_target(file, imp.module, files)
-    return None
-
-
 def _direct_import_pairs(table: SymbolTable,
-                         files: list[str]) -> set[frozenset]:
+                         files: list[str],
+                         resolver: ImportResolver | None = None,
+                         ) -> set[frozenset]:
     """Pairs of files with a direct, top-level (unguarded) local
     import between them, in either direction. A guarded import
     (``TYPE_CHECKING``, a function body, an ``if`` branch) does not
     bind a name at module scope, so it cannot hide a definition."""
+    if resolver is None:
+        resolver = ImportResolver(files)
     file_set = set(files)
     pairs: set[frozenset] = set()
     for file in files:
         for imp in table.imports.get(file, []):
             if imp.guarded:
                 continue
-            target = _resolved_local_target(file, imp, table, files)
+            target = _resolved_local_target(file, imp, table, resolver, files)
             if target is not None and target in file_set and target != file:
                 pairs.add(frozenset((file, target)))
     return pairs
 
 
 def _name_import_targets(table: SymbolTable, files: list[str],
-                         unguarded_only: bool) -> dict[str, dict[str, set[str]]]:
+                         unguarded_only: bool,
+                         resolver: ImportResolver | None = None,
+                         ) -> dict[str, dict[str, set[str]]]:
     """``{file: {name: {target files}}}`` for imports that bring
     ``name`` into ``file`` from another project file.
 
@@ -573,13 +620,15 @@ def _name_import_targets(table: SymbolTable, files: list[str],
     import counts (the wrapper map — a lazy wrapper import is
     guarded by nature).
     """
+    if resolver is None:
+        resolver = ImportResolver(files)
     file_set = set(files)
     targets: dict[str, dict[str, set[str]]] = {}
     for file in files:
         for imp in table.imports.get(file, []):
             if unguarded_only and imp.guarded:
                 continue
-            target = _resolved_local_target(file, imp, table, files)
+            target = _resolved_local_target(file, imp, table, resolver, files)
             if target is None or target not in file_set or target == file:
                 continue
             names = list(getattr(imp, "source_names", []) or [])
@@ -598,77 +647,9 @@ def _name_import_targets(table: SymbolTable, files: list[str],
     return targets
 
 
-def _shared_name_importer(name: str, file_a: str, file_b: str,
-                          name_targets) -> bool:
-    """True when some file imports ``name`` from both ``file_a`` and
-    ``file_b`` — it gets one definition and silently loses the other."""
-    for targets in name_targets.values():
-        got = targets.get(name, set())
-        if file_a in got and file_b in got:
-            return True
-    return False
-
-
-def _resolve_local_import(importer_file: str, imp, table: SymbolTable,
-                          files: list[str]) -> str | None:
-    """Resolve a local import to the relative file it points at, or None."""
-    level = getattr(imp, "level", 0) or 0
-    if level > 0 or imp.module.startswith("."):
-        # Relative import: resolve against the importer's directory.
-        # The collector stores the module without leading dots and the
-        # level separately (``from ..x import y`` has level 2).
-        base = Path(importer_file).parent
-        if imp.module.startswith("."):
-            level = len(imp.module) - len(imp.module.lstrip("."))
-        for _ in range(level - 1):
-            base = base.parent
-        rest = imp.module.lstrip(".")
-        if rest:
-            stems = [rest.replace(".", "/")]
-        else:
-            # ``from . import submodule``: the submodule is the imported
-            # name itself, not the package __init__.
-            stems = list(getattr(imp, "source_names", []) or [])
-            stems.append("")  # fall back to the package __init__
-        for stem in stems:
-            candidates = (
-                [f"{stem}.py", f"{stem}/__init__.py"] if stem
-                else ["__init__.py"]
-            )
-            for cand in candidates:
-                target = (base / cand).as_posix()
-                if target in files:
-                    return target
-        return None
-    top = imp.module.split(".")[0]
-    stem = imp.module.replace(".", "/")
-    if top in _STDLIB_TOP_LEVELS:
-        # An absolute import of a stdlib module is stdlib, not local:
-        # ``from types import TracebackType`` inside a package is an
-        # absolute import, and a file at src/click/types.py is never
-        # importable as bare ``types`` — only a top-level module of
-        # that name at the project root would shadow stdlib on
-        # sys.path, and that is the only case resolved here.
-        for cand in (f"{stem}.py", f"{stem}/__init__.py"):
-            if cand in files:
-                return cand
-        return None
-    for cand in (f"{stem}.py", f"{stem}/__init__.py"):
-        if cand in files:
-            return cand
-        # Suffix match: the project may live under a wrapper directory
-        # (a ZIP scan extracts to <work>/<project>/, so the files are
-        # 'sample-python/db.py' while the import says 'db'). Without
-        # this, no local import resolves in a zipped project and the
-        # import graph — R2 reachability, R3 components, R4 cycles —
-        # silently sees every file as unconnected.
-        for f in files:
-            if f.endswith(f"/{cand}"):
-                return f
-    return None
-
-
-def rule_r4_circular_import(table: SymbolTable) -> list[Finding]:
+def rule_r4_circular_import(table: SymbolTable,
+                            resolver: ImportResolver | None = None,
+                            ) -> list[Finding]:
     """R4: the import graph has a cycle (Python only).
 
     Only top-level, unguarded imports form the graph. A guarded
@@ -679,49 +660,73 @@ def rule_r4_circular_import(table: SymbolTable) -> list[Finding]:
     ``_types`` / ``types`` cycles all run through TYPE_CHECKING
     imports). One finding per distinct cycle, reported on the first
     file of the cycle at the line of the import that closes the loop.
+
+    Iterative DFS (Phase 3, Hot Fix 2): the old recursive ``visit()``
+    raised RecursionError on any import chain deeper than ~1,000
+    files — and, because the rules ran in one unguarded block, that
+    discarded every own-rule finding in the scan. The explicit stack
+    below visits neighbours in exactly the same order, normalises
+    cycles the same way (rotation to the smallest file), and reports
+    the same file / line per cycle — it just cannot run out of stack.
     """
     files = [f for f in table.files if _is_python(f)]
     file_set = set(files)
+    if resolver is None:
+        resolver = ImportResolver(files)
     graph: dict[str, list[tuple[str, int]]] = {f: [] for f in files}
     for file in files:
         for imp in table.imports.get(file, []):
             if not imp.is_local or imp.guarded:
                 continue
-            target = _resolve_local_import(file, imp, table, files)
+            target = _resolve_local_import(file, imp, table, files,
+                                           resolver=resolver)
             if target is not None and target in file_set and target != file:
                 graph[file].append((target, imp.line))
     findings: list[Finding] = []
     seen_cycles: set[tuple[str, ...]] = set()
-    visiting: list[str] = []
     visited: set[str] = set()
-
-    def visit(node: str):
-        visiting.append(node)
-        for target, line in graph.get(node, []):
-            if target in visiting:
-                idx = visiting.index(target)
-                cycle = tuple(visiting[idx:])
-                # Normalise rotation so the same cycle is found once.
-                start = cycle.index(min(cycle))
-                norm = cycle[start:] + cycle[:start]
-                if norm in seen_cycles:
-                    continue
-                seen_cycles.add(norm)
-                chain = " -> ".join(cycle) + f" -> {target}"
-                findings.append(_finding(
-                    "R4", "error", "High", node, line,
-                    f"Circular import: {chain}.",
-                    fix="Move the shared code into a third module that "
-                        "both files import, instead of importing each other.",
-                ))
-            elif target not in visited:
-                visit(target)
-        visiting.pop()
-        visited.add(node)
-
-    for file in files:
-        if file not in visited:
-            visit(file)
+    for start in files:
+        if start in visited:
+            continue
+        # Explicit stack: each frame is (node, next-neighbour-index).
+        # ``visiting`` is the current DFS path (same order as the
+        # recursive version's list); ``pos`` maps a node on the path
+        # to its index, so the back-edge test is O(1) instead of a
+        # list scan.
+        visiting: list[str] = [start]
+        pos: dict[str, int] = {start: 0}
+        stack: list[list] = [[start, 0]]
+        while stack:
+            frame = stack[-1]
+            node, idx = frame[0], frame[1]
+            neighbours = graph.get(node, [])
+            if idx < len(neighbours):
+                frame[1] = idx + 1
+                target, line = neighbours[idx]
+                if target in pos:
+                    cycle = tuple(visiting[pos[target]:])
+                    # Normalise rotation so the same cycle is found once.
+                    first = cycle.index(min(cycle))
+                    norm = cycle[first:] + cycle[:first]
+                    if norm in seen_cycles:
+                        continue
+                    seen_cycles.add(norm)
+                    chain = " -> ".join(cycle) + f" -> {target}"
+                    findings.append(_finding(
+                        "R4", "error", "High", node, line,
+                        f"Circular import: {chain}.",
+                        fix="Move the shared code into a third module that "
+                            "both files import, instead of importing each other.",
+                    ))
+                elif target not in visited:
+                    visiting.append(target)
+                    pos[target] = len(visiting) - 1
+                    stack.append([target, 0])
+            else:
+                stack.pop()
+                visiting.pop()
+                del pos[node]
+                visited.add(node)
     return findings
 
 
@@ -1302,14 +1307,22 @@ def _assign_target_names(node) -> list[str]:
 
 
 def rule_b1_b2_b3_b5_b6(root: Path, files: list[str],
-                      table: SymbolTable) -> list[Finding]:
-    """B1/B2/B3/B5/B6: single-file checks on each Python file's AST."""
+                      table: SymbolTable, context=None) -> list[Finding]:
+    """B1/B2/B3/B5/B6: single-file checks on each Python file's AST.
+
+    With *context* (the shared scan context, Phase 5) the stored
+    tree is used — the file is NOT re-read or re-parsed (this was
+    the third parse of every Python file).
+    """
     findings: list[Finding] = []
     for rel in files:
         if not _is_python(rel):
             continue
-        text = _read_text(root, rel)
-        tree, _error = parse_python(rel, text)
+        if context is not None:
+            tree = context.tree(rel)
+        else:
+            text = _read_text(root, rel)
+            tree, _error = parse_python(rel, text)
         if tree is None:
             continue  # syntax error already reported as SYNTAX
         checker = _ScopeChecker(rel, table)
@@ -1329,7 +1342,9 @@ def rule_b1_b2_b3_b5_b6(root: Path, files: list[str],
 # ---------------------------------------------------------------------------
 
 
-def rule_b4_missing_import(table: SymbolTable) -> list[Finding]:
+def rule_b4_missing_import(table: SymbolTable,
+                           resolver: ImportResolver | None = None,
+                           ) -> list[Finding]:
     """B4: an imported local file does not exist in the project.
 
     Only unconditional top-level imports are checked. An import is
@@ -1342,6 +1357,13 @@ def rule_b4_missing_import(table: SymbolTable) -> list[Finding]:
     project file by suffix (``complex.cli`` -> ``.../complex/cli.py``)
     are fine. Relative imports are resolved against the importing
     file's folder.
+
+    Speed (Phase 3, Hot Fix 3): the old code scanned every file per
+    import (``any(... for f in file_set)`` — O(imports x files)) and
+    called ``importlib.util.find_spec(top)`` per import, uncached.
+    This version precomputes the set of every suffix of every ``.py``
+    stem once (so the suffix check is a set lookup) and caches
+    ``find_spec`` per top-level module. Same finding set.
     """
     findings: list[Finding] = []
     stdlib = set(getattr(sys, "stdlib_module_names", set()))
@@ -1351,6 +1373,34 @@ def rule_b4_missing_import(table: SymbolTable) -> list[Finding]:
     # rule runs on it. ``all_files`` defaults to ``files``.
     file_set = set(table.all_files) if table.all_files else set(table.files)
     resolve_files = table.all_files or table.files
+    # B4 resolves relative imports against resolve_files (vendored
+    # files included), which is a different list from the rule-run
+    # files a shared resolver is built from — reuse the passed
+    # resolver only when it was built from exactly this list.
+    resolve_posix = [Path(f).as_posix() for f in resolve_files]
+    if resolver is None or set(resolver.files) != set(resolve_posix):
+        resolver = ImportResolver(resolve_posix)
+    # Suffix set of every .py stem: {"cli", "complex/cli", ...} — the
+    # old ``any(f == stem.py or f.endswith('/' + stem.py) ...)`` scan,
+    # as a set lookup (a stem matches iff it is a suffix of some file
+    # stem, which is exactly what the endswith checks tested).
+    module_stems: set[str] = set()
+    for f in file_set:
+        if f.endswith(".py"):
+            stem = f[:-3]
+            parts = stem.split("/")
+            for i in range(len(parts)):
+                module_stems.add("/".join(parts[i:]))
+    spec_cache: dict[str, bool] = {}
+
+    def _spec_exists(top: str) -> bool:
+        if top not in spec_cache:
+            try:
+                spec_cache[top] = importlib.util.find_spec(top) is not None
+            except Exception:
+                spec_cache[top] = False
+        return spec_cache[top]
+
     for file, imports in table.imports.items():
         if not _is_python(file):
             continue
@@ -1378,7 +1428,9 @@ def rule_b4_missing_import(table: SymbolTable) -> list[Finding]:
                 # they resolve, so they must be checked before the
                 # is_local skip below (otherwise a bad relative import
                 # could never be flagged).
-                target = _resolve_local_import(file, imp, table, resolve_files)
+                target = _resolve_local_import(file, imp, table,
+                                               resolve_files,
+                                               resolver=resolver)
                 if target is None:
                     findings.append(_finding(
                         "B4", "error", "High", file, imp.line,
@@ -1399,19 +1451,9 @@ def rule_b4_missing_import(table: SymbolTable) -> list[Finding]:
             # 'complex.cli' -> 'examples/complex/complex/cli.py',
             # 'testserver.server' -> 'tests/testserver/server.py'.
             stem = imp.module.replace(".", "/")
-            if any(
-                f == f"{stem}.py"
-                or f.endswith(f"/{stem}.py")
-                or f == f"{stem}/__init__.py"
-                or f.endswith(f"/{stem}/__init__.py")
-                for f in file_set
-            ):
+            if stem in module_stems or f"{stem}/__init__" in module_stems:
                 continue
-            try:
-                found = importlib.util.find_spec(top) is not None
-            except Exception:
-                found = False
-            if not found:
+            if not _spec_exists(top):
                 findings.append(_finding(
                     "B4", "error", "High", file, imp.line,
                     f"Module '{imp.module}' is imported here but no such "
@@ -1428,7 +1470,7 @@ def rule_b4_missing_import(table: SymbolTable) -> list[Finding]:
 
 
 def run_all(root: str | Path, files, table: SymbolTable,
-            profiler=None) -> list[Finding]:
+            profiler=None, context=None, rule_errors=None) -> list[Finding]:
     """Run every own rule (R1-R10, B1-B6, SYNTAX) and return the findings.
 
     *root* is the project root, *files* are paths relative to it (as
@@ -1441,24 +1483,55 @@ def run_all(root: str | Path, files, table: SymbolTable,
     ``rule_r10``, ``rule_b1_b2_b3_b5_b6``, ``rule_b4``) plus a
     ``rules_dedup_sort`` stage, each with its finding count. Passing
     no profiler changes nothing about the findings.
+
+    *context* (optional :class:`codescope.scan_context.ScanContext`,
+    Phase 5) is the shared single-pass parse context: SYNTAX and
+    the B-rules run on its stored trees instead of re-reading and
+    re-parsing every file.
+
+    Rule isolation (Phase 3, Hot Fix 2): every rule runs in its own
+    guard. A rule that raises (the old R4 RecursionError used to
+    discard EVERY own-rule finding) records its failure — in
+    *rule_errors* (a list the caller passes, appended with
+    ``(stage_name, exception)``) and, when a profiler is given, as
+    an ``error`` status on that rule's stage — and the scan
+    continues with the other rules' findings.
     """
     root = Path(root)
     rel_files = [Path(f).as_posix() for f in files]
     findings: list[Finding] = []
+    if rule_errors is None:
+        rule_errors = []
+    resolver = ImportResolver(rel_files)
 
     def _timed(name, fn):
         if profiler is None:
-            return fn()
+            try:
+                return fn()
+            except Exception as exc:
+                rule_errors.append((name, exc))
+                return []
         with profiler.stage(name) as st:
-            out = fn()
+            try:
+                out = fn()
+            except Exception as exc:
+                st.status = "error"
+                st.meta["error"] = f"{type(exc).__name__}: {exc}"
+                rule_errors.append((name, exc))
+                return []
             st.findings = len(out)
             return out
 
-    findings.extend(_timed("rule_syntax", lambda: rule_syntax(root, rel_files)))
+    findings.extend(_timed(
+        "rule_syntax", lambda: rule_syntax(root, rel_files, context=context)))
     findings.extend(_timed("rule_r1", lambda: rule_r1_undefined_function(table)))
-    findings.extend(_timed("rule_r2", lambda: rule_r2_wrong_arg_count(table)))
-    findings.extend(_timed("rule_r3", lambda: rule_r3_duplicate_definition(table)))
-    findings.extend(_timed("rule_r4", lambda: rule_r4_circular_import(table)))
+    findings.extend(_timed(
+        "rule_r2", lambda: rule_r2_wrong_arg_count(table, resolver=resolver)))
+    findings.extend(_timed(
+        "rule_r3",
+        lambda: rule_r3_duplicate_definition(table, resolver=resolver)))
+    findings.extend(_timed(
+        "rule_r4", lambda: rule_r4_circular_import(table, resolver=resolver)))
     findings.extend(_timed("rule_r5", lambda: rule_r5_dead_function(table)))
     findings.extend(_timed("rule_r6", lambda: rule_r6_banned_function(table)))
     findings.extend(_timed("rule_r7", lambda: rule_r7_missing_config_key(table)))
@@ -1467,8 +1540,9 @@ def run_all(root: str | Path, files, table: SymbolTable,
     findings.extend(_timed("rule_r10", lambda: rule_r10_old_api_version(table)))
     findings.extend(_timed(
         "rule_b1_b2_b3_b5_b6",
-        lambda: rule_b1_b2_b3_b5_b6(root, rel_files, table)))
-    findings.extend(_timed("rule_b4", lambda: rule_b4_missing_import(table)))
+        lambda: rule_b1_b2_b3_b5_b6(root, rel_files, table, context=context)))
+    findings.extend(_timed(
+        "rule_b4", lambda: rule_b4_missing_import(table, resolver=resolver)))
     if profiler is None:
         findings = dedup_findings(findings)
         findings.sort(key=lambda f: (f.file, f.line, f.rule_id))
