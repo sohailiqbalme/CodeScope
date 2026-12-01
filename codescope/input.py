@@ -108,6 +108,38 @@ def _extract_zip(zip_path: Path, work: Path) -> Path:
                         shutil.copyfileobj(src, dst)
     except zipfile.BadZipFile as exc:
         raise ValueError(f"Not a valid ZIP file: {zip_path}") from exc
+    return _strip_single_top_level_dir(work)
+
+
+def _strip_single_top_level_dir(work: Path) -> Path:
+    """If *work* holds exactly one directory and nothing else, move
+    that directory's contents up into *work* and return *work*.
+
+    GitHub's "Download ZIP" (and most zipped projects) wraps the
+    project in one top-level folder, while a GitHub clone puts the
+    files at the root. Without this, the same project scanned from
+    the two inputs got different relative paths in its findings
+    (``sample-deps/app.py`` vs ``app.py``) AND different tool
+    results: Ruff's isort first-party detection is root-relative,
+    so ``from clean import ...`` counted as first-party (correctly
+    sorted, no I001) in the flat layout and third-party (unsorted,
+    I001) in the nested one. Stripping the single wrapper makes a
+    ZIP scan behave exactly like a clone. A zip with files at the
+    root, or with several top-level entries, is left untouched.
+    """
+    try:
+        children = [p for p in work.iterdir() if p.name != "__MACOSX"]
+    except OSError:
+        return work
+    if len(children) != 1 or not children[0].is_dir():
+        return work
+    top = children[0]
+    for child in sorted(top.iterdir()):
+        shutil.move(str(child), str(work / child.name))
+    try:
+        top.rmdir()
+    except OSError:
+        pass
     return work
 
 

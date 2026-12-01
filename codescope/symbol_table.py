@@ -613,6 +613,27 @@ _JS_DEF_PARENT_TYPES = {
 }
 
 
+def _regex_destructure_names(body: str) -> list[str]:
+    """Names bound by the inside of a ``{...}`` / ``[...]`` pattern
+    in the regex fallback: ``{a, b: c, d = 1, ...e}`` binds ``a``,
+    ``c``, ``d`` and ``e`` (the key ``b`` is not a binding); ``[x, ,
+    y]`` binds ``x`` and ``y``. Nested patterns (``{a: {b}}``) are
+    not resolved here — the Tree-sitter path handles those.
+    """
+    names: list[str] = []
+    for part in body.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        part = part.split("=", 1)[0].strip()  # drop `= default`
+        if ":" in part:  # `{a: b}` binds b, not the key a
+            part = part.split(":", 1)[1].strip()
+        part = part.lstrip(".")  # `...rest`
+        if re.fullmatch(r"[A-Za-z_$][\w$]*", part):
+            names.append(part)
+    return names
+
+
 def _collect_js_regex(table: SymbolTable, file: str, text: str):
     """Fallback JS/TS scan with regular expressions (no Tree-sitter).
 
@@ -646,6 +667,13 @@ def _collect_js_regex(table: SymbolTable, file: str, text: str):
         defined.update(params)
     for match in re.finditer(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\b", text):
         defined.add(match.group(1))
+    # Destructuring: `const {a, b: c} = x` / `const [x, y] = arr`
+    # bind the listed names (same false-R1 fix as the Tree-sitter
+    # path, for files Tree-sitter cannot parse).
+    for match in re.finditer(r"\b(?:const|let|var)\s*\{([^}]*)\}", text):
+        defined.update(_regex_destructure_names(match.group(1)))
+    for match in re.finditer(r"\b(?:const|let|var)\s*\[([^\]]*)\]", text):
+        defined.update(_regex_destructure_names(match.group(1)))
     for match in re.finditer(r"\bexport\s+(?:default\s+)?function\s+([A-Za-z_$][\w$]*)", text):
         table.exported_functions.add(match.group(1))
     for match in re.finditer(r"\bexport\s+(?:const|let|var|function|class)\s+([A-Za-z_$][\w$]*)", text):
@@ -909,6 +937,49 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str):
                     table.functions.setdefault(name, []).append(funcdef)
                     defined.update(params)
                     current_func = funcdef
+            elif name_node is not None and name_node.type in (
+                "object_pattern", "array_pattern"
+            ):
+                # Destructuring: `const {a, b: c} = x`, `const [x] = y`.
+                # The names are bindings, not uses — without this they
+                # read as undefined (false R1, e.g. meow `isRequired`).
+                defined.update(
+                    _ts_pattern_bindings(name_node, text_bytes))
+        elif ntype == "method_definition":
+            # Class/object methods: `async race(createBodyPromise) {}`
+            # — the walk had no method branch at all, so a method's
+            # parameters read as undefined (false R1, e.g. ky's
+            # `createBodyPromise`, `operation`). Only the parameter
+            # names are collected here; the calls inside are
+            # attributed by the existing function branches.
+            defined.update(_ts_params(node, text_bytes)[0])
+        elif ntype == "for_in_statement":
+            # `for (const [a, b] of xs)` / `for (const {a} of xs)`:
+            # the pattern is a DIRECT child of the for-in statement
+            # (no variable_declarator wraps it), so the declarator
+            # branch never saw it — ky's `guard`, `send`, `build`,
+            # `compress`, `formatDate`, `takeBody`, `makeHookResult`
+            # all read as undefined. Only the declaration form
+            # (`const`/`let`/`var` present) binds names; a bare
+            # `for (x of y)` assigns to an existing variable.
+            if any(c.type in ("const", "let", "var") for c in node.children):
+                left = node.child_by_field_name("left")
+                if left is not None:
+                    if left.type == "identifier":
+                        defined.add(node_text(left))
+                    elif left.type in ("object_pattern", "array_pattern"):
+                        defined.update(
+                            _ts_pattern_bindings(left, text_bytes))
+        elif ntype == "catch_clause":
+            # `catch ({message})` / `catch (e)`: the parameter is a
+            # binding, not a use.
+            param = node.child_by_field_name("parameter")
+            if param is not None:
+                if param.type == "identifier":
+                    defined.add(node_text(param))
+                elif param.type in ("object_pattern", "array_pattern"):
+                    defined.update(
+                        _ts_pattern_bindings(param, text_bytes))
         elif ntype == "call_expression":
             func_node = node.child_by_field_name("function")
             args_node = node.child_by_field_name("arguments")
@@ -998,6 +1069,57 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str):
     table.variables[file] = defined | _JS_GLOBALS
 
 
+def _ts_pattern_bindings(node, text_bytes: bytes) -> list[str]:
+    """Names bound by a Tree-sitter destructuring pattern node.
+
+    ``const {choices, isRequired} = flagValue`` binds ``choices`` and
+    ``isRequired``; ``const {a: b, c = 1, ...rest} = obj`` binds ``b``,
+    ``c`` and ``rest`` (the key ``a`` is NOT a binding); ``const
+    [x, , y] = arr`` binds ``x`` and ``y``; nested patterns recurse.
+    Without this, every destructured name looked undefined (false R1
+    — meow's ``isRequired``) and every destructured parameter was
+    missing from the definition (false R2 arg counts).
+    """
+    bindings: list[str] = []
+
+    def text(n) -> str:
+        return text_bytes[n.start_byte:n.end_byte].decode(
+            "utf-8", errors="replace"
+        )
+
+    ntype = node.type
+    if ntype == "identifier":
+        bindings.append(text(node))
+    elif ntype == "shorthand_property_identifier_pattern":
+        bindings.append(text(node))
+    elif ntype == "rest_pattern":
+        for child in node.children:
+            if child.is_named:
+                bindings.extend(_ts_pattern_bindings(child, text_bytes))
+    elif ntype == "object_assignment_pattern":
+        # `{c = 1}`: the first named child is the bound name.
+        for child in node.children:
+            if child.is_named:
+                bindings.extend(_ts_pattern_bindings(child, text_bytes))
+                break
+    elif ntype == "assignment_pattern":
+        # `{a} = {}` / `[x] = []` as a parameter default: the left
+        # side is the pattern; the right side is a value, not bindings.
+        left = node.child_by_field_name("left")
+        if left is not None:
+            bindings.extend(_ts_pattern_bindings(left, text_bytes))
+    elif ntype == "pair_pattern":
+        # `{a: b}`: only the VALUE binds; the key is a property name.
+        value = node.child_by_field_name("value")
+        if value is not None:
+            bindings.extend(_ts_pattern_bindings(value, text_bytes))
+    elif ntype in ("object_pattern", "array_pattern"):
+        for child in node.children:
+            if child.is_named:
+                bindings.extend(_ts_pattern_bindings(child, text_bytes))
+    return bindings
+
+
 def _ts_param_name(node, text_bytes: bytes) -> str | None:
     """Name bound by one Tree-sitter parameter node.
 
@@ -1061,15 +1183,30 @@ def _ts_params(func_node, text_bytes: bytes) -> tuple[list[str], int, bool]:
         if child.type == "identifier":
             params.append(ident_text(child))
             min_args += 1
+        elif child.type in ("object_pattern", "array_pattern"):
+            # Destructured parameter: `function f({a, b})` binds `a`
+            # and `b` and counts as one required positional parameter.
+            params.extend(_ts_pattern_bindings(child, text_bytes))
+            min_args += 1
         elif child.type == "required_parameter":
-            name = _ts_param_name(child, text_bytes)
-            if name is not None:
-                params.append(name)
+            pat = child.child_by_field_name("pattern")
+            if pat is not None and pat.type in ("object_pattern", "array_pattern"):
+                params.extend(_ts_pattern_bindings(pat, text_bytes))
                 min_args += 1
+            else:
+                name = _ts_param_name(child, text_bytes)
+                if name is not None:
+                    params.append(name)
+                    min_args += 1
         elif child.type in ("optional_parameter", "assignment_pattern"):
-            name = _ts_param_name(child, text_bytes)
-            if name is not None:
-                params.append(name)
+            pat = child.child_by_field_name("pattern")
+            if pat is not None and pat.type in ("object_pattern", "array_pattern"):
+                # Defaulted destructuring: `function f({a} = {})`.
+                params.extend(_ts_pattern_bindings(pat, text_bytes))
+            else:
+                name = _ts_param_name(child, text_bytes)
+                if name is not None:
+                    params.append(name)
         elif child.type == "rest_pattern":
             has_varargs = True
             name = _ts_param_name(child, text_bytes)

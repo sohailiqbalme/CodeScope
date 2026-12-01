@@ -152,3 +152,129 @@ def test_jscpd_src_duplicate_kept(tmp_path):
     assert findings[0].rule_id == "jscpd-duplicate"
     assert findings[0].file == "src/a.py"
     assert "src/b.py" in findings[0].message
+
+
+# --- Regression tests: 12-language test (2026-12-01) ---
+
+
+def _jscpd_raw2(first: str, second: str, lines: int,
+                first_start: int = 1, second_start: int = 1) -> str:
+    """One jscpd duplicate with explicit fragment start lines."""
+    return json.dumps({"duplicates": [{
+        "firstFile": {"name": first, "start": first_start},
+        "secondFile": {"name": second, "start": second_start},
+        "lines": lines,
+        "tokens": 50,
+    }]})
+
+
+def test_jscpd_go_test_file_duplicate_dropped(tmp_path):
+    """jscpd: Go test files end in `_test.go` and sit at the repo root
+    (no test/ directory) — cobra's 189 jscpd findings were all in
+    `*_test.go` files the old rule did not recognise."""
+    findings = normalizer.normalize(
+        "jscpd",
+        _jscpd_raw2(str(tmp_path / "active_help_test.go"),
+                    str(tmp_path / "completions_test.go"), lines=6),
+        tmp_path,
+    )
+    assert findings == []
+
+
+def test_jscpd_test_class_and_test_dir_dropped(tmp_path):
+    """jscpd: `*Test.java` / `*Tests.cs` files and `*Test`
+    directories (Kotlin `commonTest`, `jvmTest`) are test code."""
+    for first, second in (
+        ("src/FooTest.java", "src/BarTest.java"),
+        ("test/FooTests.cs", "test/BarTests.cs"),
+        ("src/commonTest/kotlin/Foo.kt", "src/jvmTest/kotlin/Bar.kt"),
+    ):
+        findings = normalizer.normalize(
+            "jscpd",
+            _jscpd_raw2(str(tmp_path / first), str(tmp_path / second), lines=6),
+            tmp_path,
+        )
+        assert findings == [], f"test duplicate kept for {first} / {second}"
+
+
+_APACHE_HEADER = (
+    "/*\n"
+    " * Copyright 2024 Example\n"
+    " *\n"
+    " * Licensed under the Apache License, Version 2.0 (the \"License\");\n"
+    " * you may not use this file except in compliance with the License.\n"
+    " */\n"
+    "\n"
+    "package com.example;\n"
+    "\n"
+    "public class A {\n"
+    "    public void run() {}\n"
+    "}\n"
+)
+
+
+def test_jscpd_license_header_duplicate_dropped(tmp_path):
+    """jscpd: the identical license header at the top of every file
+    is not duplicated code — 230 of Slim's 342 findings and 75 of
+    commons-cli's 156 were the header alone."""
+    (tmp_path / "A.java").write_text(_APACHE_HEADER, encoding="utf-8")
+    (tmp_path / "B.java").write_text(
+        _APACHE_HEADER.replace("public class A", "public class B"),
+        encoding="utf-8",
+    )
+    findings = normalizer.normalize(
+        "jscpd",
+        _jscpd_raw2(str(tmp_path / "A.java"), str(tmp_path / "B.java"),
+                    lines=6, first_start=1, second_start=1),
+        tmp_path,
+    )
+    assert findings == [], "license-header duplicate was not dropped"
+
+
+def test_jscpd_duplicate_past_the_header_is_kept(tmp_path):
+    """jscpd: a duplicate that starts in the header but runs past it
+    into real code is still reported — the filter must not hide real
+    duplication that happens to start at line 1."""
+    (tmp_path / "A.java").write_text(_APACHE_HEADER, encoding="utf-8")
+    (tmp_path / "B.java").write_text(
+        _APACHE_HEADER.replace("public class A", "public class B"),
+        encoding="utf-8",
+    )
+    findings = normalizer.normalize(
+        "jscpd",
+        _jscpd_raw2(str(tmp_path / "A.java"), str(tmp_path / "B.java"),
+                    lines=12, first_start=1, second_start=1),
+        tmp_path,
+    )
+    assert len(findings) == 1, "header-plus-code duplicate was dropped"
+
+
+def test_jscpd_mid_file_duplicate_kept(tmp_path):
+    """jscpd: a duplicate in the middle of two files is real
+    duplication, even when both files also share a header."""
+    (tmp_path / "A.java").write_text(_APACHE_HEADER, encoding="utf-8")
+    (tmp_path / "B.java").write_text(
+        _APACHE_HEADER.replace("public class A", "public class B"),
+        encoding="utf-8",
+    )
+    findings = normalizer.normalize(
+        "jscpd",
+        _jscpd_raw2(str(tmp_path / "A.java"), str(tmp_path / "B.java"),
+                    lines=6, first_start=10, second_start=10),
+        tmp_path,
+    )
+    assert len(findings) == 1, "mid-file duplicate was dropped"
+
+
+def test_biome_style_rules_dropped(tmp_path):
+    """Biome: `lint/style/*` findings are style preferences, not
+    defects — `noNonNullAssertion` alone fired 172 times on ky, a
+    codebase that uses `!` deliberately throughout. Correctness and
+    suspicious findings are still kept (see
+    test_biome_real_lint_on_js_kept)."""
+    for rule in ("lint/style/noNonNullAssertion", "lint/style/useTemplate",
+                 "lint/style/useImportType"):
+        findings = normalizer.normalize(
+            "biome", _biome_raw(str(tmp_path / "app.ts"), rule, "warning", 3),
+            tmp_path)
+        assert findings == [], f"Biome style rule {rule} was not dropped"

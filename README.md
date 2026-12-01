@@ -1,11 +1,14 @@
 # CodeScope — Intelligent Multi-Language Software Project Analyzer
 
 CodeScope (IIUI Compiler Construction, CS 411) scans a whole software
-project — Python and JavaScript/TypeScript — and reports cross-file
-problems that single-file linters miss: undefined functions, wrong
-argument counts across files, dead code, banned old functions, missing
-config keys, missing database tables, deprecated packages that are
-actually used, old API versions, and circular imports. It also runs
+project and reports cross-file problems that single-file linters
+miss: undefined functions, wrong argument counts across files, dead
+code, banned old functions, missing config keys, missing database
+tables, deprecated packages that are actually used, old API versions,
+and circular imports. Its own rules (R1–R10, B1–B6) cover Python and
+JavaScript/TypeScript; other languages (Java, Go, C, C++, C#, Ruby,
+PHP, Rust, Kotlin) are covered by the external tools only — see the
+multi-language section below for exactly what each language gets. It also runs
 seven free external tools (Semgrep, Trivy, Gitleaks, Ruff, Biome,
 Lizard, jscpd, OSV-Scanner), normalises everything into one finding
 format, and offers safe automatic fixes with a re-scan to verify them.
@@ -85,9 +88,8 @@ Run the tests:
 
 ```bash
 .venv/bin/python -m pytest tests/ -v
-# 2026-12-01: 34 passed, 0 failed, 0 xfailed. The two tests that were
-# xfail (is_used manifest self-match, R9 pycrypto) now pass after the
-# 2026-12-01 bug fixes.
+# 2026-12-01: 126 passed, 0 failed (34 original + 92 added in the
+# fix rounds and the 12-language test).
 ```
 
 ## How to add a custom rule (example: R11)
@@ -272,6 +274,64 @@ project, file, or name was hard-coded. 102 tests pass (55 original +
   re-scans with the final code: bottle 33s, requests 37s, click
   26s, chalk 26s, `is` 34s.
 
+## Multi-language test (2026-12-01, 12 projects, 12 languages)
+
+Scanned by GitHub link: jinja (Python), meow (JavaScript), ky
+(TypeScript), commons-cli (Java), cobra (Go), zlib (C), fmt (C++),
+serilog-sinks-console (C#), sinatra (Ruby), Slim (PHP), ripgrep
+(Rust), turbine (Kotlin). Full per-project table, per-language
+coverage verdicts and the issues found are in
+`codescope-10-15-languages-test-2026-12-01.md` (goal files).
+Total findings fell from 2,141 to 1,283 (−40%). 126 tests pass
+(102 + 24 new regression tests, one per fix):
+
+- **Kotlin was invisible** — `.kt` was not a source extension, so
+  a Kotlin project scanned 0 files and reported "done". `.kt`,
+  `.kts`, `.swift`, `.scala` are now source extensions; turbine
+  now scans 18 files (was 0). Own rules still cover Python/JS/TS
+  only — other languages are covered by the external tools.
+- **jscpd flagged license headers as duplication** — the identical
+  header at the top of every file (Apache/MIT/Slim) was reported
+  once per file pair: 230 of Slim's 342, 75 of commons-cli's 156,
+  48 of zlib's 179. Duplicates lying entirely inside the leading
+  license/import header of both files are now dropped; a duplicate
+  that reaches real code is kept.
+- **jscpd test files** — Go `*_test.go`, `*Test.java`/`*Test.php`/
+  `*Tests.cs` and `*Test` directories (`commonTest`, `jvmTest`)
+  are now recognised as test files (cobra: 189 of its 230 jscpd
+  findings were in `*_test.go`).
+- **Biome style** — `lint/style/*` findings are style preferences,
+  not defects, and are now dropped like `format` was: ky's
+  `noNonNullAssertion` alone fired 172 times on a codebase that
+  uses `!` deliberately. Correctness/suspicious/security/
+  complexity findings are kept.
+- **R1 on JS/TS destructuring** — `const {a, b} = x`, `const [x] =
+  y`, `for (const [a, b] of xs)`, method parameters and `catch
+  ({message})` did not bind their names, so every use read as
+  undefined: meow's `isRequired`, and ky's R1 24 → 0 (all 24 were
+  false positives of this family).
+- **Manifest parsers** — `pyproject.toml`, `Cargo.toml`, `Gemfile`
+  and `composer.json` are now parsed (jinja declared its deps only
+  in `pyproject.toml`, so F1 saw none of them; requests gained 5
+  real F1 findings, click 10). Rust/Ruby/PHP deps get the
+  deprecated-list check only — no crates.io/RubyGems/Packagist
+  registry client exists yet, so outdated checks fail open there.
+- **ZIP input** — a ZIP with one top-level folder (GitHub's
+  "Download ZIP" layout) now has that folder stripped on
+  extraction, so a ZIP scan behaves exactly like a clone: the same
+  project previously got different finding paths
+  (`sample-deps/app.py` vs `app.py`) and different Ruff isort
+  results (I001 fired or not depending on whether `clean.py`
+  counted as first-party). A wrapped and a flat ZIP of
+  sample-deps now give identical findings.
+
+The 5 original projects were re-scanned with the final code as a
+regression check: bottle 350 → 350 (identical), requests 42 → 47
+(+5 real F1 from pyproject.toml), click 108 → 117 (+10 real F1
+from example pyproject.tomls, −1 jscpd header), chalk 34 → 21
+(−13 Biome style), `is` 79 → 75 (−4 Biome style). No planted
+error was lost in the samples.
+
 ## Sample projects
 
 - `samples/sample-python/` — small Python project, 9 planted rule
@@ -293,16 +353,24 @@ Method: each sample zipped, then scanned with
 | Sample | Files | Total findings | Critical | High | Medium | Low |
 |---|---:|---:|---:|---:|---:|---:|
 | sample-python | 7 | 13 | 0 | 7 | 5 | 1 |
-| sample-js | 4 | 10 | 1 | 2 | 5 | 2 |
-| sample-deps | 5 | 60 | 4 | 16 | 39 | 1 |
+| sample-js | 4 | 8 | 1 | 2 | 5 | 0 |
+| sample-deps | 5 | 59 | 4 | 16 | 38 | 1 |
 
 Findings by tool:
 
 | Sample | codescope (own rules + F1) | ruff | biome | lizard | jscpd | trivy | osv | semgrep | gitleaks |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | sample-python | 9 | 3 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
-| sample-js | 4 | 0 | 5 | 0 | 1 | 0 | 0 | 0 | 0 |
-| sample-deps | 10 | 1 | 0 | 0 | 0 | 7 | 42 | 0 | 0 |
+| sample-js | 4 | 0 | 3 | 0 | 1 | 0 | 0 | 0 | 0 |
+| sample-deps | 10 | 0 | 0 | 0 | 0 | 7 | 42 | 0 | 0 |
+
+Sample counts changed in the 2026-12-01 multi-language round:
+sample-js 10 → 8 (the 2 dropped Biome `lint/style/*` findings,
+`useNodejsImportProtocol` + `useTemplate`); sample-deps 60 → 59
+(the 1 Ruff I001 is gone because a ZIP is now stripped of its
+single top-level folder before scanning, so Ruff's isort sees
+`clean.py` as first-party and the import block as correctly sorted
+— see "ZIP input" under Honest limits). No planted error was lost.
 
 A zero for a tool means it ran and found nothing in that sample, not
 that it was skipped (no tool warnings appeared in any scan log).
@@ -377,7 +445,43 @@ curl -s -o /dev/null -w "HTTP %{http_code}\n" http://localhost:8502/
   findings are dropped entirely (formatting adds no code-quality
   signal), and Biome findings on documentation/asset files
   (`.md`, `.svg`, `.yaml`, `.yml`, `.html`) are dropped too. Real
-  lint findings are kept as reported.
+  lint findings are kept as reported. Since the 2026-12-01
+  multi-language round, all `lint/style/*` findings are dropped
+  for the same reason (ky's `noNonNullAssertion` fired 172 times
+  on deliberate `!` uses).
+- **R2 is over-permissive for destructured JS parameters.**
+  `function f({a, b})` binds two names but takes one positional
+  argument; R2 counts the bound names, so a two-argument call to
+  it slips through. R1 is exact (the names are defined); only the
+  too-many-arguments check is loose for this shape.
+- **Own rules cover Python/JS/TS only.** Java, Go, C, C++, C#,
+  Ruby, PHP, Rust and Kotlin get no R1–R10/B1–B6 findings — they
+  are covered only by the external tools (Semgrep, Lizard, jscpd,
+  Trivy, OSV, Gitleaks; Ruff is Python-only, Biome is JS/TS-only).
+  No PMD / golangci-lint / Cppcheck / Bandit adapter exists yet.
+  F1 covers Python (requirements.txt, pyproject.toml), JS/TS
+  (package.json), Java (pom.xml) and Go (go.mod) fully; Rust
+  (Cargo.toml), Ruby (Gemfile) and PHP (composer.json) manifests
+  are parsed but have no registry client, so only the
+  deprecated-list check can fire for them.
+- **"Files scanned" counts only the own-rules file list.**
+  External tools scan the whole working copy, so their findings
+  can point at files the scan never counted (Semgrep's 9 YAML
+  findings on sinatra's workflows, Trivy/OSV on turbine's
+  `yarn.lock`). A scan can even report findings with 0 files
+  scanned when no source extension matches — fixed for Kotlin by
+  adding `.kt`, but the count itself still excludes non-source
+  files the tools see.
+- **Trivy and OSV disagree on `uv.lock`.** On jinja, OSV reports
+  98 vulnerabilities in `uv.lock` (dev dependencies) while Trivy,
+  with a current database, reports 0 on the same file. Both tools
+  ran correctly; they weigh lockfile dev dependencies differently.
+  CodeScope reports both numbers as-is.
+- **ZIP input.** A ZIP with one top-level folder is stripped to
+  that folder's contents on extraction (fixed 2026-12-01), so a
+  ZIP scan now behaves exactly like a GitHub clone. Before the
+  fix the same project got different finding paths and different
+  Ruff isort results depending on the zip layout.
 - **R5 cannot see a library's public API.** A function that is part
   of a library's public surface but never called inside the project
   itself (e.g. `requests.utils` helpers, `bottle.cookie_encode`)

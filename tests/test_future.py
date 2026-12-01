@@ -84,3 +84,112 @@ def test_manifest_in_subdirectory_is_found(tmp_path):
     assert len(f1) == 1, f"expected one nose F1, got {findings}"
     assert f1[0].severity == "High"
     assert f1[0].file == "sub/requirements.txt", f"F1 points at {f1[0].file}"
+
+
+# --- Regression tests: manifest parsers (2026-12-01, 12-language test) ---
+
+
+def test_parse_pyproject_dependencies(tmp_path):
+    """pyproject.toml [project] dependencies parse with versions;
+    an environment marker's version is not read as the pin."""
+    (tmp_path / "pyproject.toml").write_text(
+        "[project]\n"
+        "name = \"demo\"\n"
+        "dependencies = [\n"
+        '    "markupsafe>=2.0",\n'
+        '    "requests==2.31.0",\n'
+        '    "importlib-metadata>=4.0; python_version < \\"3.10\\"",\n'
+        '    "unpinned",\n'
+        "]\n"
+        "[project.optional-dependencies]\n"
+        'test = ["pytest>=7.0"]\n',
+        encoding="utf-8",
+    )
+    deps = {d.name: d.version for d in future.parse_manifests(tmp_path)}
+    assert deps["markupsafe"] == "2.0"
+    assert deps["requests"] == "2.31.0"
+    assert deps["importlib-metadata"] == "4.0"
+    assert deps["unpinned"] is None
+    assert deps["pytest"] == "7.0"
+
+
+def test_parse_cargo_dependencies(tmp_path):
+    """Cargo.toml dependency tables parse (string and table form,
+    dev-dependencies, target-specific tables); [package] is not a dep."""
+    (tmp_path / "Cargo.toml").write_text(
+        "[package]\n"
+        'name = "ripgrep"\n'
+        'version = "16.0.0"\n'
+        "\n"
+        "[dependencies]\n"
+        'serde = "1.0"\n'
+        'regex = { version = "1.10", default-features = false }\n'
+        "\n"
+        "[dev-dependencies]\n"
+        'criterion = "0.5"\n'
+        "\n"
+        "[target.'cfg(unix)'.dependencies]\n"
+        'libc = "0.2"\n',
+        encoding="utf-8",
+    )
+    deps = {d.name: d.version for d in future.parse_manifests(tmp_path)}
+    assert deps == {"serde": "1.0", "regex": "1.10",
+                    "criterion": "0.5", "libc": "0.2"}
+
+
+def test_parse_gemfile(tmp_path):
+    """Gemfile `gem 'name', '~> 1.2'` lines parse; comments ignored."""
+    (tmp_path / "Gemfile").write_text(
+        "source 'https://rubygems.org'\n"
+        "# comment\n"
+        "gem 'sinatra', '~> 4.0'\n"
+        "gem 'rack', '>= 2.0'\n"
+        "gem 'rake'\n",
+        encoding="utf-8",
+    )
+    deps = {d.name: d.version for d in future.parse_manifests(tmp_path)}
+    assert deps == {"sinatra": "4.0", "rack": "2.0", "rake": None}
+
+
+def test_parse_composer(tmp_path):
+    """composer.json require + require-dev parse; platform packages
+    (php, ext-*, lib-*) are not dependencies."""
+    (tmp_path / "composer.json").write_text(
+        '{"require": {"php": "^8.1", "psr/http-message": "^2.0",'
+        ' "ext-json": "*", "slim/psr7": "^1.6"},'
+        ' "require-dev": {"phpunit/phpunit": "^10.0"}}',
+        encoding="utf-8",
+    )
+    deps = {d.name: d.version for d in future.parse_manifests(tmp_path)}
+    assert deps == {"psr/http-message": "2.0", "slim/psr7": "1.6",
+                    "phpunit/phpunit": "10.0"}
+
+
+def test_pyproject_deprecated_used_is_high(tmp_path):
+    """F1: a deprecated package declared in pyproject.toml (not
+    requirements.txt) and imported in code is still High — jinja
+    declares its dependencies only in pyproject.toml, so the old
+    parser saw no dependencies at all for it."""
+    (tmp_path / "pyproject.toml").write_text(
+        "[project]\n"
+        'dependencies = ["nose==1.3.7"]\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "app.py").write_text("import nose\n\nprint(nose.run)\n", encoding="utf-8")
+    files = input_mod.discover_files(tmp_path)
+    findings = future.check_dependencies(tmp_path, files)
+    f1 = [f for f in findings if f.rule_id == "F1" and "nose" in f.message]
+    assert len(f1) == 1
+    assert f1[0].severity == "High"
+
+
+def test_cargo_clean_dependency_has_no_finding(tmp_path):
+    """F1: a normal Cargo.toml dependency with no registry client
+    produces no finding — the check fails open, it must not invent
+    outdated warnings for a registry it cannot query."""
+    (tmp_path / "Cargo.toml").write_text(
+        "[dependencies]\nserde = \"1.0\"\n", encoding="utf-8")
+    (tmp_path / "main.rs").write_text("use serde::Serialize;\n", encoding="utf-8")
+    files = input_mod.discover_files(tmp_path)
+    findings = future.check_dependencies(tmp_path, files)
+    assert [f for f in findings if "serde" in f.message] == []

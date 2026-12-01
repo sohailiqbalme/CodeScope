@@ -10,10 +10,17 @@ SOURCE_EXTENSIONS = {
     ".ts": "typescript", ".tsx": "typescript", ".java": "java",
     ".go": "go", ".c": "c", ".cpp": "cpp", ".h": "c", ".cs": "csharp",
     ".rb": "ruby", ".php": "php", ".rs": "rust",
+    # Added 2026-12-01 (12-language test): Kotlin was invisible —
+    # a Kotlin project scanned 0 files and reported "done". Swift and
+    # Scala get the same treatment: jscpd already counts them as code.
+    ".kt": "kotlin", ".kts": "kotlin",
+    ".swift": "swift", ".scala": "scala",
 }
 MANIFEST_FILES = {
     "requirements.txt", "pyproject.toml", "package.json", "package-lock.json",
     "pom.xml", "go.mod", "Cargo.toml", "Gemfile",
+    # Added 2026-12-01 (12-language test): PHP manifest.
+    "composer.json",
 }
 
 # Company-banned old functions -> replacement (R6). Configurable per project.

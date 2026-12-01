@@ -994,3 +994,134 @@ def test_resolve_dot_import_submodule(tmp_path):
     )
     assert _resolve_local_import(
         "pkg/models.py", imp, None, files) == "pkg/_types.py"
+
+
+# --- Regression tests: JS destructuring (2026-12-01, 12-language test) ---
+
+
+def test_r1_js_object_destructuring_does_not_fire(tmp_path):
+    """R1 (JS): names bound by object destructuring (`const {a, b} = x`)
+    are defined. The old walk only handled a plain-identifier
+    declarator, so meow's `isRequired` — bound at `const {choices,
+    isRequired} = flagValue` and used two lines later — read as
+    undefined (false R1)."""
+    _write(
+        tmp_path, "validate.js",
+        "const flagValue = {choices: [], isRequired: true};\n"
+        "const {choices, isRequired} = flagValue;\n"
+        "if (isRequired) {\n  console.log(choices.length);\n}\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "R1"), f"R1 fired on destructured names: {findings}"
+
+
+def test_r1_js_destructuring_rename_default_rest(tmp_path):
+    """R1 (JS): `{a: b, c = 1, ...rest}` binds `b`, `c` and `rest`."""
+    _write(
+        tmp_path, "a.js",
+        "const obj = {a: 1, c: 2};\n"
+        "const {a: b, c = 1, ...rest} = obj;\n"
+        "console.log(b, c, rest);\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "R1"), f"R1 fired on renamed/default/rest bindings: {findings}"
+
+
+def test_r1_js_destructuring_key_is_not_a_binding(tmp_path):
+    """`const {a: b} = x` binds `b`, NOT the key `a` — calling `a`
+    afterwards is still undefined and must fire R1."""
+    _write(tmp_path, "a.js", "const obj = {a: 1};\nconst {a: b} = obj;\na(1);\n")
+    findings = _run(tmp_path)
+    assert _rule_ids(findings, "R1", "a.js"), "R1 did not fire on a destructuring key called as a function"
+
+
+def test_r1_js_array_and_nested_destructuring(tmp_path):
+    """R1 (JS): array patterns (`const [x, , y] = arr`) and nested
+    object patterns (`const {n: {m}} = deep`) bind their names."""
+    _write(
+        tmp_path, "a.js",
+        "const arr = [1, 2];\nconst [x, , y] = arr;\n"
+        "const deep = {n: {m: 3}};\nconst {n: {m}} = deep;\nconsole.log(x, y, m);\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "R1"), f"R1 fired on array/nested destructuring: {findings}"
+
+
+def test_r1_js_destructured_parameter_does_not_fire(tmp_path):
+    """R1/R2 (JS): a destructured parameter (`function f({a, b})`)
+    binds `a` and `b`, and a one-argument call to it is the right
+    arity — the old code recorded no parameters at all, so the call
+    looked wrong-counted and the names looked undefined."""
+    _write(
+        tmp_path, "a.js",
+        "function show({name, age}) {\n  console.log(name, age);\n}\nshow({name: 'x', age: 1});\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "R1"), f"R1 fired on a destructured parameter: {findings}"
+    assert not _rule_ids(findings, "R2"), f"R2 fired on a one-argument destructured call: {findings}"
+
+
+def test_r1_js_regex_fallback_destructuring(tmp_path):
+    """The regex fallback (files Tree-sitter cannot parse) binds
+    destructured names too — same cases as the Tree-sitter path."""
+    from codescope.symbol_table import SymbolTable, _collect_js_regex
+
+    table = SymbolTable()
+    _collect_js_regex(
+        table, "a.js",
+        "const {a, b: c, d = 1, ...e} = obj;\n"
+        "const [x, , y] = arr;\nconsole.log(a, c, d, e, x, y);\n",
+    )
+    assert {"a", "c", "d", "e", "x", "y"} <= table.variables["a.js"]
+    assert "b" not in table.variables["a.js"], "a destructuring key was bound as a name"
+
+
+def test_r1_js_for_of_destructuring_does_not_fire(tmp_path):
+    """R1 (JS): `for (const [a, b] of xs)` and `for (const {a} of xs)`
+    bind their names — the pattern is a direct child of the for-in
+    statement (no variable_declarator wraps it), so the declarator
+    fix never saw it. Ky's `guard`, `send`, `build`, `compress`,
+    `formatDate`, `takeBody` and `makeHookResult` all read as
+    undefined before this fix."""
+    _write(
+        tmp_path, "a.js",
+        "const cases = [[1, x => x], [2, y => y]];\n"
+        "for (const [label, build] of cases) {\n  build(label);\n}\n"
+        "const objs = [{send: s => s}];\n"
+        "for (const {send} of objs) {\n  send(1);\n}\n"
+        "for (const item of [1, 2]) {\n  console.log(item);\n}\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "R1"), f"R1 fired on for-of bindings: {findings}"
+
+
+def test_r1_js_method_parameter_does_not_fire(tmp_path):
+    """R1 (JS): a class/object method's parameters are defined — the
+    walk had no method_definition branch at all, so ky's
+    `createBodyPromise` and `operation` (method parameters) read as
+    undefined."""
+    _write(
+        tmp_path, "a.js",
+        "class Ky {\n"
+        "  async race(createBodyPromise) {\n"
+        "    return createBodyPromise();\n"
+        "  }\n"
+        "}\n"
+        "const handlers = {\n"
+        "  async send(transport) {\n"
+        "    return transport;\n"
+        "  },\n"
+        "};\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "R1"), f"R1 fired on a method parameter: {findings}"
+
+
+def test_r1_js_catch_destructuring_does_not_fire(tmp_path):
+    """R1 (JS): `catch ({message})` binds `message`."""
+    _write(
+        tmp_path, "a.js",
+        "try {\n  throw new Error('x');\n} catch ({message}) {\n  console.log(message);\n}\n",
+    )
+    findings = _run(tmp_path)
+    assert not _rule_ids(findings, "R1"), f"R1 fired on a catch binding: {findings}"

@@ -20,7 +20,7 @@ from collections import Counter
 from pathlib import Path
 
 from . import future, normalizer, store, tools
-from .config import EXCLUDE_DIRS, SOURCE_EXTENSIONS, TOOL_TIMEOUT
+from .config import EXCLUDE_DIRS, MANIFEST_FILES, SOURCE_EXTENSIONS, TOOL_TIMEOUT
 from .models import Finding, dedup_findings
 
 logger = logging.getLogger(__name__)
@@ -116,7 +116,7 @@ def _discover_files(root: Path) -> list[Path]:
     if input_mod is not None:
         return [Path(p) for p in input_mod.discover_files(root)]
     found: list[Path] = []
-    manifest_names = {"requirements.txt", "package.json", "pom.xml", "go.mod"}
+    manifest_names = MANIFEST_FILES
     for path in sorted(root.rglob("*")):
         if not path.is_file():
             continue

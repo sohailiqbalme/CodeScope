@@ -26,7 +26,11 @@ R5=config, R6=db-table, R7=deprecated-used, R8=old-API, R9=circular, R10=duplica
   not to a top-level definition; only fires when the defining file
   and the calling file are in the same connected component of the
   local-import graph. JS: optional (`?`), default-valued and rest
-  (`...`) parameters are not required.
+  (`...`) parameters are not required. Multi-language round: a
+  destructured parameter (`function f({a, b})`) binds `a` and `b`
+  and counts as one required positional, but R2's max counts the
+  bound names, so a too-many-arguments call to it slips through
+  (over-permissive, known limit).
 - R3 duplicate definition across files (proposal R10) — NARROWED
   2026-12-01 (round 2): only top-level (not method, not nested,
   not dunder, not `@overload` / TS overload signatures, not in test
@@ -114,6 +118,71 @@ Plus: syntax errors SYNTAX (file, line, message), and future-error rules F1
   neither of them a test file, and never within the same file
   (repeated API wrappers and platform `if`/`else` branches inside
   one file are not duplication worth reporting).
+
+## Tool-output noise rules (2026-12-01, multi-language round)
+- Biome: `lint/style/*` findings are dropped too — style
+  preferences, not defects (ky's `noNonNullAssertion` fired 172
+  times on deliberate `!` uses). Correctness / suspicious /
+  security / complexity / assist findings are kept.
+- jscpd: test files are recognised across languages — Go
+  `*_test.go`, `*Test.java` / `*Test.php` / `*Tests.cs`, stems
+  ending `_test` / `Test` / `Tests`, and `*Test` directories
+  (`commonTest`, `jvmTest`). Duplicates lying entirely inside the
+  leading license/import header of BOTH files (license header,
+  `<?php`, `declare(`, `namespace`/`package`, `use`/`using`/
+  `import` lines, Go import-block paths, tracked multi-line
+  `/* ... */` and `"""` blocks) are dropped — every file carries
+  the same header. A duplicate reaching any real code line in
+  either file is kept. Files that cannot be read fail OPEN (kept).
+- JS/TS collection (symbol_table.py): destructuring binds names —
+  `const {a, b: c} = x` binds `a` and `c` (not the key `b`),
+  `const [x, , y] = arr` binds `x` and `y`, nested patterns
+  recurse; the same bindings apply to `for (const [a, b] of xs)` /
+  `for (const {a} of xs)` (the pattern is a direct child of the
+  for-in statement, no declarator wraps it), to method parameters
+  (`method_definition` branch — the walk had none), and to
+  `catch ({message})`. Destructured function parameters count as
+  one required positional in R2's min_args, but all bound names go
+  into `params`, so R2's max is over-permissive for that shape
+  (known limit, see README).
+- `future.parse_manifests` now also parses `pyproject.toml`
+  (PEP 508, markers stripped before version extraction),
+  `Cargo.toml` (any `dependencies` / `dev-dependencies` /
+  `build-dependencies` table, incl. target-specific), `Gemfile`
+  (`gem 'name', '~> 1.2'`) and `composer.json` (`require` +
+  `require-dev`, platform packages skipped). Only PyPI/npm
+  registry lookups exist: `pyproject.toml` deps get PyPI lookups
+  like `requirements.txt`; Cargo/Gemfile/composer deps get the
+  deprecated-list check only and fail open on outdated/stale.
+- `input._extract_zip` strips a single top-level directory, so a
+  ZIP scan behaves exactly like a GitHub clone (same finding
+  paths, same Ruff isort first-party detection). Flat ZIPs and
+  multi-top-level ZIPs are untouched.
+
+## Language coverage (measured 2026-12-01, 12 real projects)
+- Own rules (R1–R10, B1–B6, F1-deprecated-list) cover Python and
+  JS/TS only. Every other language is covered by the external
+  tools alone: Semgrep (all 12 — incl. Ruby rules and GitHub
+  Actions YAML), Lizard (complexity, incl. C/C++/Go/Rust),
+  jscpd (duplication, all code extensions), Trivy + OSV
+  (vulnerabilities in lockfiles/manifests), Gitleaks (secrets).
+  Ruff is Python-only, Biome is JS/TS-only (it also lints stray
+  `.js`/`.css` files in other-language repos, e.g. a Maven site
+  diagram script).
+- Source extensions (config.SOURCE_EXTENSIONS): .py .js .jsx .ts
+  .tsx .java .go .c .cpp .h .cs .rb .php .rs .kt .kts .swift .scala.
+  Kotlin (.kt/.kts) was missing until this round — a Kotlin
+  project scanned 0 files and reported "done".
+- No PMD (Java), golangci-lint (Go), Cppcheck (C/C++) or Bandit
+  (Python security) adapter exists; those are follow-ups, not
+  built in this round. No Go/Java/Ruby/PHP/Rust/Kotlin toolchain
+  is installed on this VM — the external tools above are the only
+  coverage those languages get here.
+- "Files scanned" counts only the own-rules file list; external
+  tools scan the whole working copy, so their findings can point
+  at files the scan never counted (workflow YAML, yarn.lock).
+- Trivy and OSV disagree on `uv.lock` (jinja: OSV 98, Trivy 0,
+  same file, current DBs) — both numbers are reported as-is.
 - JS/TS collection (symbol_table.py): Tree-sitter offsets are BYTE
   offsets into UTF-8 — slice the UTF-8 bytes and decode, never slice
   the Python str. Function parameters (including bare callback

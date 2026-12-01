@@ -16,6 +16,7 @@ import logging
 import re
 import shutil
 import subprocess
+import tomllib
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -204,11 +205,154 @@ def parse_go_mod(path: Path) -> list[Dependency]:
     return deps
 
 
+def _version_from_spec(spec) -> str | None:
+    """First version number in a spec string (``^2.0``, ``~> 1.2``,
+    ``>=2.0,<3``) or in a table with a ``version`` key."""
+    if isinstance(spec, dict):
+        return _version_from_spec(spec.get("version"))
+    if not isinstance(spec, str):
+        return None
+    m = re.search(r"(\d+(?:\.\d+){0,2})", spec)
+    return m.group(1) if m else None
+
+
+def _load_toml(path: Path) -> dict:
+    """Parse a TOML file, returning {} (with a warning) on failure."""
+    try:
+        with path.open("rb") as fh:
+            data = tomllib.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        logger.warning("cannot parse %s: %s", path, exc)
+        return {}
+
+
+def parse_pyproject(path: Path) -> list[Dependency]:
+    """Parse pyproject.toml ``[project] dependencies`` and
+    ``[project.optional-dependencies]`` (PEP 508 strings).
+
+    Modern Python projects (jinja, and most new ones) declare
+    dependencies ONLY here — there is no requirements.txt — so
+    without this parser F1 saw no dependencies at all for them.
+    Versions come from the first ``==``/``>=``/``~=``/``>`` pin in
+    each requirement string.
+    """
+    deps: list[Dependency] = []
+    data = _load_toml(path)
+    project = data.get("project") or {}
+    for req in project.get("dependencies") or []:
+        if not isinstance(req, str):
+            continue
+        # Strip an environment marker first: `foo; python_version <
+        # "3.9"` has no pin, and the marker's version must not be
+        # read as the pinned version.
+        req = req.split(";", 1)[0]
+        name = re.split(r"[<>=!~\s\[]", req, maxsplit=1)[0].strip()
+        if name:
+            deps.append(Dependency(name, _version_from_spec(req), path.name, 0))
+    for _group, reqs in (project.get("optional-dependencies") or {}).items():
+        for req in reqs or []:
+            if not isinstance(req, str):
+                continue
+            req = req.split(";", 1)[0]
+            name = re.split(r"[<>=!~\s\[]", req, maxsplit=1)[0].strip()
+            if name:
+                deps.append(Dependency(name, _version_from_spec(req), path.name, 0))
+    return deps
+
+
+def _toml_dependency_tables(data: dict) -> list[dict]:
+    """Every ``dependencies`` / ``dev-dependencies`` /
+    ``build-dependencies`` table in a TOML document, at any depth
+    (covers ``[target.'cfg(...)'.dependencies]`` in Cargo.toml)."""
+    tables: list[dict] = []
+    wanted = {"dependencies", "dev-dependencies", "build-dependencies"}
+
+    def walk(node):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key in wanted and isinstance(value, dict):
+                    tables.append(value)
+                else:
+                    walk(value)
+
+    walk(data)
+    return tables
+
+
+def parse_cargo(path: Path) -> list[Dependency]:
+    """Parse Cargo.toml dependency tables (``name = "1.2"`` or
+    ``name = { version = "1.2", ... }``).
+
+    No crates.io registry client exists yet, so these dependencies
+    get the deprecated-list check only (a listed deprecated crate
+    that is used still fires High); outdated/stale checks fail open
+    until a crates.io lookup is added.
+    """
+    deps: list[Dependency] = []
+    data = _load_toml(path)
+    for table in _toml_dependency_tables(data):
+        for name, spec in table.items():
+            deps.append(Dependency(name, _version_from_spec(spec), path.name, 0))
+    return deps
+
+
+_GEM_RE = re.compile(r"""^\s*gem\s+['"]([^'"]+)['"]\s*(?:,\s*['"]([^'"]+)['"])?""")
+
+
+def parse_gemfile(path: Path) -> list[Dependency]:
+    """Parse a Gemfile (``gem 'name', '~> 1.2'`` lines).
+
+    Same status as Cargo.toml: deprecated-list check only, no
+    RubyGems registry client yet, so outdated/stale checks fail open.
+    """
+    deps: list[Dependency] = []
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        logger.warning("cannot read %s: %s", path, exc)
+        return deps
+    for lineno, raw in enumerate(text.splitlines(), start=1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = _GEM_RE.match(line)
+        if not m:
+            continue
+        deps.append(Dependency(m.group(1), _version_from_spec(m.group(2)),
+                               path.name, lineno))
+    return deps
+
+
+def parse_composer(path: Path) -> list[Dependency]:
+    """Parse composer.json ``require`` + ``require-dev`` (same shape
+    as package.json). Same status as Cargo.toml: deprecated-list
+    check only, no Packagist registry client yet.
+    """
+    deps: list[Dependency] = []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("cannot parse %s: %s", path, exc)
+        return deps
+    for section in ("require", "require-dev"):
+        for name, spec in (data.get(section) or {}).items():
+            # Platform packages, not real dependencies.
+            if name in ("php", "hhvm") or name.startswith(("ext-", "lib-")):
+                continue
+            deps.append(Dependency(name, _version_from_spec(spec), path.name, 0))
+    return deps
+
+
 _MANIFEST_PARSERS = {
     "requirements.txt": parse_requirements,
+    "pyproject.toml": parse_pyproject,
     "package.json": parse_package_json,
     "pom.xml": parse_pom,
     "go.mod": parse_go_mod,
+    "Cargo.toml": parse_cargo,
+    "Gemfile": parse_gemfile,
+    "composer.json": parse_composer,
 }
 
 
@@ -256,7 +400,7 @@ def parse_manifests(root: Path) -> list[Dependency]:
 # is_used() searches only real source files, never these.
 MANIFEST_FILENAMES = {
     "requirements.txt", "package.json", "package-lock.json", "pom.xml",
-    "go.mod", "Cargo.toml", "pyproject.toml",
+    "go.mod", "Cargo.toml", "pyproject.toml", "Gemfile", "composer.json",
 }
 
 
@@ -514,10 +658,14 @@ def _check_one(root: Path, dep: Dependency, files: list[Path]) -> list[Finding]:
         info = npm_info(name)
         if info and info.get("deprecated"):
             deprecated_msg = str(info["deprecated"])
-    elif dep.manifest in ("requirements.txt",):
+    elif dep.manifest in ("requirements.txt", "pyproject.toml"):
         info = pypi_info(name)
-    # pom.xml / go.mod: registry lookup is best effort via PyPI name only
-    # when the name looks like a PyPI package; otherwise skip (fail open).
+    # pom.xml / go.mod / Cargo.toml / Gemfile / composer.json: registry
+    # lookup is best effort via PyPI name only when the name looks like
+    # a PyPI package; otherwise skip (fail open). No crates.io,
+    # RubyGems or Packagist client exists yet, so outdated/stale
+    # checks for Rust/Ruby/PHP dependencies fail open — only the
+    # deprecated-list check above can fire for them.
 
     latest = info.get("latest") if info else None
     yanked = bool(info.get("yanked")) if info else False

@@ -223,6 +223,14 @@ def _parse_biome(data: dict, root: Path) -> list[Finding]:
     printed the following content" — no code-quality signal, and
     formatting is fixed mechanically by `biome check --write`.
     Real lint findings on code files are kept as reported.
+
+    Style rules dropped too (measured on 12 real projects,
+    2026-12-01): every ``lint/style/*`` diagnostic is a style
+    preference, not a defect — ``noNonNullAssertion`` alone fired
+    172 times on ky, a codebase that uses ``!`` deliberately
+    throughout, drowning its real findings. ``lint/correctness``,
+    ``lint/suspicious``, ``lint/security``, ``lint/complexity`` and
+    ``assist/*`` findings are kept as reported.
     """
     findings: list[Finding] = []
     for diag in data.get("diagnostics") or []:
@@ -231,6 +239,8 @@ def _parse_biome(data: dict, root: Path) -> list[Finding]:
         rule_id = f"{category_field}/{code}" if code else (category_field or "biome")
         if rule_id == "format":
             continue  # pure formatting: no signal, dropped (see docstring)
+        if rule_id.startswith("lint/style/"):
+            continue  # style preference, not a defect (see docstring)
         loc = diag.get("location") or {}
         path = ""
         line, col = 0, 0
@@ -364,21 +374,134 @@ def _parse_lizard(raw_stdout: str, root: Path) -> list[Finding]:
 # produced 927 of bottle's 1,676 findings, drowning the real errors.
 _CODE_EXTENSIONS = {
     ".py", ".js", ".jsx", ".ts", ".tsx", ".java", ".go", ".c", ".h",
-    ".cpp", ".cc", ".cs", ".rb", ".php", ".swift", ".kt", ".scala", ".rs",
+    ".cpp", ".cc", ".cs", ".rb", ".php", ".swift", ".kt", ".kts", ".scala", ".rs",
 }
 
 
 def _is_test_file(rel_path: str) -> bool:
-    """True for test files: test_*.py, *_test.py, *.test.js, test/ dirs."""
+    """True for test files.
+
+    Conventions across languages, not just Python/JS: Go test files
+    end in ``_test.go`` (cobra's 189 jscpd findings were all in
+    ``*_test.go`` files at the repo root, which the old rule missed),
+    Java/PHP/C# tests end in ``Test``/``Tests`` (``FooTest.java``,
+    ``FooTest.php``, ``FooTests.cs``), Kotlin/Gradle test sources
+    live in ``*Test`` directories (``commonTest``, ``jvmTest``).
+    """
     parts = Path(rel_path).parts
     if any(part in {"test", "tests", "spec", "__tests__"} for part in parts):
         return True
+    if any(part.endswith(("Test", "Tests")) for part in parts):
+        return True
     name = Path(rel_path).name
+    stem = Path(rel_path).stem
     return (
         name.startswith("test_")
         or name.endswith("_test.py")
         or ".test." in name
         or ".spec." in name
+        or stem.endswith(("_test", "Test", "Tests"))
+    )
+
+
+# Leading lines that are file-opening boilerplate, not code: the
+# `<?php` tag, `declare(strict_types=1)`, a `namespace`/`package`
+# declaration, and `use`/`using`/`import` lines (including the bare
+# quoted paths inside a Go `import (...)` block).
+_BOILERPLATE_PREFIXES = (
+    "<?php", "<?", "declare(", "namespace ", "namespace;",
+    "package ", "import ", "from ", "use ", "using ", "#include",
+)
+# A line that is only a comment marker or a comment: `#`, `//`,
+# `/*`, `*` (continuation lines of a block comment), `-->`, and
+# Python docstring quotes. Plain-text continuation lines inside a
+# `/* ... */` header (Apache-style) carry no marker at all — they
+# are caught by the block-comment tracking in
+# _leading_boilerplate_lines, not by this prefix list.
+_COMMENT_PREFIXES = (
+    "#", "//", "/*", "*", "*/", "<!--", "-->", '"""', "'''",
+)
+# One quoted import path, optionally with an alias: `"bytes"`,
+# `pflag "github.com/spf13/pflag"`.
+_IMPORT_PATH_RE = re.compile(r'^[A-Za-z_.$]*\s*"[^"]*"\s*,?\s*$')
+# Block-comment openers whose continuation lines have no marker:
+# `/* ... */` (C/Java/Go/JS/PHP/CSS) and Python `"""`/`'''`.
+_BLOCK_OPENERS = ("/*", '"""', "'''")
+_BLOCK_CLOSERS = {"/*": "*/", '"""': '"""', "'''": "'''"}
+
+
+def _is_boilerplate_line(stripped: str) -> bool:
+    """True if one leading line is blank, a comment, or a file-opening
+    statement (see _BOILERPLATE_PREFIXES)."""
+    if not stripped:
+        return True
+    s = stripped.lstrip("\ufeff")  # a UTF-8 BOM before `// Copyright`
+    return (
+        s.startswith(_COMMENT_PREFIXES)
+        or s.startswith(_BOILERPLATE_PREFIXES)
+        or bool(_IMPORT_PATH_RE.match(s))
+    )
+
+
+def _leading_boilerplate_lines(path: Path) -> int:
+    """How many leading lines of *path* are all file-opening boilerplate.
+
+    Counts from line 1 while every line is blank, a comment, or a
+    file-opening statement, tracking multi-line block comments whose
+    continuation lines carry no comment marker (the Apache license
+    header in every Java/Go/C# file). Stops at the first real code
+    line. Returns 0 when the file cannot be read, so a duplicate
+    there is kept, never silently dropped.
+    """
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return 0
+    count = 0
+    in_block: str | None = None
+    for line in lines:
+        stripped = line.strip()
+        if in_block is not None:
+            count += 1
+            if _BLOCK_CLOSERS[in_block] in stripped:
+                in_block = None
+            continue
+        if not _is_boilerplate_line(stripped):
+            break
+        count += 1
+        s = stripped.lstrip("\ufeff")
+        # Only an opener at the START of the line opens a block: a
+        # `/*` mentioned inside a `#` comment must not swallow the
+        # lines below it into the header region.
+        for opener in _BLOCK_OPENERS:
+            if s.startswith(opener):
+                rest = s[len(opener):]
+                if _BLOCK_CLOSERS[opener] not in rest:
+                    in_block = opener
+                break
+    return count
+
+
+def _is_header_duplicate(first_rel: str, first_start: int, lines: int,
+                         second_rel: str, second_start: int,
+                         root: Path) -> bool:
+    """True when the duplicated block lies entirely inside the leading
+    boilerplate region (license header + imports) of BOTH files.
+
+    Every file in a project carries the same license header, so
+    jscpd reports it as "duplicated code" once per file pair — 230
+    of Slim's 342 findings, 75 of commons-cli's 156, 48 of zlib's
+    179. That is not duplication worth reporting: no logic is shared
+    and nothing can drift apart. A block that reaches any real code
+    line in either file is kept.
+    """
+    if first_start < 1 or second_start < 1 or lines < 1:
+        return False
+    first_end = first_start + lines - 1
+    second_end = second_start + lines - 1
+    return (
+        first_end <= _leading_boilerplate_lines(root / first_rel)
+        and second_end <= _leading_boilerplate_lines(root / second_rel)
     )
 
 
@@ -395,7 +518,9 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
     whole-project signal is the same code in two places that can
     drift apart. The runner keeps --min-tokens 20 (the default 50
     hides small-project duplication entirely); the normalizer filter
-    is what stops the flood.
+    is what stops the flood. Duplicates that lie entirely inside the
+    leading license/import header of both files are also dropped
+    (_is_header_duplicate): every file carries the same header.
     """
     findings: list[Finding] = []
     for dup in data.get("duplicates") or []:
@@ -413,6 +538,11 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
         ):
             continue
         lines = dup.get("lines")
+        if _is_header_duplicate(
+            first_rel, int(first.get("start") or 0), int(lines or 0),
+            second_rel, int(second.get("start") or 0), root,
+        ):
+            continue
         findings.append(Finding(
             tool="jscpd", rule_id="jscpd-duplicate", category="duplication",
             severity="Medium",

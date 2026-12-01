@@ -62,3 +62,51 @@ def test_non_zip_non_url_rejected(tmp_path):
     txt.write_text("hello\n", encoding="utf-8")
     with pytest.raises(ValueError, match="GitHub URL or a .zip"):
         input_mod.prepare_source(txt, tmp_path / "dest")
+
+
+def test_kotlin_and_swift_files_discovered(tmp_path):
+    """discover_files includes Kotlin/Swift/Scala sources: before the
+    2026-12-01 fix a Kotlin project scanned 0 files and reported
+    "done" (turbine), because .kt was not a source extension."""
+    for rel in ["src/Main.kt", "src/App.kts", "src/View.swift",
+                "src/Thing.scala", "src/notes.txt"]:
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x = 1\n", encoding="utf-8")
+    found = {p.as_posix() for p in input_mod.discover_files(tmp_path)}
+    assert found == {"src/Main.kt", "src/App.kts", "src/View.swift",
+                     "src/Thing.scala"}, f"unexpected files: {found}"
+
+
+def test_zip_single_top_level_dir_is_stripped(tmp_path):
+    """A ZIP whose files sit under one top-level folder (GitHub's
+    "Download ZIP" layout) extracts to the same layout as a clone:
+    the files land at <dest>/work, not <dest>/work/<folder>. Without
+    this the same project got different finding paths and different
+    Ruff isort results depending on how it was zipped."""
+    zip_path = tmp_path / "wrapped.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("myproj/main.py", "x = 1\n")
+        zf.writestr("myproj/sub/util.py", "y = 2\n")
+    work = input_mod.prepare_source(zip_path, tmp_path / "dest")
+    assert (work / "main.py").is_file()
+    assert (work / "sub" / "util.py").is_file()
+    assert not (work / "myproj").exists()
+
+
+def test_zip_flat_and_multi_top_level_untouched(tmp_path):
+    """A flat ZIP (files at the root) and a ZIP with several
+    top-level entries are left exactly as extracted."""
+    flat = tmp_path / "flat.zip"
+    with zipfile.ZipFile(flat, "w") as zf:
+        zf.writestr("main.py", "x = 1\n")
+    work = input_mod.prepare_source(flat, tmp_path / "dest1")
+    assert (work / "main.py").is_file()
+
+    multi = tmp_path / "multi.zip"
+    with zipfile.ZipFile(multi, "w") as zf:
+        zf.writestr("a/main.py", "x = 1\n")
+        zf.writestr("b/other.py", "y = 2\n")
+    work = input_mod.prepare_source(multi, tmp_path / "dest2")
+    assert (work / "a" / "main.py").is_file()
+    assert (work / "b" / "other.py").is_file()
