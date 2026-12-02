@@ -3,6 +3,102 @@
 History of the build, the test rounds, and the fixes. The README describes
 the project as it is now; this file records how it got there.
 
+## 2026-12-02 — Speed programme Phases 12 + 14 + progressive results (scan modes, performance panel, findings as they arrive)
+
+Three scan modes (Quick / Standard / Deep), a Performance panel on the
+results screen, and findings that appear while the scan is still running.
+Full suite green (263 tests: 248 existing + 15 new in
+`tests/test_scan_modes.py`). Samples re-verified end-to-end, CLI and API,
+scan → apply → rescan: Standard 13 / 8 / 59 (sample-python / sample-js /
+sample-deps, identical to the ground truth); Quick 12 / 7 / 5 — python
+loses 1 Lizard complexity finding, js loses 1 jscpd duplicate, deps loses
+54 (8 F1 dependency findings + Trivy + OSV findings; only the 5 own-rule
+R9/B4 findings remain).
+
+- **Phase 12 — scan modes** (`codescope/modes.py`, `scanner.py`,
+  `tools.py`, `store.py`, `cache.py`, `server.py`, `cli.py`,
+  `frontend/src/`). Quick runs own rules + Ruff + Biome only and lists
+  exactly what it skipped (Semgrep, Trivy, Gitleaks, OSV, Lizard, jscpd,
+  dependency checks); the UI says plainly it is not a complete security
+  audit. Standard is the default and reproduces current behaviour
+  exactly. Deep runs everything with fresh validation: it bypasses the
+  whole-scan project cache, the per-tool result caches (Semgrep, Lizard,
+  Gitleaks), the OSV whole-result cache, the registry cache (fresh live
+  lookups), and Ruff's persistent cache-dir; the per-file own-rule cache
+  is NOT bypassed — its entries are a pure function of (content,
+  config, versions), so re-parsing would give identical findings.
+  Cache correctness across modes: the whole-scan cache key now
+  includes the mode, and a Quick scan can never poison Standard/Deep
+  results — proven by a test (Quick then Standard yields the full
+  Standard finding set). Mode is a CLI flag (`--mode`, invalid mode
+  rejected), an API field (`POST /api/scans` + sample, unknown mode →
+  400 `invalid_mode`), and a selector on the scan input screen; it is
+  persisted per scan (scans + jobs tables) and shown in job status,
+  results, and the rescan (which inherits the previous scan's mode
+  unless one is named).
+- **Progressive results** (`GET /api/scans/{job_id}/findings?limit=&offset=`).
+  The FindingWriter already streams findings into SQLite, so the new
+  endpoint reads findings-so-far + severity counts from a separate
+  connection (WAL) without blocking the scan; the frontend polls it
+  every second during a run and shows live counts plus the first
+  findings, then transitions to the full results view. Time-to-first-
+  results on synth-big (Standard, via the API): first finding visible
+  at **10.2 s** (237 findings in the first flush; 21,268 by 10.8 s),
+  scan done at 139.1 s with 42,761 findings — 3 fewer than the CLI cold
+  run's 42,764, all three F1 dependency findings, because the live
+  PyPI lookups were incomplete for 4 of 105 dependencies in that run
+  (the job carries the "registry checks incomplete" warning; this is
+  the known live-registry drift, not a code difference).
+- **Phase 14 — Performance panel** (results screen, existing design
+  system, no new pages). Per scan: mode + duration + peak memory,
+  cache stats (hit rate, files reused / analyzed, tool findings
+  reused, warm reuse), mode coverage (what ran / what was skipped;
+  Deep noted as re-validated from scratch), and the 12 longest
+  profiler stages with a total. The data comes from the profiler JSON
+  and the cache summary already carried on the scan result — the
+  profiler schema is unchanged, and the API only ADDS fields
+  (`mode`, `skipped_checks`, `full_audit`, `cache`, `performance`).
+
+Benchmarks v5 (fresh JSONs under `~/workspace/repro/perf/synth-big-v5/`
+and `synth-huge-v5/`; finding keys are exact SHA-256 sets, Standard and
+Deep reproduce the v4 ground truth exactly on both datasets):
+
+| Dataset | Run | Wall | Peak RSS | Findings |
+|---|---|---|---|---|
+| big (3,033 files) | cold Standard | 127.3 s | 717 MiB | 42,764 |
+| big | cold Quick | 16.4 s | 514 MiB | 34,446 |
+| big | cold Deep | 122.0 s | 682 MiB | 42,764 |
+| big | warm Standard | 3.7 s | 33 MiB | 42,764 |
+| big | 1-file Standard | 20.7 s | 483 MiB | 42,764 |
+| huge (10,103 files) | cold Standard | 195.8 s | 2,893 MiB | 129,542 |
+| huge | cold Quick | 77.1 s | 2,741 MiB | 110,218 |
+| huge | cold Deep | 172.7 s | 2,905 MiB | 129,542 |
+| huge | warm Standard | 5.7 s | 45 MiB | 129,542 |
+| huge | 1-file Standard | 81.0 s | 2,501 MiB | 129,542 |
+
+Why the counts differ: Quick is short by 8,318 on big (jscpd 7,556 +
+OSV 451 + Trivy 237 + F1 74) and 19,324 on huge (jscpd 18,562 + OSV
+451 + Trivy 237 + F1 74) — exactly the checks Quick skips; Quick-only
+findings: 0 on both. Deep == Standard exactly on both datasets (same
+finding-key sets). Deep is slightly faster than Standard on cold runs
+because cold caches are empty anyway and Deep skips cache-store work;
+its cost would show on warm projects where Standard reuses. Quick on
+huge is still slow (77.1 s, 2,741 MiB) — Ruff normalisation dominates
+and the parse context still holds every AST + text (known limit,
+unchanged). Quick is 7.8× faster than Standard on big, 2.5× on huge.
+
+Still slow / unfinished, honestly: cold huge RSS 2,893 MiB; 1-file huge
+81.0 s (tool-bound, Semgrep ~20 s even for one file); Quick on huge
+77.1 s; live-browser painting of the new panels was NOT checked (no
+browser tool in this environment — `npm run build` passes and the new
+strings are present in the built output); the dependency-bump safe
+fixes in sample-deps are refused by the fixer ("no parseable version
+bump") — a pre-existing fixer limitation, not touched here; the
+`perf-scan-1.json` file in a v5 bench dir is overwritten by the last
+writer (cold Deep) because scan DBs share one directory — a
+pre-existing naming collision, the bench summary JSONs are the
+authoritative records.
+
 ## 2026-12-02 — Speed programme Phases 7, 9, 10, 13 (tool optimisation, two-track parallelism, SQLite streaming, persistent jobs + watchdog + real cancel)
 
 The original complaint is closed: a scan can no longer run past the

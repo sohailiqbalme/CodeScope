@@ -40,6 +40,101 @@ export interface JobTool {
   started_at?: string;
 }
 
+/** Scan modes (Phase 12): quick / standard / deep. */
+export type ScanMode = 'quick' | 'standard' | 'deep';
+
+export const SCAN_MODES: ScanMode[] = ['quick', 'standard', 'deep'];
+
+/** Plain-words description of each mode for the selector (mirrors
+ *  codescope/modes.py MODE_DESCRIPTIONS — the server is authoritative
+ *  for what a mode actually runs; this is only the label copy). */
+export const MODE_INFO: Record<ScanMode, { label: string; summary: string; detail: string }> = {
+  quick: {
+    label: 'Quick',
+    summary: 'Fast check — own rules, Ruff and Biome only.',
+    detail:
+      'Runs the own rules, Ruff and Biome. Skips Semgrep, Gitleaks, Trivy, OSV, Lizard, jscpd and the dependency checks. Not a complete security audit.',
+  },
+  standard: {
+    label: 'Standard',
+    summary: 'The full check — all rules and all tools.',
+    detail:
+      'Runs every check: the own rules, all eight external tools and the dependency checks, reusing valid cached results where safe and fresh. This is the default.',
+  },
+  deep: {
+    label: 'Deep',
+    summary: 'Full check with every tool re-validated from scratch.',
+    detail:
+      'Runs every check like Standard, but bypasses the tool-level result caches, so every configured tool re-validates from scratch. Slower; use it when you need a fresh, uncached answer.',
+  },
+};
+
+/** One check a scan mode did not run (Phase 12). */
+export interface SkippedCheck {
+  check: string;
+  label: string;
+  reason: string;
+}
+
+/** The cache summary of a finished scan (Phase 4 / 11). */
+export interface CacheSummary {
+  hits: number;
+  misses: number;
+  registry_hits: number;
+  registry_misses: number;
+  hit_rate: number | null;
+  analyzed: number;
+  reused: number;
+  deleted: number;
+  affected_files: string[];
+  project_id: string | null;
+  warm_reuse: boolean;
+  warm_reuse_scan_id: number | null;
+  tool_cached?: number;
+}
+
+/** One profiler stage (Phase 2 / 14): per-stage timings carried on
+ *  the scan result. The schema is the profiler's own — this type
+ *  only reads it. */
+export interface PerformanceStage {
+  name: string;
+  started_offset_ms: number;
+  duration_ms: number;
+  files: number;
+  bytes: number;
+  findings: number;
+  status: string;
+  peak_rss_kib: number;
+  skipped_reason?: string | null;
+  note?: string;
+}
+
+export interface PerformanceReport {
+  scan_id: number | null;
+  source: string;
+  started_at: string;
+  finished_at: string;
+  total_duration_ms: number;
+  peak_rss_kib: number;
+  totals: { files: number; bytes: number; findings: number };
+  cache: { hits: number; misses: number; note: string };
+  fingerprints: { files: number; bytes: number };
+  stages: PerformanceStage[];
+}
+
+/** Findings so far for a running scan (Phase 12 progressive results). */
+export interface PartialFindings {
+  job_id: string;
+  scan_id: number;
+  status: string;
+  complete: boolean;
+  total_so_far: number;
+  by_severity: Record<string, number>;
+  findings: Finding[];
+  limit: number;
+  offset: number;
+}
+
 export interface Job {
   job_id: string;
   source: string;
@@ -58,6 +153,9 @@ export interface Job {
   stage_elapsed_seconds?: number | null;
   /** Per-tool progress, once the tools track starts (Phase 13). */
   tools?: JobTool[];
+  /** Scan mode (Phase 12) + the checks it skips. */
+  mode?: ScanMode;
+  skipped_checks?: SkippedCheck[];
 }
 
 export type Severity = 'critical' | 'high' | 'medium' | 'low';
@@ -82,6 +180,12 @@ export interface ScanResults {
   scan_id: string;
   source: string;
   source_type: string;
+  /** Scan mode (Phase 12) + what it skipped; full_audit is false
+   *  for Quick — the UI must never call a Quick scan a complete
+   *  security audit. */
+  mode: ScanMode;
+  skipped_checks: SkippedCheck[];
+  full_audit: boolean;
   files_scanned: number;
   files_total: number;
   files_with_findings: number;
@@ -92,6 +196,10 @@ export interface ScanResults {
   by_tool: Record<string, number>;
   by_rule: Record<string, number>;
   warnings: string[];
+  /** Cache summary (Phase 14) and profiler report (Phase 14) for
+   *  the Performance panel; either may be null for old scans. */
+  cache?: CacheSummary | null;
+  performance?: PerformanceReport | null;
   findings: Finding[];
 }
 
@@ -111,6 +219,7 @@ export interface ApplyResponse {
 export interface RescanResponse {
   before_scan_id: string;
   after_scan_id: string;
+  mode?: ScanMode;
   resolved: number;
   remaining: number;
   resolved_findings: Finding[];
@@ -159,6 +268,10 @@ function normalizeResults(raw: Record<string, unknown>): ScanResults {
   const findings = ((raw.findings as Record<string, unknown>[]) ?? []).map(normalizeFinding);
   return {
     ...(raw as unknown as ScanResults),
+    // Phase 12 defaults for results recorded before modes existed.
+    mode: (raw.mode as ScanMode) ?? 'standard',
+    skipped_checks: (raw.skipped_checks as SkippedCheck[]) ?? [],
+    full_audit: (raw.full_audit as boolean | undefined) ?? true,
     totals: { findings: totals?.total ?? totals?.findings ?? findings.length },
     by_severity: bySeverity,
     findings,
@@ -205,30 +318,52 @@ export const api = {
     return request('/api/health');
   },
 
-  startGithubScan(url: string): Promise<StartScanResponse> {
+  startGithubScan(url: string, mode: ScanMode = 'standard'): Promise<StartScanResponse> {
     return request('/api/scans', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ source: url }),
+      body: JSON.stringify({ source: url, mode }),
     });
   },
 
-  startZipScan(file: File): Promise<StartScanResponse> {
+  startZipScan(file: File, mode: ScanMode = 'standard'): Promise<StartScanResponse> {
     const form = new FormData();
     form.append('file', file);
+    form.append('mode', mode);
     return request('/api/scans', { method: 'POST', body: form });
   },
 
-  startSampleScan(sample: string): Promise<StartScanResponse> {
+  startSampleScan(sample: string, mode: ScanMode = 'standard'): Promise<StartScanResponse> {
     return request('/api/scans/sample', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sample }),
+      body: JSON.stringify({ sample, mode }),
     });
   },
 
   getJob(jobId: string): Promise<Job> {
     return request(`/api/scans/${encodeURIComponent(jobId)}`);
+  },
+
+  /** Findings so far for a running scan (progressive results): the
+   *  first page + counts. Returns 409 while the scan row does not
+   *  exist yet — callers polling during a scan should retry. */
+  async getPartialFindings(
+    jobId: string,
+    limit = 10,
+    offset = 0,
+  ): Promise<PartialFindings> {
+    const raw = await request<Record<string, unknown>>(
+      `/api/scans/${encodeURIComponent(jobId)}/findings?limit=${limit}&offset=${offset}`,
+    );
+    const findings = ((raw.findings as Record<string, unknown>[]) ?? []).map(normalizeFinding);
+    const bySeverity: Record<string, number> = {};
+    for (const [k, v] of Object.entries(
+      (raw.by_severity as Record<string, number> | undefined) ?? {},
+    )) {
+      bySeverity[k.toLowerCase()] = v;
+    }
+    return { ...(raw as unknown as PartialFindings), findings, by_severity: bySeverity };
   },
 
   async getResults(jobId: string): Promise<ScanResults> {

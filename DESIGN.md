@@ -687,15 +687,20 @@ findings, via the whole-scan entry below.
 **Whole-scan reuse (``project_cache``).** The fingerprint covers
 EVERY non-excluded file in the working copy (``fingerprint_project``)
 — not just the rule-run list, because the tools read docs, lockfiles
-and workflow YAML too — plus config / versions. On a hit the new scan
-row points at the old scan via ``scans.reused_from_scan_id`` and
-``store.get_scan`` / ``fixer._load_scan_findings`` follow the
-pointer: finding rows are NEVER copied (a copy would duplicate the
-1.74 GB of R3 messages per warm scan on synth-huge). The scanner's
-own outputs (``perf-scan-*.json``, the scan DB itself when it lives
-inside the project) are excluded from the fingerprint and from the
-rule-run lists, or a previous scan's own report would invalidate
-every re-scan.
+and workflow YAML too — plus config / versions, so a hit means the
+whole project is unchanged. (Phase 12: the mode is part of the key
+as well — the PRIMARY KEY is (project_id, fp_hash, config_fp,
+versions_fp, mode), so a Quick scan's findings can only satisfy
+another Quick scan. Deep never reads or writes this table.) On a hit
+the new scan row points at the old scan via
+``scans.reused_from_scan_id`` and ``store.get_scan`` /
+``fixer._load_scan_findings`` follow the pointer: finding rows are
+NEVER copied (a copy would duplicate the 1.74 GB of R3 messages per
+warm scan on synth-huge). The scanner's own outputs
+(``perf-scan-*.json``, the scan DB itself when it lives inside the
+project) are excluded from the fingerprint and from the rule-run
+lists, or a previous scan's own report would invalidate every
+re-scan.
 
 **Result states.** Every scan result carries ``cache`` (hits,
 misses, registry hits/misses, hit rate, analyzed, reused, deleted,
@@ -1078,7 +1083,149 @@ and still showed "processing"). `codescope/server.py`:
   `ProgressScreen.tsx` renders the per-tool list and the cancel
   note now says the scan stops right away (running tools are
   killed). `frontend/dist/` is rebuilt (tsc + vite clean).
-  The progressive-results UI is the next worker's job, not this one.
+
+## Scan modes (speed programme, Phase 12, 2026-12-02)
+
+`codescope/modes.py` is the one place that defines the modes;
+scanner / tools / server / CLI all read it, so a mode's meaning
+cannot drift between layers.
+
+- **Quick** — discovery, fingerprinting, cached parsing, the own
+  (compiler / semantic) rules, Ruff and Biome. It skips Semgrep,
+  Gitleaks, Trivy, OSV, Lizard, jscpd and the dependency checks.
+  The skipped set is exact (`modes.QUICK_SKIPPED_CHECKS`:
+  {check, label, reason} per check) and is carried on the scan
+  result (`skipped_checks`), the job status, and the results
+  payload — and shown in the UI next to the words "Quick scan —
+  not a complete security audit". A Quick scan is NEVER labelled
+  a complete security audit, anywhere (result field
+  `full_audit: false`, CLI prints the "not checked" list).
+- **Standard** — the default: everything Quick runs, plus all
+  eight tools and the dependency checks, reusing valid cached
+  results where safe and fresh. Standard reproduces the pre-mode
+  behaviour exactly (same findings on the samples and fixtures;
+  verified: sample-deps 59, sample-python 13, sample-js 8).
+- **Deep** — everything Standard runs, with the tool-level result
+  caches bypassed so every configured tool re-validates from
+  scratch. Exactly which caches Deep bypasses, and why (see
+  `modes.DEEP_BYPASSED_CACHES`):
+  - `project_cache` (whole-scan reuse): Deep never reads it and
+    never stores a row — a Deep scan always validates from
+    scratch, so no later scan can reuse a Deep result as if it
+    were a Standard one.
+  - `tool_file_cache` (Semgrep / Lizard / Gitleaks per-file
+    findings): the tools re-run and store nothing.
+  - `tool_result_cache` (OSV whole result): ignored; OSV runs live.
+  - `registry_cache`: dependency registry answers are re-fetched
+    live instead of reusing TTL-bounded cached answers.
+  - Ruff's persistent per-project `--cache-dir`: Ruff runs with
+    `--no-cache`.
+  - NOT bypassed: the per-file own-rule cache (`file_cache`). Its
+    entries are a pure function of (content, config, versions),
+    so re-parsing would produce identical findings — bypassing
+    it would only cost time, not change the answer.
+
+  Mode is a scan parameter everywhere: CLI `--mode
+  quick|standard|deep` (argparse choices — an unknown mode is
+  rejected with exit code 2), API `POST /api/scans` accepts
+  `mode` in the JSON body or as a multipart form field (unknown
+  mode → 400 `invalid_mode`), `POST /api/scans/sample` accepts
+  `mode` in its JSON body, and the frontend input screen has a
+  mode selector. It is persisted per scan: `scans.mode` +
+  `scans.skipped_checks_json`, `jobs.mode` +
+  `jobs.skipped_checks_json` (both migrated in place), the scan
+  result dict, the job status, and the results payload.
+
+- **Cache correctness across modes (the critical rule).** A Quick
+  scan must never poison Standard / Deep results or vice versa.
+  The per-file own-rule cache is shared across modes and sound
+  (the own rules run in every mode; the key is content +
+  config + versions). The whole-scan cache is keyed by mode as
+  well as the project fingerprint: `project_cache`'s PRIMARY KEY
+  is now (project_id, fp_hash, config_fp, versions_fp, mode)
+  (`store._ensure_project_cache_mode` migrates old tables in
+  place — old rows read as `standard` — and `cache.lookup_project`
+  / `store_project` take a `mode` argument), so one project keeps
+  one warm-reuse row per mode and a Quick row can only satisfy
+  another Quick scan. The tool caches are keyed per tool and a
+  mode only runs — and therefore only reads / writes — the tools
+  it is allowed to use (`tools.run_all` takes `enabled_tools`;
+  a tool outside the set is reported as skipped with
+  `mode_skipped: True` and no warning — the scanner lists it in
+  `skipped_checks` instead). Quick never runs the dependency
+  checks, so it never reads or writes the registry cache.
+  Verified by test: Quick-then-Standard on sample-deps yields
+  the full Standard set (59), identical to a Standard-only
+  control run on a fresh database (Quick alone is 5).
+- **Re-scan keeps its mode.** `scanner.rescan(..., mode=None)`
+  inherits the previous scan's mode (read from the scan row);
+  an explicit mode re-scans in that mode. The API rescan
+  endpoint passes the job's mode; the CLI `--mode` overrides it.
+
+## Progressive results (speed programme, Phase 12, 2026-12-02)
+
+Findings are visible AS THEY ARRIVE instead of only when the scan
+finishes. The backend work was already done in Phase 10 (the
+FindingWriter streams findings into SQLite in batches during the
+scan; StoredFindings is DB-backed) — this phase only exposes it:
+
+- `GET /api/scans/{job_id}/findings?limit=&offset=` returns
+  `{job_id, scan_id, status, complete, total_so_far, by_severity,
+  findings: [{index, ...}], limit, offset}`. `complete` is True
+  only once the job is done; before that `total_so_far` and
+  `by_severity` grow as the scan progresses. A warm-reuse scan
+  follows the `reused_from_scan_id` pointer, like the results
+  endpoint. `limit` is clamped to 1–500 (default 100). 404 for an
+  unknown job; 409 while the scan row does not exist yet
+  (`job_not_started`). The read is a short indexed query on a
+  separate connection (WAL mode) — `store.count_scan_findings`
+  plus the new `store.count_scan_findings_by_severity` (answered
+  from the covering (scan_id, severity, category) index alone,
+  no finding messages read) — so polling it never blocks the
+  scan.
+- The scan id is known as soon as the scan row exists:
+  `scanner.scan` takes an optional `on_scan_id` callback, and
+  the server's `_run_scan` uses it to set `job["scan_id"]` (and
+  persist) at scan start instead of only after `scanner.scan`
+  returns.
+- Frontend: `App.tsx` polls `getPartialFindings(job_id, 10, 0)`
+  in the same 1 s tick as the job status (a 409 just means the
+  scan has not started yet — ignored, retried next tick) and
+  `ProgressScreen.tsx` shows live counts by severity plus the
+  first findings so far; on completion it clears the partial
+  state and the full results view takes over. Measured
+  time-to-first-results on synth-big (Standard): see the v5 bench
+  notes in the changelog (the first finding is visible once the
+  own rules' first batch flushes — the tools track is still
+  running).
+
+## Performance dashboard visibility (speed programme, Phase 14, 2026-12-02)
+
+Only what Phases 1–13 already require — no new navigation pages,
+no 3D view (that track is separate and queued). The data already
+existed; this phase surfaces it:
+
+- The results endpoint (`GET /api/scans/{job_id}/results`) ADDS
+  `cache` (the Phase 4 summary: hit rate, analyzed vs reused,
+  tool findings reused, warm reuse) and `performance` (the
+  profiler report as written to `perf-scan-<scan_id>.json`: per-
+  stage timings, file/byte/finding counts, peak RSS, cache
+  counts). The profiler JSON schema is UNCHANGED — the report is
+  loaded from disk (`server._load_performance`) and attached, not
+  reshaped. A missing report is `null`, not an error.
+- The job status ADDS `mode` and `skipped_checks` (Phase 12).
+- Frontend `ResultsScreen.tsx` gains a "Performance" panel
+  (existing card styles): mode + duration + peak memory, cache
+  stats (hit rate, files reused / analyzed, tool findings
+  reused, warm reuse), mode coverage (what ran / what was
+  skipped — the Quick warning again, or the Deep "re-validated
+  from scratch" note), and the 12 longest stages (name, time,
+  files, findings, status) with the total. `ProgressScreen.tsx`
+  shows the mode and, for Quick, the skipped-checks warning
+  while the scan runs. `frontend/dist/` is rebuilt (tsc + vite
+  clean); live-browser painting was NOT checked (no browser tool
+  in this environment) — the build passes and the new panels are
+  present in the built output.
 
 ## HTTP API (codescope/server.py, `python -m codescope serve`)
 
@@ -1091,16 +1238,20 @@ shape `{"error": "<code>", "detail": "<plain words>",
 - `POST /api/scans` — start a scan. JSON
   `{"source": "https://github.com/<owner>/<repo>"}` (optional trailing
   `.git` or `/`) or multipart form with a `file` field (a `.zip`).
-  Returns 202 `{"job_id", "status": "queued", "source"}`. Validation
+  Both accept an optional `mode` (`quick` | `standard` | `deep`,
+  default `standard`; unknown mode → 400 `invalid_mode`).
+  Returns 202 `{"job_id", "status": "queued", "source", "mode"}`. Validation
   failures are 400: bad/missing URL, non-ZIP upload (extension AND
   zip magic bytes), ZIP over MAX_ZIP_MB (200), empty ZIP, ZIP with no
   scannable files. An unreachable repo is NOT a 400: the job starts
   and fails visibly via the status endpoint with the clone error.
 - `POST /api/scans/sample` — JSON `{"sample": "sample-python" |
-  "sample-js" | "sample-deps"}`; the matching `samples/` directory is
+  "sample-js" | "sample-deps"}` (optional `mode` as above); the matching `samples/` directory is
   zipped on the fly and scanned. Same 202 shape.
 - `GET /api/scans/{job_id}` — pollable status: `{job_id, source,
-  source_type, status (queued|running|done|failed|cancelled|
+  source_type, mode (Phase 12), skipped_checks (Phase 12: the
+  checks this mode does not run — empty for standard / deep),
+  status (queued|running|done|failed|cancelled|
   cancelling), stage, stages (all 8 names, in order), stage_index,
   files_scanned, files_total, findings_so_far, elapsed_seconds,
   stage_elapsed_seconds (Phase 13: how long the current stage has
@@ -1110,12 +1261,21 @@ shape `{"error": "<code>", "detail": "<plain words>",
   (null or {error, detail, what_to_do}), cache (null until the scan
   finishes, then the Phase 4 cache summary: hits, misses, hit rate,
   analyzed, reused, warm_reuse)}`.
+- `GET /api/scans/{job_id}/findings?limit=&offset=` (Phase 12) —
+  findings so far, including while the scan is running: `{job_id,
+  scan_id, status, complete, total_so_far, by_severity, findings:
+  [{index, ...}], limit, offset}`. `complete` is True only once
+  the job is done. 404 for an unknown job; 409 while the scan row
+  does not exist yet. `limit` is clamped to 1–500 (default 100).
 - `GET /api/scans/{job_id}/results` — only when done (else 409).
   Full results loaded from the SQLite store (store.get_scan), so they
   survive a server restart: `{job_id, scan_id, source, source_type,
-  files_scanned, files_total, files_with_findings, duration_seconds,
-  totals: {total}, by_severity {Critical, High, Medium, Low},
-  by_category {}, by_tool {}, by_rule {}, warnings[], findings:
+  mode (Phase 12), skipped_checks (Phase 12), full_audit (Phase 12:
+  false for quick), files_scanned, files_total, files_with_findings,
+  duration_seconds, totals: {total}, by_severity {Critical, High,
+  Medium, Low}, by_category {}, by_tool {}, by_rule {}, warnings[],
+  cache (Phase 14: the cache summary), performance (Phase 14: the
+  profiler report, or null), findings:
   [{index (0-based, store order), tool, rule_id, category, severity,
   file, line, col, message, fix, safe_fix, status}]}`.
 - `POST /api/scans/{job_id}/apply` — JSON `{"finding": N}`. Applies
@@ -1129,8 +1289,9 @@ shape `{"error": "<code>", "detail": "<plain words>",
   directly with the incremental path (Phase 11:
   ``scanner.rescan`` — changed files re-analysed, unchanged files
   reused from cache, cross-file rules + tools re-run project-wide;
-  no ZIP round-trip) and compares with fixer.rescan_compare.
-  Returns `{before_scan_id, after_scan_id, resolved, remaining,
+  no ZIP round-trip) in the job's mode (Phase 12) and compares
+  with fixer.rescan_compare.
+  Returns `{before_scan_id, after_scan_id, mode, resolved, remaining,
   resolved_findings, remaining_findings, cache}` and the job's
   scan_id moves to the re-scan, so a second apply/rescan still
   works. No working copy -> 409. Runs in a worker thread

@@ -80,7 +80,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import fixer, scanner, store
+from . import fixer, modes, scanner, store
 from .config import EXCLUDE_DIRS, MANIFEST_FILES, MAX_ZIP_MB as _CONFIG_MAX_ZIP_MB
 from .config import MAX_CONCURRENT_SCANS as _CONFIG_MAX_CONCURRENT_SCANS
 from .config import SCAN_TIMEOUT_SECONDS as _CONFIG_SCAN_TIMEOUT_SECONDS
@@ -326,12 +326,18 @@ def _ensure_recovered() -> None:
 # -------------------------------------------------------------- job model
 
 def _new_job(job_id: str, job_dir: Path, display_source: str,
-             source_type: str, source_for_scan: str) -> dict:
+             source_type: str, source_for_scan: str,
+             mode: str = "standard") -> dict:
     return {
         "job_id": job_id,
         "source": display_source,
         "source_type": source_type,
         "source_for_scan": source_for_scan,
+        "mode": mode,
+        # Phase 12: the checks this mode does not run — shown in the
+        # UI next to the "not a complete security audit" warning for
+        # Quick scans (empty for standard / deep).
+        "skipped_checks": modes.skipped_checks(mode),
         "status": "queued",
         "stage": STAGES[0],
         "stage_index": 0,
@@ -399,6 +405,8 @@ def _job_status(job: dict) -> dict:
         "job_id": snapshot["job_id"],
         "source": snapshot["source"],
         "source_type": snapshot["source_type"],
+        "mode": snapshot.get("mode") or "standard",
+        "skipped_checks": list(snapshot.get("skipped_checks") or []),
         "status": snapshot["status"],
         "stage": snapshot["stage"],
         "stage_index": snapshot["stage_index"],
@@ -545,6 +553,14 @@ def _run_scan(job_id: str) -> None:
     def should_cancel() -> bool:
         return job["cancel_requested"]
 
+    def on_scan_id(scan_id: int) -> None:
+        # The scan row exists now, so the partial-findings endpoint
+        # can serve findings-so-far while the scan is still running
+        # (Phase 12 progressive results) — the scan_id used to be
+        # known only after scanner.scan returned.
+        job["scan_id"] = scan_id
+        _persist_job(job)
+
     def on_tool_event(tool: str, event: str, detail: dict) -> None:
         _record_tool_event(job, tool, event, detail)
         _persist_job(job)
@@ -555,6 +571,7 @@ def _run_scan(job_id: str) -> None:
             work_root=Path(job["work_root"]),
             progress_callback=progress, should_cancel=should_cancel,
             on_tool_event=on_tool_event, tool_handle=handle,
+            mode=job.get("mode") or "standard", on_scan_id=on_scan_id,
         )
     except scanner.ScanCancelled:
         _finish_job(job, "cancelled", error={
@@ -619,7 +636,7 @@ def _run_scan(job_id: str) -> None:
 
 def _launch_scan(display_source: str, source_type: str,
                  source_for_scan: str, job_id: str,
-                 job_dir: Path) -> JSONResponse:
+                 job_dir: Path, mode: str = "standard") -> JSONResponse:
     """Create the job and submit it, or 429 when 2 scans run already.
 
     The caller has already prepared the source (saved upload / zipped
@@ -635,7 +652,7 @@ def _launch_scan(display_source: str, source_type: str,
             429,
         )
     job = _new_job(job_id, job_dir, display_source, source_type,
-                   source_for_scan)
+                   source_for_scan, mode=mode)
     with _JOBS_LOCK:
         JOBS[job_id] = job
     _persist_job(job)
@@ -643,7 +660,7 @@ def _launch_scan(display_source: str, source_type: str,
     return JSONResponse(
         status_code=202,
         content={"job_id": job_id, "status": "queued",
-                 "source": display_source},
+                 "source": display_source, "mode": mode},
     )
 
 
@@ -687,10 +704,30 @@ def _zip_directory(src_dir: Path, zip_path: Path) -> None:
 
 class SampleRequest(BaseModel):
     sample: str
+    mode: str = "standard"
 
 
 class ApplyRequest(BaseModel):
     finding: int
+
+
+def _parse_mode(raw) -> tuple[str, JSONResponse | None]:
+    """Validate a requested scan mode (Phase 12).
+
+    Returns (mode, None) on success, or ("standard", error response)
+    when the mode is unknown — the scan never starts in that case.
+    """
+    if raw is None or raw == "":
+        return "standard", None
+    try:
+        return modes.validate_mode(raw), None
+    except ValueError as exc:
+        return "standard", _err(
+            "invalid_mode",
+            str(exc),
+            "Use one of: " + ", ".join(modes.SCAN_MODES) + ".",
+            400,
+        )
 
 
 @app.get("/api/health")
@@ -721,6 +758,9 @@ async def create_scan(request: Request):
         if content_type.startswith(("multipart/form-data",
                                     "application/x-www-form-urlencoded")):
             form = await request.form()
+            mode, mode_error = _parse_mode(form.get("mode"))
+            if mode_error is not None:
+                return mode_error
             if "file" not in form:
                 return _err(
                     "missing_file",
@@ -792,7 +832,8 @@ async def create_scan(request: Request):
                     "built artifact or an empty folder.",
                     400,
                 )
-            return _launch_scan(filename, "zip", str(dest), job_id, job_dir)
+            return _launch_scan(filename, "zip", str(dest), job_id, job_dir,
+                                mode=mode)
 
         # JSON body (also the fallback when no content type is given).
         try:
@@ -813,6 +854,9 @@ async def create_scan(request: Request):
                 "as JSON, or upload a .zip file.",
                 400,
             )
+        mode, mode_error = _parse_mode(body.get("mode"))
+        if mode_error is not None:
+            return mode_error
         source = body["source"]
         if not isinstance(source, str) or not _GITHUB_URL_RE.match(source.strip()):
             return _err(
@@ -823,7 +867,8 @@ async def create_scan(request: Request):
                 400,
             )
         source = source.strip()
-        return _launch_scan(source, "github", source, job_id, job_dir)
+        return _launch_scan(source, "github", source, job_id, job_dir,
+                            mode=mode)
     finally:
         # A validation failure above returns before the job is launched;
         # drop the job dir again (a launched job owns its dir).
@@ -841,12 +886,15 @@ async def create_sample_scan(payload: SampleRequest):
             "Use one of: " + ", ".join(SAMPLE_NAMES) + ".",
             400,
         )
+    mode, mode_error = _parse_mode(payload.mode)
+    if mode_error is not None:
+        return mode_error
     job_id, job_dir = _new_job_dir()
     try:
         zip_path = job_dir / "sample.zip"
         _zip_directory(SAMPLES_DIR / payload.sample, zip_path)
         return _launch_scan(payload.sample, "sample", str(zip_path),
-                            job_id, job_dir)
+                            job_id, job_dir, mode=mode)
     finally:
         if job_id not in JOBS:
             shutil.rmtree(job_dir, ignore_errors=True)
@@ -858,6 +906,87 @@ async def get_job_status(job_id: str):
     if isinstance(job, JSONResponse):
         return job
     return _job_status(job)
+
+
+@app.get("/api/scans/{job_id}/findings")
+async def get_partial_findings(job_id: str, limit: int = 100,
+                               offset: int = 0):
+    """Findings so far for a scan — including while it is running.
+
+    Progressive results (Phase 12): the scanner streams findings
+    into SQLite in batches during the scan (FindingWriter), so this
+    endpoint reads the rows committed so far instead of waiting for
+    the scan to finish. ``total_so_far`` and ``by_severity`` grow as
+    the scan progresses; ``complete`` is True only once the job is
+    done. A warm-reuse scan follows the ``reused_from_scan_id``
+    pointer, like the results endpoint. The read is a short indexed
+    query on a separate connection (WAL mode), so polling it never
+    blocks the scan. ``limit`` is clamped to 1–500 (default 100).
+    """
+    job = _get_job(job_id)
+    if isinstance(job, JSONResponse):
+        return job
+    scan_id = job.get("scan_id")
+    if scan_id is None:
+        return _err(
+            "job_not_started",
+            "This scan has not started yet, so it has no findings.",
+            "Wait a moment and ask again.",
+            409,
+        )
+    limit = max(1, min(int(limit), 500))
+    offset = max(0, int(offset))
+    conn = _open_conn()
+    try:
+        summary = store.get_scan_summary(conn, scan_id)
+        if summary is None:
+            return _err(
+                "scan_not_found",
+                f"Scan {scan_id} is not in the store.",
+                "Start a new scan.",
+                404,
+            )
+        read_scan_id = (summary.get("reused_from_scan_id")
+                        or scan_id)
+        total = store.count_scan_findings(conn, read_scan_id)
+        by_severity = store.count_scan_findings_by_severity(
+            conn, read_scan_id)
+    finally:
+        conn.close()
+    page = store.load_findings_page(db_path(), read_scan_id, limit, offset)
+    complete = job["status"] == "done"
+    return {
+        "job_id": job_id,
+        "scan_id": scan_id,
+        "status": job["status"],
+        "complete": complete,
+        "total_so_far": total,
+        "by_severity": by_severity,
+        "findings": [
+            {"index": offset + i, **f.to_dict()}
+            for i, f in enumerate(page)
+        ],
+        "limit": limit,
+        "offset": offset,
+    }
+
+
+def _load_performance(scan_id: int) -> dict | None:
+    """The profiler report for a scan (perf-scan-<id>.json), if it exists.
+
+    Phase 14: the results endpoint carries the per-stage timings,
+    cache counts and peak RSS the profiler already recorded, so the
+    UI's Performance panel needs no new backend work. A missing
+    report (e.g. a scan from before the profiler) is None, not an
+    error.
+    """
+    path = DATA_DIR / f"perf-scan-{scan_id}.json"
+    try:
+        with open(path, encoding="utf-8") as fh:
+            report = json.load(fh)
+        return report if isinstance(report, dict) else None
+    except (OSError, ValueError):
+        return None
 
 
 @app.get("/api/scans/{job_id}/results")
@@ -906,6 +1035,13 @@ async def get_job_results(job_id: str):
         "scan_id": scan_id,
         "source": job["source"],
         "source_type": job["source_type"],
+        # Phase 12: which mode produced these results and what it
+        # skipped (the record is authoritative; the job dict agrees).
+        "mode": record.get("mode") or job.get("mode") or "standard",
+        "skipped_checks": list(
+            record.get("skipped_checks") or job.get("skipped_checks") or []),
+        "full_audit": (record.get("mode") or job.get("mode")
+                       or "standard") != "quick",
         "files_scanned": record["files_scanned"],
         "files_total": record["files_total"],
         "files_with_findings": len({f["file"] for f in findings if f["file"]}),
@@ -916,6 +1052,11 @@ async def get_job_results(job_id: str):
         "by_tool": dict(by_tool),
         "by_rule": dict(by_rule),
         "warnings": list(job["warnings"]),
+        # Phase 14: the cache summary (hit rate, analyzed vs reused)
+        # and the profiler report (per-stage timings, peak RSS) for
+        # the Performance panel. Both are additive fields.
+        "cache": job.get("cache"),
+        "performance": _load_performance(scan_id),
         "findings": [
             {"index": i, **f} for i, f in enumerate(findings)
         ],
@@ -1019,7 +1160,8 @@ async def rescan_job(job_id: str):
     before_scan_id = job["scan_id"]
     try:
         result = await asyncio.to_thread(
-            scanner.rescan, str(db_path()), before_scan_id, work)
+            scanner.rescan, str(db_path()), before_scan_id, work,
+            mode=job.get("mode") or "standard")
     except ValueError as exc:
         return _err(
             "rescan_failed",
@@ -1049,6 +1191,7 @@ async def rescan_job(job_id: str):
     return {
         "before_scan_id": before_scan_id,
         "after_scan_id": after_scan_id,
+        "mode": result.get("mode") or job.get("mode") or "standard",
         "resolved": comparison["resolved"],
         "remaining": comparison["remaining"],
         "resolved_findings": comparison["resolved_findings"],

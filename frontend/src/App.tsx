@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, ApiError } from './api';
-import type { Job, ScanResults } from './api';
+import type { Job, PartialFindings, ScanMode, ScanResults } from './api';
 import ErrorPanel from './components/ErrorPanel';
 import InputScreen from './components/InputScreen';
 import ProgressScreen from './components/ProgressScreen';
@@ -53,6 +53,11 @@ export default function App() {
   const [theme, setTheme] = useState<Theme>(initialTheme);
   const [job, setJob] = useState<Job | null>(null);
   const [results, setResults] = useState<ScanResults | null>(null);
+  /** The selected scan mode (Phase 12), kept on the input screen. */
+  const [mode, setMode] = useState<ScanMode>('standard');
+  /** Findings so far for the running scan (Phase 12 progressive
+   *  results) — polled alongside the job status, cleared on done. */
+  const [partial, setPartial] = useState<PartialFindings | null>(null);
   const [appError, setAppError] = useState<AppError | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [submittingSample, setSubmittingSample] = useState<string | null>(null);
@@ -147,7 +152,9 @@ export default function App() {
   }, []);
 
   /** Poll the job every second while it runs; ends in results, a failure
-   *  panel, or a cancelled state — never a stuck spinner. */
+   *  panel, or a cancelled state — never a stuck spinner. The partial
+   *  findings are polled in the same tick, so findings appear as they
+   *  arrive instead of only when the scan finishes (Phase 12). */
   useEffect(() => {
     if (screen !== 'progress' || !job) return;
     if (job.status !== 'queued' && job.status !== 'running' && job.status !== 'cancelling') return;
@@ -158,6 +165,7 @@ export default function App() {
         .then((next) => {
           setJob(next);
           if (next.status === 'done') {
+            setPartial(null);
             api
               .getResults(next.job_id)
               .then((res) => {
@@ -179,6 +187,7 @@ export default function App() {
               });
           } else if (next.status === 'failed') {
             const e = next.error;
+            setPartial(null);
             forgetJob();
             setAppError({
               title: 'Scan failed',
@@ -209,6 +218,10 @@ export default function App() {
           });
           setScreen('input');
         });
+      // Progressive results: findings so far, in the same tick as the
+      // status poll. A 409 here just means the scan row does not
+      // exist yet — ignore it and retry on the next tick.
+      api.getPartialFindings(job.job_id, 10, 0).then(setPartial).catch(() => undefined);
     }, 1000);
 
     return () => clearInterval(timer);
@@ -235,7 +248,10 @@ export default function App() {
         elapsed_seconds: 0,
         warnings: [],
         error: null,
+        mode,
+        skipped_checks: [],
       });
+      setPartial(null);
       setScreen('progress');
       // Fetch the real job record immediately so stages appear at once.
       api.getJob(res.job_id).then(setJob).catch(() => undefined);
@@ -257,20 +273,20 @@ export default function App() {
   }
 
   function handleGithub(url: string) {
-    const run = () => void submit(() => api.startGithubScan(url));
+    const run = () => void submit(() => api.startGithubScan(url, mode));
     lastSubmitRef.current = run;
     run();
   }
 
   function handleZip(file: File) {
-    const run = () => void submit(() => api.startZipScan(file));
+    const run = () => void submit(() => api.startZipScan(file, mode));
     lastSubmitRef.current = run;
     run();
   }
 
   function handleSample(sample: string) {
     setSubmittingSample(sample);
-    const run = () => void submit(() => api.startSampleScan(sample));
+    const run = () => void submit(() => api.startSampleScan(sample, mode));
     lastSubmitRef.current = run;
     run();
   }
@@ -301,6 +317,7 @@ export default function App() {
     forgetJob();
     setJob(null);
     setResults(null);
+    setPartial(null);
     setAppError(null);
     setCancelling(false);
     setScreen('input');
@@ -368,12 +385,14 @@ export default function App() {
             onSample={handleSample}
             submitting={submitting}
             submittingSample={submittingSample}
+            mode={mode}
+            onModeChange={setMode}
           />
         ) : null}
 
         {screen === 'progress' && job ? (
           <>
-            <ProgressScreen job={job} cancelling={cancelling} onCancel={() => void handleCancel()} />
+            <ProgressScreen job={job} partial={partial} cancelling={cancelling} onCancel={() => void handleCancel()} />
             {jobCancelled ? (
               <div className="cancel-actions">
                 <button type="button" className="btn btn-primary" onClick={resetToInput}>

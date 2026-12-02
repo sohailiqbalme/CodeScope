@@ -1179,7 +1179,9 @@ def run_all(root, timeout: int = TOOL_TIMEOUT, profiler=None, cache=None,
             project_id: str | None = None, project_fps: dict | None = None,
             rule_files=None, manifest_fp: str | None = None,
             on_event=None, on_tool_done=None, handle: ToolRunHandle | None = None,
-            workers: int | None = None) -> dict[str, dict]:
+            workers: int | None = None,
+            enabled_tools: set[str] | frozenset[str] | None = None,
+            bypass_cache: bool = False) -> dict[str, dict]:
     """Run every tool once on the working copy at ``root``.
 
     Returns {tool: {ok, returncode, stdout, stderr, elapsed,
@@ -1218,13 +1220,33 @@ def run_all(root, timeout: int = TOOL_TIMEOUT, profiler=None, cache=None,
     timed out). Per-tool durations overlap in wall time — they sum
     to more than the ``tools`` wall stage, by design. Passing no
     profiler changes nothing about the results.
+
+    Scan modes (Phase 12): *enabled_tools* (default: all of
+    TOOL_KEYS) selects which tools run at all — a tool outside the
+    set is reported as skipped with ``mode_skipped`` True and a
+    ``skipped_reason`` of "not run in this scan mode" (the scanner
+    lists it in the scan's ``skipped_checks`` instead of warning
+    about it). *bypass_cache* (Deep mode) runs every enabled tool
+    from scratch: the per-file tool caches, the OSV whole-result
+    cache and Ruff's persistent cache-dir are all ignored — the
+    runners are called as if no cache existed, so nothing is read
+    from or written to the tool caches (see codescope/modes.py for
+    the full list of caches Deep bypasses and why).
     """
     root = Path(root)
     if handle is None:
         handle = ToolRunHandle()
     if workers is None:
         workers = TOOL_WORKERS
-    versions_fp = cache.versions_fp if cache is not None else ""
+    if enabled_tools is None:
+        enabled_tools = frozenset(TOOL_KEYS)
+    else:
+        enabled_tools = frozenset(enabled_tools)
+    # Deep mode: the tool runners see no cache at all — they run
+    # whole-project / live, and store nothing (see the docstring).
+    effective_cache = None if bypass_cache else cache
+    effective_project_id = None if bypass_cache else project_id
+    versions_fp = effective_cache.versions_fp if effective_cache is not None else ""
     manifest_fp = manifest_fp or osv_manifest_fingerprint(project_fps)
 
     def _emit(tool, event, detail=None):
@@ -1235,33 +1257,49 @@ def run_all(root, timeout: int = TOOL_TIMEOUT, profiler=None, cache=None,
                 logger.warning("tool event callback failed for %s", tool)
 
     def _run_key(key: str) -> dict:
+        # Phase 12: a tool the scan mode does not run is reported as
+        # skipped (never executed) — the scanner lists it in the
+        # scan's skipped_checks instead of warning about it.
+        if key not in enabled_tools:
+            result = {"ok": False, "returncode": None, "stdout": "",
+                      "stderr": "", "elapsed": 0.0,
+                      "skipped_reason": "not run in this scan mode",
+                      "mode_skipped": True, "command": None}
+            _emit(key, "skipped",
+                  {"reason": "not run in this scan mode"})
+            if on_tool_done is not None:
+                try:
+                    on_tool_done(key, result)
+                except Exception:
+                    logger.warning("on_tool_done callback failed for %s", key)
+            return result
         _emit(key, "started")
         try:
             if key == "semgrep":
-                result = _run_semgrep(root, timeout, handle, cache=cache,
-                                      project_id=project_id,
+                result = _run_semgrep(root, timeout, handle, cache=effective_cache,
+                                      project_id=effective_project_id,
                                       project_fps=project_fps,
                                       versions_fp=versions_fp)
             elif key == "trivy":
                 result = _run_trivy(root, timeout, handle)
             elif key == "gitleaks":
                 result = _run_gitleaks_cached(root, timeout, handle,
-                                              cache=cache,
-                                              project_id=project_id,
+                                              cache=effective_cache,
+                                              project_id=effective_project_id,
                                               project_fps=project_fps,
                                               versions_fp=versions_fp)
             elif key == "ruff":
                 result = _run_ruff(root, timeout, handle,
-                                   project_id=project_id)
+                                   project_id=effective_project_id)
             elif key == "lizard":
-                result = _run_lizard(root, timeout, handle, cache=cache,
-                                     project_id=project_id,
+                result = _run_lizard(root, timeout, handle, cache=effective_cache,
+                                     project_id=effective_project_id,
                                      rule_files=rule_files,
                                      project_fps=project_fps,
                                      versions_fp=versions_fp)
             elif key == "osv":
-                result = _run_osv(root, timeout, handle, cache=cache,
-                                  project_id=project_id,
+                result = _run_osv(root, timeout, handle, cache=effective_cache,
+                                  project_id=effective_project_id,
                                   manifest_fp=manifest_fp,
                                   versions_fp=versions_fp)
             else:

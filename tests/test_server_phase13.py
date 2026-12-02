@@ -76,7 +76,8 @@ def test_watchdog_kills_stuck_scan_at_cap(client, monkeypatch):
     def slow_run_all(root, timeout=300, profiler=None, cache=None,
                      project_id=None, project_fps=None, rule_files=None,
                      manifest_fp=None, on_event=None, on_tool_done=None,
-                     handle=None, workers=None):
+                     handle=None, workers=None,
+                     enabled_tools=None, bypass_cache=False):
         if on_event is not None:
             on_event("semgrep", "started", {})
         # A tool that never finishes on its own — like the original
@@ -113,7 +114,8 @@ def test_cancel_during_tool_kills_subprocess(client, monkeypatch):
     def sleepy_run_all(root, timeout=300, profiler=None, cache=None,
                        project_id=None, project_fps=None, rule_files=None,
                        manifest_fp=None, on_event=None, on_tool_done=None,
-                       handle=None, workers=None):
+                       handle=None, workers=None,
+                     enabled_tools=None, bypass_cache=False):
         # A real subprocess, registered on the handle exactly like
         # _run_one does — cancel() must kill this process group.
         proc = subprocess.Popen(
@@ -235,7 +237,8 @@ def test_live_scan_recovery_after_kill(client, monkeypatch):
     def stuck_run_all(root, timeout=300, profiler=None, cache=None,
                       project_id=None, project_fps=None, rule_files=None,
                       manifest_fp=None, on_event=None, on_tool_done=None,
-                      handle=None, workers=None):
+                      handle=None, workers=None,
+                     enabled_tools=None, bypass_cache=False):
         if on_event is not None:
             on_event("semgrep", "started", {})
         # Block until the test ends the "process" — the worker never
@@ -291,7 +294,8 @@ def test_per_tool_timeout_is_a_warning_not_a_hang(client, monkeypatch):
     def canned_run_all(root, timeout=300, profiler=None, cache=None,
                        project_id=None, project_fps=None, rule_files=None,
                        manifest_fp=None, on_event=None, on_tool_done=None,
-                       handle=None, workers=None):
+                       handle=None, workers=None,
+                     enabled_tools=None, bypass_cache=False):
         results = {}
         for key in tools.TOOL_KEYS:
             if key == "semgrep":
@@ -334,7 +338,8 @@ def test_two_track_overlap_tools_start_before_rules_finish(client,
     def slow_tools(root, timeout=300, profiler=None, cache=None,
                    project_id=None, project_fps=None, rule_files=None,
                    manifest_fp=None, on_event=None, on_tool_done=None,
-                   handle=None, workers=None):
+                   handle=None, workers=None,
+                     enabled_tools=None, bypass_cache=False):
         events.append(("tools_start", time.monotonic()))
         time.sleep(2)
         return {}

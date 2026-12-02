@@ -1,6 +1,6 @@
 import { Fragment, useMemo, useState } from 'react';
 import { api, formatDuration } from '../api';
-import type { Finding, RescanResponse, ScanResults, Severity } from '../api';
+import type { Finding, PerformanceStage, RescanResponse, ScanResults, Severity } from '../api';
 import ErrorPanel from './ErrorPanel';
 
 const SEVERITIES: Severity[] = ['critical', 'high', 'medium', 'low'];
@@ -11,6 +11,128 @@ const SEVERITY_LABEL: Record<Severity, string> = {
   medium: 'Medium',
   low: 'Low',
 };
+
+const MODE_LABEL: Record<string, string> = {
+  quick: 'Quick',
+  standard: 'Standard',
+  deep: 'Deep',
+};
+
+function formatMib(kib: number): string {
+  return `${(kib / 1024).toFixed(0)} MiB`;
+}
+
+function formatMs(ms: number): string {
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+/** The Performance panel (Phase 14): per-stage timings from the
+ *  profiler report already carried on the results, cache stats, and
+ *  mode coverage. Shows the longest stages first; the full stage
+ *  list is in the perf-scan-<id>.json report next to the database. */
+function PerformancePanel({ results }: { results: ScanResults }) {
+  const perf = results.performance;
+  const cache = results.cache;
+  const stages: PerformanceStage[] = perf?.stages ?? [];
+  const longest = [...stages]
+    .filter((s) => s.duration_ms > 0)
+    .sort((a, b) => b.duration_ms - a.duration_ms)
+    .slice(0, 12);
+  const hitRate =
+    cache?.hit_rate != null ? `${Math.round(cache.hit_rate * 100)}%` : '—';
+  return (
+    <section className="card perf-card" aria-label="Performance">
+      <h3>Performance</h3>
+      <p className="scan-source">
+        <strong>Mode:</strong> {MODE_LABEL[results.mode] ?? results.mode}
+        {' · '}
+        <strong>Finished in:</strong> {formatDuration(results.duration_seconds)}
+        {perf ? (
+          <>
+            {' · '}
+            <strong>Peak memory:</strong> {formatMib(perf.peak_rss_kib)}
+          </>
+        ) : null}
+      </p>
+      {cache ? (
+        <dl className="progress-stats">
+          <div>
+            <dt>Cache hit rate</dt>
+            <dd>{hitRate}</dd>
+          </div>
+          <div>
+            <dt>Files reused</dt>
+            <dd>{cache.reused}</dd>
+          </div>
+          <div>
+            <dt>Files analyzed</dt>
+            <dd>{cache.analyzed}</dd>
+          </div>
+          <div>
+            <dt>Tool findings reused</dt>
+            <dd>{cache.tool_cached ?? 0}</dd>
+          </div>
+          <div>
+            <dt>Warm reuse</dt>
+            <dd>{cache.warm_reuse ? `Yes (scan ${cache.warm_reuse_scan_id})` : 'No'}</dd>
+          </div>
+        </dl>
+      ) : null}
+      {results.mode === 'quick' ? (
+        <div className="coverage-box" role="note">
+          <strong>Quick scan — not a complete security audit.</strong>
+          <p>This scan did not check:</p>
+          <ul>
+            {(results.skipped_checks ?? []).map((s) => (
+              <li key={s.check}>{s.label}</li>
+            ))}
+          </ul>
+          <p>Run a Standard scan for the full check.</p>
+        </div>
+      ) : (
+        <p className="muted">
+          {results.mode === 'deep'
+            ? 'Deep scan — every check ran, with every tool re-validated from scratch (no cached tool results reused).'
+            : 'Standard scan — every check ran.'}
+        </p>
+      )}
+      {longest.length > 0 ? (
+        <>
+          <h4>Longest stages</h4>
+          <table className="perf-table">
+            <thead>
+              <tr>
+                <th scope="col">Stage</th>
+                <th scope="col">Time</th>
+                <th scope="col">Files</th>
+                <th scope="col">Findings</th>
+                <th scope="col">Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              {longest.map((s) => (
+                <tr key={s.name}>
+                  <td className="file-cell">{s.name}</td>
+                  <td>{formatMs(s.duration_ms)}</td>
+                  <td>{s.files}</td>
+                  <td>{s.findings}</td>
+                  <td>{s.status}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <p className="muted">
+            Showing the {longest.length} longest of {stages.length} stages
+            {perf ? ` · total ${formatMs(perf.total_duration_ms)}` : ''}.
+          </p>
+        </>
+      ) : (
+        <p className="muted">No per-stage timings were recorded for this scan.</p>
+      )}
+    </section>
+  );
+}
 
 interface ResultsScreenProps {
   results: ScanResults;
@@ -153,7 +275,7 @@ export default function ResultsScreen({ results, onNewScan }: ResultsScreenProps
       <section className="results-head">
         <h2>Scan results</h2>
         <p className="scan-source">
-          <strong>Source:</strong> {results.source} · finished in {formatDuration(results.duration_seconds)}
+          <strong>Source:</strong> {results.source} · {MODE_LABEL[results.mode] ?? results.mode} scan · finished in {formatDuration(results.duration_seconds)}
         </p>
         <div className="results-actions">
           <button type="button" className="btn btn-primary" disabled={rescanning} onClick={() => void doRescan()}>
@@ -181,6 +303,8 @@ export default function ResultsScreen({ results, onNewScan }: ResultsScreenProps
           </ul>
         </div>
       ) : null}
+
+      <PerformancePanel results={results} />
 
       {rescanResult ? (
         <section className="card rescan-card" aria-live="polite">

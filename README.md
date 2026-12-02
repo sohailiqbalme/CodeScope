@@ -98,7 +98,8 @@ All commands run from the repo root with the venv activated.
 
 ```bash
 # Scan a project (GitHub URL or .zip file)
-python -m codescope scan <github-url-or-zip> [--db PATH] [--work-dir PATH]
+python -m codescope scan <github-url-or-zip> [--db PATH] [--work-dir PATH] \
+    [--mode quick|standard|deep]
 
 # Open the web app (API server + built frontend)
 python -m codescope serve            # http://127.0.0.1:8000
@@ -110,9 +111,9 @@ python -m codescope apply --scan 1 --finding 9 --db /tmp/demo.db \
 
 # Re-scan the working copy and compare with the earlier scan
 # (incremental: only changed files are re-analysed; --full forces
-# a complete re-analysis)
+# a complete re-analysis; --mode overrides the previous scan's mode)
 python -m codescope rescan --scan 1 --db /tmp/demo.db \
-    --work-dir /tmp/demo-work/work [--full]
+    --work-dir /tmp/demo-work/work [--full] [--mode quick|standard|deep]
 
 # Refresh the Trivy vulnerability DB (scans skip the update so scan
 # time never includes a download) and the pinned Semgrep ruleset
@@ -139,6 +140,41 @@ reports how many files were reused vs freshly analyzed, and the
 performance report (`perf-scan-<id>.json`, next to the database)
 carries the cache hit rate.
 
+## Scan modes
+
+Every scan runs in one of three modes (`--mode` on the CLI, a `mode`
+field on the API, a selector on the web app's input screen). Standard
+is the default.
+
+| Mode | What it checks | What it skips |
+|---|---|---|
+| **Quick** | Own rules, Ruff, Biome | Semgrep, Gitleaks, Trivy, OSV, Lizard, jscpd, dependency checks |
+| **Standard** | Everything: own rules, all eight tools, dependency checks | Nothing |
+| **Deep** | Everything Standard checks | Nothing — but every tool re-validates from scratch, ignoring the cached tool results |
+
+A Quick scan is fast, but it is **not a complete security audit** —
+the scan output, the job status and the results screen all say so
+plainly and list exactly what was not checked. Use Standard for the
+full check. Use Deep when you need a fresh, uncached answer (for
+example after updating the Trivy database or the Semgrep ruleset):
+Deep bypasses the whole-scan cache, the per-file tool caches, the
+OSV whole-result cache, the registry cache, and Ruff's persistent
+cache directory. A Quick scan can never poison a Standard or Deep
+result: the whole-scan cache is keyed by mode as well as by project
+fingerprint, and a mode only reads the tool caches of the tools it
+runs — verified by test (Quick-then-Standard on sample-deps yields
+the full Standard set of 59 findings). A re-scan keeps the previous
+scan's mode unless another one is named.
+
+While a scan runs, its findings appear **as they arrive**: the web
+app shows live counts by severity and the first findings so far on
+the progress screen, and the API exposes them at
+`GET /api/scans/{job_id}/findings` (see below). When the scan
+finishes, the full results take over. The results screen also has a
+**Performance** panel showing the scan mode and coverage, cache
+stats (hit rate, files reused vs analyzed), peak memory, and the
+longest pipeline stages.
+
 ## Web app and API
 
 `python -m codescope serve` starts the API server (FastAPI + uvicorn)
@@ -149,16 +185,17 @@ frontend has not been built yet, the front page says so instead:
 cd frontend && npm install && npm run build
 ```
 
-In the web app you start a scan from a GitHub URL, a `.zip` upload, or
+In the web app you pick a scan mode, then start a scan from a GitHub URL, a `.zip` upload, or
 one of the bundled samples; watch its progress live (fetching, parsing,
-own rules, dependencies, external tools); read the findings with their
-severity, file, line and suggested fix; apply safe fixes one by one to
+own rules, dependencies, external tools) with findings appearing as
+they arrive; read the findings with their severity, file, line and suggested fix; apply safe fixes one by one to
 the working copy; and re-scan to prove a fix worked. A scan can be
 cancelled while it runs — cancel stops it right away (any running
 tool is killed, not left to finish) — and a scan that runs past the
 20-minute cap is stopped by a watchdog that names the stage it died
 in. A refresh re-attaches to the running scan instead of losing it.
-At most two scans run at once.
+At most two scans run at once. The results screen has a Performance
+panel (mode and coverage, cache stats, peak memory, longest stages).
 
 The same API the web app uses is open under `/api`:
 
@@ -167,8 +204,9 @@ The same API the web app uses is open under `/api`:
 | `GET /api/health` | `{"status": "ok"}` |
 | `GET /api/scans` | Past scans, newest first |
 | `POST /api/scans` | Start a scan: JSON `{"source": "https://github.com/owner/repo"}` or a `.zip` upload in the `file` field; `POST /api/scans/sample` scans a bundled sample |
-| `GET /api/scans/{job_id}` | Live status and progress of one scan |
-| `GET /api/scans/{job_id}/results` | Full findings once the scan is done |
+| `GET /api/scans/{job_id}` | Live status and progress of one scan (includes `mode` and `skipped_checks`) |
+| `GET /api/scans/{job_id}/findings?limit=&offset=` | Findings so far — also while the scan is still running (`total_so_far`, `by_severity`, `complete`) |
+| `GET /api/scans/{job_id}/results` | Full findings once the scan is done (includes `mode`, `skipped_checks`, `cache`, `performance`) |
 | `POST /api/scans/{job_id}/apply` | Apply one safe fix (`{"finding": N}`) |
 | `POST /api/scans/{job_id}/rescan` | Re-scan the working copy and compare |
 | `POST /api/scans/{job_id}/cancel` | Cancel a running scan |
@@ -195,7 +233,9 @@ for trying CodeScope without any real project:
   `requests` 2.18.0, `moment`, `lodash` 3.10.0), all imported and used
   in the code. `clean.py` is clean.
 
-Measured results on the samples (real CLI runs, zipped first):
+Measured results on the samples (real CLI runs, zipped first, Standard
+mode — the default; Quick gives fewer findings, e.g. sample-python 12
+and sample-deps 5, because it skips the security and dependency checks):
 
 | Sample | Files | Findings | Critical | High | Medium | Low |
 |---|---:|---:|---:|---:|---:|---:|
@@ -223,7 +263,7 @@ file, and assert the clean file has none.
 
 ```bash
 .venv/bin/python -m pytest tests/ -q
-# 157 passed
+# 263 passed
 ```
 
 ## Limits

@@ -37,7 +37,9 @@ CREATE TABLE IF NOT EXISTS scans (
     status TEXT NOT NULL DEFAULT 'running',
     files_scanned INTEGER NOT NULL DEFAULT 0,
     files_total INTEGER NOT NULL DEFAULT 0,
-    total_findings INTEGER NOT NULL DEFAULT 0
+    total_findings INTEGER NOT NULL DEFAULT 0,
+    mode TEXT NOT NULL DEFAULT 'standard',
+    skipped_checks_json TEXT NOT NULL DEFAULT '[]'
 );
 CREATE TABLE IF NOT EXISTS findings (
     id INTEGER PRIMARY KEY,
@@ -99,7 +101,8 @@ CREATE TABLE IF NOT EXISTS project_cache (
     scan_id INTEGER NOT NULL,
     manifest_hash TEXT,
     created_at REAL NOT NULL,
-    PRIMARY KEY (project_id, fp_hash, config_fp, versions_fp)
+    mode TEXT NOT NULL DEFAULT 'standard',
+    PRIMARY KEY (project_id, fp_hash, config_fp, versions_fp, mode)
 );
 CREATE TABLE IF NOT EXISTS registry_cache (
     ecosystem TEXT NOT NULL,
@@ -164,7 +167,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     warnings_json TEXT NOT NULL DEFAULT '[]',
     error_json TEXT,
     tools_json TEXT NOT NULL DEFAULT '[]',
-    cache_json TEXT
+    cache_json TEXT,
+    mode TEXT NOT NULL DEFAULT 'standard',
+    skipped_checks_json TEXT NOT NULL DEFAULT '[]'
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
 """
@@ -211,6 +216,86 @@ def _ensure_scans_error(conn: sqlite3.Connection) -> None:
         conn.commit()
 
 
+def _ensure_scans_mode(conn: sqlite3.Connection) -> None:
+    """Add the scans.mode / scans.skipped_checks_json columns (Phase 12).
+
+    The mode is stored per scan so the history (and a re-scan) knows
+    which mode produced these findings; the skipped-checks list is
+    the exact set of checks that mode did not run.
+    """
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(scans)")]
+    if "mode" not in cols:
+        conn.execute(
+            "ALTER TABLE scans ADD COLUMN mode TEXT NOT NULL DEFAULT 'standard'"
+        )
+        conn.commit()
+    if "skipped_checks_json" not in cols:
+        conn.execute(
+            "ALTER TABLE scans ADD COLUMN skipped_checks_json TEXT"
+            " NOT NULL DEFAULT '[]'"
+        )
+        conn.commit()
+
+
+def _ensure_project_cache_mode(conn: sqlite3.Connection) -> None:
+    """Add mode to the project_cache key (Phase 12).
+
+    A whole-scan warm-reuse row must only satisfy a scan in the
+    same mode: a Quick scan's findings (no Semgrep, no Trivy, ...)
+    reused by a Standard scan would silently drop findings. The
+    PRIMARY KEY gains ``mode``, so one project keeps one warm-reuse
+    row per mode. Existing rows are 'standard' (the only mode that
+    existed before). The table is rebuilt once — project_cache is
+    small (one row per project fingerprint), so this is cheap — and
+    the function is a no-op once the column exists.
+    """
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(project_cache)")]
+    if not cols or "mode" in cols:
+        return
+    conn.execute(
+        "ALTER TABLE project_cache ADD COLUMN mode TEXT NOT NULL"
+        " DEFAULT 'standard'"
+    )
+    conn.execute(
+        "CREATE TABLE project_cache_new ("
+        " project_id TEXT NOT NULL,"
+        " fp_hash TEXT NOT NULL,"
+        " config_fp TEXT NOT NULL,"
+        " versions_fp TEXT NOT NULL,"
+        " scan_id INTEGER NOT NULL,"
+        " manifest_hash TEXT,"
+        " created_at REAL NOT NULL,"
+        " mode TEXT NOT NULL DEFAULT 'standard',"
+        " PRIMARY KEY (project_id, fp_hash, config_fp, versions_fp, mode))"
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO project_cache_new"
+        " (project_id, fp_hash, config_fp, versions_fp, scan_id,"
+        "  manifest_hash, created_at, mode)"
+        " SELECT project_id, fp_hash, config_fp, versions_fp, scan_id,"
+        " manifest_hash, created_at, mode FROM project_cache"
+    )
+    conn.execute("DROP TABLE project_cache")
+    conn.execute("ALTER TABLE project_cache_new RENAME TO project_cache")
+    conn.commit()
+
+
+def _ensure_jobs_mode(conn: sqlite3.Connection) -> None:
+    """Add the jobs.mode / jobs.skipped_checks_json columns (Phase 12)."""
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(jobs)")]
+    if "mode" not in cols:
+        conn.execute(
+            "ALTER TABLE jobs ADD COLUMN mode TEXT NOT NULL DEFAULT 'standard'"
+        )
+        conn.commit()
+    if "skipped_checks_json" not in cols:
+        conn.execute(
+            "ALTER TABLE jobs ADD COLUMN skipped_checks_json TEXT"
+            " NOT NULL DEFAULT '[]'"
+        )
+        conn.commit()
+
+
 def ensure_jobs_table(conn: sqlite3.Connection) -> None:
     """Create the Phase 13 jobs table (+ the scans.error column).
 
@@ -221,6 +306,9 @@ def ensure_jobs_table(conn: sqlite3.Connection) -> None:
     _ensure_files_total(conn)
     _ensure_reused_from(conn)
     _ensure_scans_error(conn)
+    _ensure_scans_mode(conn)
+    _ensure_project_cache_mode(conn)
+    _ensure_jobs_mode(conn)
     conn.execute(
         "INSERT OR IGNORE INTO cache_meta (key, value)"
         " VALUES ('store_schema_version', ?)",
@@ -275,6 +363,8 @@ def ensure_cache_tables(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
     _ensure_files_total(conn)
     _ensure_reused_from(conn)
+    _ensure_scans_mode(conn)
+    _ensure_project_cache_mode(conn)
     conn.execute(
         "INSERT OR IGNORE INTO cache_meta (key, value)"
         " VALUES ('cache_schema_version', '1')"
@@ -323,6 +413,10 @@ def init_db(path) -> sqlite3.Connection:
     _ensure_reused_from(conn)
     # Phase 13: scan failure reason + persistent jobs table.
     _ensure_scans_error(conn)
+    # Phase 12: scan mode + skipped checks + per-mode project cache.
+    _ensure_scans_mode(conn)
+    _ensure_project_cache_mode(conn)
+    _ensure_jobs_mode(conn)
     conn.execute(
         "INSERT OR IGNORE INTO cache_meta (key, value)"
         " VALUES ('cache_schema_version', '1')"
@@ -336,12 +430,24 @@ def init_db(path) -> sqlite3.Connection:
     return conn
 
 
-def create_scan(conn: sqlite3.Connection, source: str, source_type: str) -> int:
-    """Insert a scan row (status 'running') and return its id."""
+def create_scan(conn: sqlite3.Connection, source: str, source_type: str,
+                mode: str = "standard",
+                skipped_checks: list | None = None) -> int:
+    """Insert a scan row (status 'running') and return its id.
+
+    ``mode`` / ``skipped_checks`` (Phase 12) record which scan mode
+    produced this scan and exactly which checks it did not run.
+    Callers may pass a raw connection to an old database (see
+    test_store_migrates_old_database): the mode columns are added
+    here first, like files_total in :func:`set_files_scanned`.
+    """
+    _ensure_scans_mode(conn)
     cur = conn.execute(
-        "INSERT INTO scans (source, source_type, started_at, status)"
-        " VALUES (?, ?, ?, 'running')",
-        (source, source_type, _now()),
+        "INSERT INTO scans (source, source_type, started_at, status,"
+        " mode, skipped_checks_json)"
+        " VALUES (?, ?, ?, 'running', ?, ?)",
+        (source, source_type, _now(), mode,
+         json.dumps(list(skipped_checks or []), separators=(",", ":"))),
     )
     conn.commit()
     return int(cur.lastrowid)
@@ -577,6 +683,24 @@ def count_scan_findings(conn: sqlite3.Connection, scan_id: int,
     return int(row[0]) if row else 0
 
 
+def count_scan_findings_by_severity(conn: sqlite3.Connection,
+                                    scan_id: int,
+                                    reused_from: int | None = None) -> dict:
+    """Severity counts for one scan (following the warm-reuse pointer).
+
+    Answered from the covering index (scan_id, severity, category)
+    alone — no finding messages are read, so it is cheap enough to
+    poll while a scan is still running (Phase 12 progressive
+    results).
+    """
+    rows = conn.execute(
+        "SELECT severity, COUNT(*) FROM findings WHERE scan_id = ?"
+        " GROUP BY severity",
+        (reused_from if reused_from is not None else scan_id,),
+    ).fetchall()
+    return {severity: int(n) for severity, n in rows}
+
+
 def load_findings_page(db_path, scan_id: int, limit: int,
                        offset: int) -> list[Finding]:
     """One page of a scan's findings, in stored order."""
@@ -700,8 +824,9 @@ def save_job(conn: sqlite3.Connection, job: dict) -> None:
         " (job_id, source, source_type, source_for_scan, status, stage,"
         "  stage_index, files_scanned, files_total, findings_so_far,"
         "  started_at, finished_at, duration_seconds, scan_id, work_root,"
-        "  warnings_json, error_json, tools_json, cache_json)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "  warnings_json, error_json, tools_json, cache_json, mode,"
+        "  skipped_checks_json)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             job["job_id"], job["source"], job["source_type"],
             job["source_for_scan"], job["status"], job.get("stage") or "",
@@ -716,6 +841,8 @@ def save_job(conn: sqlite3.Connection, job: dict) -> None:
             _json.dumps(list(job.get("tools") or [])),
             _json.dumps(job["cache"]) if job.get("cache") is not None
             else None,
+            job.get("mode") or "standard",
+            _json.dumps(list(job.get("skipped_checks") or [])),
         ),
     )
     conn.commit()
@@ -729,7 +856,8 @@ def load_job(conn: sqlite3.Connection, job_id: str) -> dict | None:
         "SELECT job_id, source, source_type, source_for_scan, status,"
         " stage, stage_index, files_scanned, files_total, findings_so_far,"
         " started_at, finished_at, duration_seconds, scan_id, work_root,"
-        " warnings_json, error_json, tools_json, cache_json"
+        " warnings_json, error_json, tools_json, cache_json, mode,"
+        " skipped_checks_json"
         " FROM jobs WHERE job_id = ?",
         (job_id,),
     ).fetchone()
@@ -738,7 +866,8 @@ def load_job(conn: sqlite3.Connection, job_id: str) -> dict | None:
     (jid, source, source_type, source_for_scan, status, stage,
      stage_index, files_scanned, files_total, findings_so_far,
      started_at, finished_at, duration_seconds, scan_id, work_root,
-     warnings_json, error_json, tools_json, cache_json) = row
+     warnings_json, error_json, tools_json, cache_json, mode,
+     skipped_checks_json) = row
     # Rebuild the monotonic clock fields from the stored wall times:
     # elapsed = now - started_at (a re-attached job shows the time
     # since it started, including across a server restart).
@@ -776,6 +905,8 @@ def load_job(conn: sqlite3.Connection, job_id: str) -> dict | None:
         "cancel_requested": False,
         "tools": _json.loads(tools_json or "[]"),
         "cache": _json.loads(cache_json) if cache_json else None,
+        "mode": mode or "standard",
+        "skipped_checks": _json.loads(skipped_checks_json or "[]"),
     }
 
 
@@ -856,19 +987,26 @@ def get_scan_summary(conn: sqlite3.Connection, scan_id: int) -> dict | None:
     """One scan's metadata without its findings (no materialisation)."""
     _ensure_files_total(conn)
     _ensure_reused_from(conn)
+    _ensure_scans_mode(conn)
     row = conn.execute(
         "SELECT id, source, source_type, started_at, finished_at, status,"
-        " files_scanned, files_total, total_findings, reused_from_scan_id"
+        " files_scanned, files_total, total_findings, reused_from_scan_id,"
+        " mode, skipped_checks_json"
         " FROM scans WHERE id = ?",
         (scan_id,),
     ).fetchone()
     if row is None:
         return None
+    try:
+        skipped_checks = json.loads(row[11] or "[]")
+    except (ValueError, TypeError):
+        skipped_checks = []
     return {
         "id": row[0], "source": row[1], "source_type": row[2],
         "started_at": row[3], "finished_at": row[4], "status": row[5],
         "files_scanned": row[6], "files_total": row[7],
         "total_findings": row[8], "reused_from_scan_id": row[9],
+        "mode": row[10] or "standard", "skipped_checks": skipped_checks,
     }
 
 
@@ -878,24 +1016,33 @@ def get_scan(conn: sqlite3.Connection, scan_id: int) -> dict | None:
     A warm-reuse scan (``reused_from_scan_id`` set) returns the
     source scan's findings — the rows were never copied, so the
     pointer is followed here. ``reused_from_scan_id`` is included
-    in the returned dict (None for a normal scan).
+    in the returned dict (None for a normal scan), as are ``mode``
+    and ``skipped_checks`` (Phase 12).
     """
     _ensure_files_total(conn)
     _ensure_reused_from(conn)
+    _ensure_scans_mode(conn)
     row = conn.execute(
         "SELECT id, source, source_type, started_at, finished_at, status,"
-        " files_scanned, files_total, total_findings, reused_from_scan_id"
+        " files_scanned, files_total, total_findings, reused_from_scan_id,"
+        " mode, skipped_checks_json"
         " FROM scans WHERE id = ?",
         (scan_id,),
     ).fetchone()
     if row is None:
         return None
+    try:
+        skipped_checks = json.loads(row[11] or "[]")
+    except (ValueError, TypeError):
+        skipped_checks = []
     scan = {
         "id": row[0], "source": row[1], "source_type": row[2],
         "started_at": row[3], "finished_at": row[4], "status": row[5],
         "files_scanned": row[6], "files_total": row[7],
         "total_findings": row[8],
         "reused_from_scan_id": row[9],
+        "mode": row[10] or "standard",
+        "skipped_checks": skipped_checks,
     }
     finding_rows = conn.execute(
         "SELECT tool, rule_id, category, severity, file, line, col,"
@@ -917,16 +1064,18 @@ def get_scan(conn: sqlite3.Connection, scan_id: int) -> dict | None:
 def list_scans(conn: sqlite3.Connection) -> list[dict]:
     """Return scan summaries (no findings), newest first."""
     _ensure_files_total(conn)
+    _ensure_scans_mode(conn)
     rows = conn.execute(
         "SELECT id, source, source_type, started_at, finished_at, status,"
-        " files_scanned, files_total, total_findings FROM scans ORDER BY id DESC"
+        " files_scanned, files_total, total_findings, mode FROM scans"
+        " ORDER BY id DESC"
     ).fetchall()
     return [
         {
             "id": r[0], "source": r[1], "source_type": r[2],
             "started_at": r[3], "finished_at": r[4], "status": r[5],
             "files_scanned": r[6], "files_total": r[7],
-            "total_findings": r[8],
+            "total_findings": r[8], "mode": r[9] or "standard",
         }
         for r in rows
     ]
@@ -936,6 +1085,7 @@ __all__ = ["init_db", "apply_pragmas", "create_scan", "save_findings",
            "set_files_scanned", "get_scan", "get_scan_summary",
            "list_scans", "ensure_cache_tables", "mark_scan_reused",
            "FindingWriter", "StoredFindings", "count_scan_findings",
-           "load_findings_page", "save_job", "load_job", "list_jobs",
+           "count_scan_findings_by_severity", "load_findings_page",
+           "save_job", "load_job", "list_jobs",
            "recover_crashed_jobs", "ensure_jobs_table",
            "STORE_SCHEMA_VERSION"]

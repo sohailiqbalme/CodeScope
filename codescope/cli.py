@@ -66,7 +66,7 @@ def cmd_scan(args) -> int:
         return 2
     try:
         result = scanner.scan(args.source, db_path=args.db,
-                              work_root=args.work_dir)
+                              work_root=args.work_dir, mode=args.mode)
     except Exception as exc:  # scanner failures must not traceback the CLI
         print(f"scan failed: {exc}", file=sys.stderr)
         return 1
@@ -79,11 +79,20 @@ def cmd_scan(args) -> int:
               "source. Give a GitHub URL or a .zip file.", file=sys.stderr)
         return 1
     sev, cat, files = _scan_summary(findings)
-    print(f"Scan {result.get('scan_id')} complete: "
+    mode = result.get("mode", "standard")
+    print(f"Scan {result.get('scan_id')} complete ({mode} mode): "
           f"{result.get('files_scanned', files)} source files scanned "
           f"(of {result.get('files_total', '?')} files in project), "
           f"findings in {result.get('files_with_findings', files)} files, "
           f"{len(findings)} findings")
+    skipped = result.get("skipped_checks") or []
+    if skipped:
+        # A Quick scan is never a complete security audit: say
+        # plainly what was NOT checked.
+        print("Quick scan — not a complete security audit. Not checked: "
+              + ", ".join(s.get("label", s.get("check", "?"))
+                          for s in skipped) + ".")
+        print("Run a Standard scan for the full check.")
     print("By severity: " + ", ".join(
         f"{s}: {sev.get(s, 0)}"
         for s in ("Critical", "High", "Medium", "Low")))
@@ -241,7 +250,7 @@ def cmd_rescan(args) -> int:
         return 2
     try:
         result = scanner.rescan(args.db, args.scan, work_dir,
-                                use_cache=not args.full)
+                                use_cache=not args.full, mode=args.mode)
     except ValueError as exc:
         print(f"cannot re-scan: {exc}", file=sys.stderr)
         return 2
@@ -250,7 +259,8 @@ def cmd_rescan(args) -> int:
         return 1
     comparison = result["comparison"]
     cache = result.get("cache") or {}
-    print(f"Re-scan {result['after_scan_id']} complete: "
+    print(f"Re-scan {result['after_scan_id']} complete "
+          f"({result.get('mode', 'standard')} mode): "
           f"{comparison['resolved']} resolved, "
           f"{comparison['remaining']} remaining "
           f"(of {comparison['resolved'] + comparison['remaining']} "
@@ -328,6 +338,11 @@ def build_parser() -> argparse.ArgumentParser:
                         help=f"SQLite database path (default: {DEFAULT_DB})")
     p_scan.add_argument("--work-dir", default=None,
                         help="Directory for the working copy")
+    p_scan.add_argument(
+        "--mode", default="standard", choices=("quick", "standard", "deep"),
+        help="Scan mode: quick (own rules + Ruff + Biome only — not a "
+             "complete security audit), standard (the full check, default), "
+             "deep (full check with every tool re-validated from scratch).")
     p_scan.set_defaults(func=cmd_scan)
 
     p_serve = sub.add_parser("serve", help="Start the API server + web app.")
@@ -355,6 +370,9 @@ def build_parser() -> argparse.ArgumentParser:
                           help="Working-copy directory to re-scan")
     p_rescan.add_argument("--full", action="store_true",
                           help="Force a full re-analysis (ignore the cache)")
+    p_rescan.add_argument(
+        "--mode", default=None, choices=("quick", "standard", "deep"),
+        help="Scan mode for the re-scan (default: the previous scan's mode).")
     p_rescan.set_defaults(func=cmd_rescan)
 
     p_trivy = sub.add_parser(

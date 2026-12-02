@@ -19,7 +19,7 @@ import threading
 import zipfile
 from pathlib import Path
 
-from . import future, normalizer, profiler as profiler_mod, store, tools
+from . import future, modes, normalizer, profiler as profiler_mod, store, tools
 from .config import (EXCLUDE_DIRS, MANIFEST_FILES, SCAN_TIMEOUT_SECONDS,
                        SOURCE_EXTENSIONS, TOOL_TIMEOUT)
 from .models import Finding
@@ -360,7 +360,8 @@ def _warn_trivy_uv_lock(conn, scan_id: int, warnings: list[str]) -> None:
 def scan(source: str, db_path, work_root=None, progress_callback=None,
          should_cancel=None, profiler=None, use_cache=True,
          project_id=None, previous_scan_id=None,
-         on_tool_event=None, tool_handle=None) -> dict:
+         on_tool_event=None, tool_handle=None,
+         mode: str = "standard", on_scan_id=None) -> dict:
     """Run a full scan and persist it. Returns the summary dict:
 
     {scan_id, source, files_scanned, files_total,
@@ -447,7 +448,27 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
     - files_total: every file in the working copy except caches,
       venvs and .git — the files the external tools can report on.
     - files_with_findings: distinct files with at least one finding.
+
+    Scan modes (Phase 12, see :mod:`codescope.modes`) — ``mode``
+    (default ``"standard"``): ``"quick"`` runs the own rules +
+    Ruff + Biome only and skips the security / dependency /
+    duplication checks (listed in the result's ``skipped_checks``;
+    a Quick scan is never a complete security audit);
+    ``"standard"`` runs everything and reproduces the pre-mode
+    behaviour exactly; ``"deep"`` runs everything with the
+    tool-level result caches bypassed. An unknown mode raises
+    ValueError. ``on_scan_id`` (optional) is called with the new
+    scan id as soon as the scan row exists, so the server can
+    expose partial results for the running scan. The result
+    carries ``mode``, ``skipped_checks`` ([{check, label, reason}]
+    — empty for standard / deep) and ``full_audit`` (False for
+    quick) alongside the usual keys.
     """
+    # Validate the mode before any work (and before the scan row
+    # exists): an unknown mode is a caller error, not a failed scan.
+    mode = modes.validate_mode(mode)
+    skipped_checks = modes.skipped_checks(mode)
+    full_audit = modes.is_full_audit(mode)
     warnings: list[str] = []
     if profiler is None:
         profiler = profiler_mod.ScanProfiler(source=source)
@@ -455,8 +476,14 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
         conn = store.init_db(db_path)
     source_type = "github" if _is_url(source) else \
         "zip" if str(source).endswith(".zip") else "local"
-    scan_id = store.create_scan(conn, source, source_type)
+    scan_id = store.create_scan(conn, source, source_type, mode=mode,
+                                skipped_checks=skipped_checks)
     profiler.scan_id = scan_id
+    if on_scan_id is not None:
+        try:
+            on_scan_id(scan_id)
+        except Exception:
+            logger.warning("on_scan_id callback failed for scan %s", scan_id)
     files: list = []
     files_total = 0
     # Cache state (Phase 4 / 11): filled in after discovery; the
@@ -512,7 +539,11 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
         """
         tool_results[tool] = result
         skipped = result.get("skipped_reason")
-        if skipped:
+        if result.get("mode_skipped"):
+            # Phase 12: the mode did not run this tool — it is
+            # listed in the scan's skipped_checks, not a warning.
+            pass
+        elif skipped:
             if skipped.startswith("timeout"):
                 tool_warnings.append(
                     f"{_TOOL_DISPLAY_NAMES.get(tool, tool)} timed out after "
@@ -570,7 +601,9 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
                     project_fps=project_fps, rule_files=files,
                     manifest_fp=tools.osv_manifest_fingerprint(project_fps),
                     on_event=on_tool_event, on_tool_done=_on_tool_done,
-                    handle=_handle)
+                    handle=_handle,
+                    enabled_tools=modes.tools_for_mode(mode),
+                    bypass_cache=modes.bypasses_caches(mode))
             finally:
                 conn_b.close()
         except tools.ToolCancelled as exc:
@@ -622,6 +655,8 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
                 "performance_path": str(perf_path) if perf_path else None,
                 "cache": cache_summary,
                 "file_states": file_states,
+                "mode": mode, "skipped_checks": skipped_checks,
+                "full_audit": full_audit,
             }
 
         # Fresh vendored state for this working copy (the detector caches
@@ -705,8 +740,14 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
                         project_fps, discovery.manifests)
                     st.files = len(project_fps)
                 cache_obj = cache_mod.Cache(conn)
-                reused_scan_id = cache_obj.lookup_project(
-                    resolved_project_id, project_fp_hash)
+                # Phase 12: Deep never reuses a whole-scan result —
+                # it always validates from scratch. Other modes look
+                # up under their own mode (see cache.lookup_project):
+                # a Quick row can only satisfy another Quick scan.
+                reused_scan_id = None
+                if modes.uses_whole_scan_cache(mode):
+                    reused_scan_id = cache_obj.lookup_project(
+                        resolved_project_id, project_fp_hash, mode=mode)
                 if reused_scan_id is not None:
                     reused = store.get_scan_summary(conn, reused_scan_id)
                     if reused is not None and reused.get("status") == "done":
@@ -755,6 +796,8 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
                                 str(perf_path) if perf_path else None),
                             "cache": cache_summary,
                             "file_states": file_states,
+                            "mode": mode, "skipped_checks": skipped_checks,
+                            "full_audit": full_audit,
                         }
             except Exception as exc:  # a cache failure must not kill the scan
                 logger.warning("cache unavailable, running uncached: %s", exc)
@@ -983,17 +1026,26 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
                             "could not be imported (see log for the reason)")
             logger.warning("core rules skipped: symbol_table/rules not available")
 
-        # 2. Future-error dependency checks (F1).
+        # 2. Future-error dependency checks (F1) — every mode except
+        # Quick (Phase 12). Deep re-fetches the registry live: the
+        # registry cache is bypassed, so its answers are fresh, not
+        # TTL-bounded cached ones (see modes.DEEP_BYPASSED_CACHES).
         _report(progress_callback, should_cancel,
                 "Checking dependencies", 4, len(files), _live_findings())
-        try:
-            writer.add(future.check_dependencies(
-                root, files, profiler=profiler, warnings=warnings,
-                manifest_paths=[p.as_posix() for p in discovery.manifests],
-                cache=cache_obj, project_id=resolved_project_id))
-        except Exception as exc:
-            warnings.append(f"dependency check failed: {exc}")
-            logger.warning("dependency check failed: %s", exc)
+        if not modes.runs_dependency_checks(mode):
+            profiler.record(
+                "dependency_checks", 0.0, status="skipped",
+                note="not run in quick mode — see skipped_checks")
+        else:
+            try:
+                writer.add(future.check_dependencies(
+                    root, files, profiler=profiler, warnings=warnings,
+                    manifest_paths=[p.as_posix() for p in discovery.manifests],
+                    cache=None if modes.bypasses_caches(mode) else cache_obj,
+                    project_id=resolved_project_id))
+            except Exception as exc:
+                warnings.append(f"dependency check failed: {exc}")
+                logger.warning("dependency check failed: %s", exc)
 
         # 3. External tools (Track B) — join here. The tools have
         # been running since discovery; the "Running external tools"
@@ -1022,10 +1074,15 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
                                " scan; this stage is only the final flush")
         # Record this scan as the findings source for its whole-project
         # fingerprint, so a no-change re-scan reuses it (Phase 4).
-        if cache_obj is not None and project_fp_hash is not None:
+        # Phase 12: Deep never stores a whole-scan row — it always
+        # validates from scratch, so no later scan can reuse a Deep
+        # result as if it were a Standard one. Other modes store
+        # under their own mode (see cache.store_project).
+        if (cache_obj is not None and project_fp_hash is not None
+                and modes.uses_whole_scan_cache(mode)):
             cache_obj.store_project(
                 resolved_project_id, project_fp_hash, scan_id,
-                manifest_hash=manifest_hash)
+                manifest_hash=manifest_hash, mode=mode)
     except tools.ToolCancelled as exc:
         # Cancel / watchdog kill from Track B: the tool subprocesses
         # are already dead; drop the partial findings and report the
@@ -1142,6 +1199,8 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
         "performance_path": str(perf_path) if perf_path else None,
         "cache": cache_summary,
         "file_states": file_states,
+        "mode": mode, "skipped_checks": skipped_checks,
+        "full_audit": full_audit,
     }
 
 
@@ -1149,7 +1208,8 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
 
 def rescan(db_path, previous_scan_id: int, work_dir,
            use_cache: bool = True, progress_callback=None,
-           should_cancel=None, profiler=None) -> dict:
+           should_cancel=None, profiler=None,
+           mode: str | None = None) -> dict:
     """Incrementally re-scan a working copy and diff against a previous scan.
 
     This is the Phase 11 verification path behind ``codescope rescan``
@@ -1165,11 +1225,14 @@ def rescan(db_path, previous_scan_id: int, work_dir,
     message — a fix that shifts lines does not count as resolved
     unless the finding is really gone).
 
-    Returns the :func:`scan` result dict plus ``comparison``,
-    ``resolved`` and ``remaining``. ``use_cache=False`` forces a full
-    re-analysis (the fallback when incremental validation is not
-    sound, or when the caller asks for it). Raises ValueError when
-    the previous scan does not exist.
+    ``mode`` (Phase 12) defaults to the previous scan's mode, so a
+    re-scan re-checks with the same coverage the first scan had; an
+    explicit mode re-scans in that mode instead. Returns the
+    :func:`scan` result dict plus ``comparison``, ``resolved`` and
+    ``remaining``. ``use_cache=False`` forces a full re-analysis
+    (the fallback when incremental validation is not sound, or when
+    the caller asks for it). Raises ValueError when the previous
+    scan does not exist.
     """
     from . import cache as cache_mod
     from . import fixer
@@ -1185,6 +1248,11 @@ def rescan(db_path, previous_scan_id: int, work_dir,
         previous = store.get_scan(conn, previous_scan_id)
         if previous is None:
             raise ValueError(f"no scan with id {previous_scan_id}")
+        if mode is None:
+            # Phase 12: a re-scan keeps the previous scan's mode
+            # unless the caller names another one.
+            mode = previous.get("mode") or "standard"
+        mode = modes.validate_mode(mode)
         row = conn.execute(
             "SELECT project_id FROM project_cache WHERE scan_id = ?",
             (previous_scan_id,),
@@ -1201,7 +1269,7 @@ def rescan(db_path, previous_scan_id: int, work_dir,
                   progress_callback=progress_callback,
                   should_cancel=should_cancel, profiler=profiler,
                   use_cache=use_cache, project_id=inherited_project_id,
-                  previous_scan_id=previous_scan_id)
+                  previous_scan_id=previous_scan_id, mode=mode)
     comparison = fixer.rescan_compare(
         db_path, previous_scan_id, result["scan_id"])
     result["comparison"] = comparison

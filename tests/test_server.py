@@ -203,6 +203,8 @@ def done_job(tmp_path_factory):
                 "findings_so_far", "elapsed_seconds",
                 "stage_elapsed_seconds", "tools", "performance_path",
                 "warnings", "error", "cache",
+                # Phase 12: the scan mode + the checks it skips.
+                "mode", "skipped_checks",
             }, body
             # Phase 4: the job status carries the cache summary (hit
             # rate, analyzed vs reused) — None until the scan finishes.

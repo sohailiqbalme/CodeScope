@@ -1,8 +1,11 @@
-import type { Job, JobTool } from '../api';
-import { formatDuration } from '../api';
+import type { Job, JobTool, PartialFindings } from '../api';
+import { MODE_INFO, formatDuration } from '../api';
 
 interface ProgressScreenProps {
   job: Job;
+  /** Findings so far for the running scan (Phase 12 progressive
+   *  results) — null until the first poll returns. */
+  partial?: PartialFindings | null;
   /** True while the cancel request is in flight ("Cancelling…"). */
   cancelling: boolean;
   onCancel: () => void;
@@ -34,7 +37,7 @@ function toolDisplayName(tool: string): string {
   return TOOL_DISPLAY_NAMES[tool] ?? tool;
 }
 
-export default function ProgressScreen({ job, cancelling, onCancel }: ProgressScreenProps) {
+export default function ProgressScreen({ job, partial, cancelling, onCancel }: ProgressScreenProps) {
   const stages = job.stages ?? [];
   const totalStages = stages.length;
   const doneStages = Math.min(job.stage_index, totalStages);
@@ -42,6 +45,12 @@ export default function ProgressScreen({ job, cancelling, onCancel }: ProgressSc
     totalStages > 0 ? Math.round((doneStages / totalStages) * 100) : 0;
 
   const cancelled = job.status === 'cancelled' || job.status === 'cancelling';
+  const mode = job.mode ?? 'standard';
+  const skipped = job.skipped_checks ?? [];
+  // Live severity counts from the partial endpoint (more precise
+  // than findings_so_far: they only count findings actually stored).
+  const liveBySeverity = partial?.by_severity ?? {};
+  const liveTotal = partial?.total_so_far ?? 0;
 
   return (
     <section className="card progress-card" aria-live="polite">
@@ -54,7 +63,29 @@ export default function ProgressScreen({ job, cancelling, onCancel }: ProgressSc
       </h2>
       <p className="scan-source">
         <strong>Source:</strong> {job.source}
+        {' · '}
+        <strong>Mode:</strong> {MODE_INFO[mode].label}
       </p>
+
+      {mode === 'quick' ? (
+        <div className="coverage-box" role="note">
+          <strong>Quick scan — not a complete security audit.</strong>
+          <p>
+            This scan checks the own rules, Ruff and Biome only. It does{' '}
+            <em>not</em> check:
+          </p>
+          {skipped.length > 0 ? (
+            <ul>
+              {skipped.map((s) => (
+                <li key={s.check}>{s.label}</li>
+              ))}
+            </ul>
+          ) : (
+            <p>{MODE_INFO.quick.detail}</p>
+          )}
+          <p>Run a Standard scan for the full check.</p>
+        </div>
+      ) : null}
 
       <div
         className="progress-bar"
@@ -151,6 +182,40 @@ export default function ProgressScreen({ job, cancelling, onCancel }: ProgressSc
               <li key={i}>{w}</li>
             ))}
           </ul>
+        </div>
+      ) : null}
+
+      {partial && liveTotal > 0 ? (
+        <div className="partial-box" aria-live="polite">
+          <h3>Findings so far — {liveTotal}</h3>
+          <p className="muted">
+            Findings appear here as the scan finds them; the full results
+            replace this list when the scan finishes.
+          </p>
+          <dl className="progress-stats">
+            {(['critical', 'high', 'medium', 'low'] as const).map((sev) => (
+              <div key={sev}>
+                <dt>{sev[0].toUpperCase() + sev.slice(1)}</dt>
+                <dd>{liveBySeverity[sev] ?? 0}</dd>
+              </div>
+            ))}
+          </dl>
+          <ol className="partial-list">
+            {partial.findings.map((f) => (
+              <li key={f.index}>
+                <span className={`severity-badge severity-${f.severity}`}>
+                  {f.severity[0].toUpperCase() + f.severity.slice(1)}
+                </span>{' '}
+                <span className="file-cell">{f.file}:{f.line ?? '—'}</span>{' '}
+                <span className="rule-id">{f.rule_id}</span> — {f.message}
+              </li>
+            ))}
+          </ol>
+          {liveTotal > partial.findings.length ? (
+            <p className="muted">
+              Showing {partial.findings.length} of {liveTotal} findings so far.
+            </p>
+          ) : null}
         </div>
       ) : null}
 

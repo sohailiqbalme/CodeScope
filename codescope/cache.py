@@ -483,31 +483,42 @@ class Cache:
 
     # ---------------------------------------------------------- project cache
     @_locked
-    def lookup_project(self, project_id: str, fp_hash: str) -> int | None:
+    def lookup_project(self, project_id: str, fp_hash: str,
+                       mode: str = "standard") -> int | None:
         """Scan id whose findings a byte-identical project may reuse.
 
         The fingerprint covers every file in the working copy plus
         the config / versions fingerprints, so a hit means the whole
         project — sources, manifests, lockfiles, docs the tools read
-        — is unchanged. Returns None on any difference.
+        — is unchanged. ``mode`` (Phase 12) is part of the key: a
+        Quick scan's findings must never satisfy a Standard scan
+        (they lack Semgrep, Trivy, ...), so a hit requires the same
+        mode as well. Returns None on any difference.
         """
         row = self.conn.execute(
             "SELECT scan_id FROM project_cache WHERE project_id = ?"
-            " AND fp_hash = ? AND config_fp = ? AND versions_fp = ?",
-            (project_id, fp_hash, self.config_fp, self.versions_fp),
+            " AND fp_hash = ? AND config_fp = ? AND versions_fp = ?"
+            " AND mode = ?",
+            (project_id, fp_hash, self.config_fp, self.versions_fp, mode),
         ).fetchone()
         return int(row[0]) if row else None
 
     @_locked
     def store_project(self, project_id: str, fp_hash: str, scan_id: int,
-                      manifest_hash: str | None = None) -> None:
-        """Record that *scan_id* is the findings source for this fingerprint."""
+                      manifest_hash: str | None = None,
+                      mode: str = "standard") -> None:
+        """Record that *scan_id* is the findings source for this fingerprint.
+
+        Stored under ``mode`` (Phase 12): one warm-reuse row per
+        mode, so a Quick scan never overwrites the Standard row (the
+        PRIMARY KEY includes mode — see store._ensure_project_cache_mode).
+        """
         self.conn.execute(
             "INSERT OR REPLACE INTO project_cache"
             " (project_id, fp_hash, config_fp, versions_fp, scan_id,"
-            "  manifest_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "  manifest_hash, created_at, mode) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (project_id, fp_hash, self.config_fp, self.versions_fp,
-             scan_id, manifest_hash, time.time()),
+             scan_id, manifest_hash, time.time(), mode),
         )
         self.conn.commit()
 

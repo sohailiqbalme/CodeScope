@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react';
-import { formatBytes, validateGithubUrl, validateZipFile } from '../api';
+import { MODE_INFO, SCAN_MODES, formatBytes, validateGithubUrl, validateZipFile } from '../api';
+import type { ScanMode } from '../api';
 
 interface InputScreenProps {
   /** Called with a ready-to-send GitHub URL. */
@@ -12,6 +13,10 @@ interface InputScreenProps {
   submitting: boolean;
   /** Which sample (if any) is currently being submitted. */
   submittingSample: string | null;
+  /** The selected scan mode (Phase 12). */
+  mode: ScanMode;
+  /** Called when the user picks another scan mode. */
+  onModeChange: (mode: ScanMode) => void;
 }
 
 const SAMPLES = [
@@ -20,7 +25,7 @@ const SAMPLES = [
   { id: 'sample-deps', label: 'Try sample-deps', hint: 'Project with dependency problems' },
 ];
 
-export default function InputScreen({ onGithub, onZip, onSample, submitting, submittingSample }: InputScreenProps) {
+export default function InputScreen({ onGithub, onZip, onSample, submitting, submittingSample, mode, onModeChange }: InputScreenProps) {
   const [url, setUrl] = useState('');
   const [urlError, setUrlError] = useState<string | null>(null);
   const [zipFile, setZipFile] = useState<File | null>(null);
@@ -62,6 +67,30 @@ export default function InputScreen({ onGithub, onZip, onSample, submitting, sub
         <p className="hero-note">
           Static analysis only — your code is never executed.
         </p>
+      </section>
+
+      <section className="card mode-card" aria-labelledby="mode-heading">
+        <h2 id="mode-heading">Scan mode</h2>
+        <p className="card-hint">
+          How thorough should the scan be? Standard is the full check; Quick is faster
+          but skips the security and dependency checks.
+        </p>
+        <div className="mode-options" role="radiogroup" aria-label="Scan mode">
+          {SCAN_MODES.map((m) => (
+            <label key={m} className={mode === m ? 'mode-option mode-option-selected' : 'mode-option'}>
+              <input
+                type="radio"
+                name="scan-mode"
+                value={m}
+                checked={mode === m}
+                onChange={() => onModeChange(m)}
+              />
+              <span className="mode-option-label">{MODE_INFO[m].label}</span>
+              <span className="mode-option-summary">{MODE_INFO[m].summary}</span>
+            </label>
+          ))}
+        </div>
+        <p className="mode-detail">{MODE_INFO[mode].detail}</p>
       </section>
 
       <div className="input-grid">
