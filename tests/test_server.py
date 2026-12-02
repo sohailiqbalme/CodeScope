@@ -200,7 +200,8 @@ def done_job(tmp_path_factory):
             assert set(body) == {
                 "job_id", "source", "source_type", "status", "stage",
                 "stages", "stage_index", "files_scanned", "files_total",
-                "findings_so_far", "elapsed_seconds", "performance_path",
+                "findings_so_far", "elapsed_seconds",
+                "stage_elapsed_seconds", "tools", "performance_path",
                 "warnings", "error", "cache",
             }, body
             # Phase 4: the job status carries the cache summary (hit

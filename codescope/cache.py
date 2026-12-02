@@ -288,6 +288,27 @@ def project_fingerprint_hash(file_hashes: dict[str, str]) -> str:
     return digest.hexdigest()
 
 
+def _locked(method):
+    """Serialise one Cache object's DB access on its lock (Phase 9).
+
+    One scan shares a single connection between the two tracks (the
+    own-rules track and the tools track both write through it — the
+    tools track via FindingWriter, which takes the same lock), so
+    every method that touches the connection must hold the lock.
+    It is an RLock: methods calling each other (flush -> evict) do
+    not deadlock, and the registry methods' own `with self._lock`
+    blocks nest harmlessly.
+    """
+    import functools
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
 class Cache:
     """The persistent cache, backed by one SQLite connection.
 
@@ -325,6 +346,7 @@ class Cache:
         self.registry_hits = 0
         self.registry_misses = 0
 
+    @_locked
     def flush(self) -> None:
         """Commit pending bulk writes and run the eviction check."""
         self.conn.commit()
@@ -333,6 +355,7 @@ class Cache:
         self._dirty_projects.clear()
 
     # ------------------------------------------------------------ file cache
+    @_locked
     def lookup_file(self, project_id: str, rel: str,
                     content_hash: str, commit: bool = True) -> dict | None:
         """A cached per-file entry, or None.
@@ -375,6 +398,7 @@ class Cache:
             self._dirty_projects.add(project_id)
         return entry
 
+    @_locked
     def store_file(self, project_id: str, rel: str, content_hash: str,
                    size: int, language: str | None,
                    symbol_record: dict, findings: list[dict],
@@ -410,6 +434,7 @@ class Cache:
         else:
             self._dirty_projects.add(project_id)
 
+    @_locked
     def purge_file(self, project_id: str, rel: str) -> None:
         """Drop every cached entry for *rel* (deleted / renamed file)."""
         self.conn.execute(
@@ -418,6 +443,7 @@ class Cache:
         )
         self.conn.commit()
 
+    @_locked
     def cached_rels(self, project_id: str) -> set[str]:
         """Relative paths with at least one cached entry for the project."""
         rows = self.conn.execute(
@@ -426,6 +452,7 @@ class Cache:
         ).fetchall()
         return {row[0] for row in rows}
 
+    @_locked
     def purge_missing(self, project_id: str, present: set[str]) -> None:
         """Drop cached entries for files no longer in the project."""
         rows = self.conn.execute(
@@ -436,6 +463,7 @@ class Cache:
             if rel not in present:
                 self.purge_file(project_id, rel)
 
+    @_locked
     def _evict_file_cache(self, project_id: str) -> None:
         """Keep the per-project file cache under its cap (LRU)."""
         count = self.conn.execute(
@@ -454,6 +482,7 @@ class Cache:
         self.conn.commit()
 
     # ---------------------------------------------------------- project cache
+    @_locked
     def lookup_project(self, project_id: str, fp_hash: str) -> int | None:
         """Scan id whose findings a byte-identical project may reuse.
 
@@ -469,6 +498,7 @@ class Cache:
         ).fetchone()
         return int(row[0]) if row else None
 
+    @_locked
     def store_project(self, project_id: str, fp_hash: str, scan_id: int,
                       manifest_hash: str | None = None) -> None:
         """Record that *scan_id* is the findings source for this fingerprint."""
@@ -481,6 +511,7 @@ class Cache:
         )
         self.conn.commit()
 
+    @_locked
     def manifest_hash(self, project_id: str) -> str | None:
         """The manifest hash stored for this project's latest scan."""
         row = self.conn.execute(
@@ -490,6 +521,7 @@ class Cache:
         ).fetchone()
         return row[0] if row and row[0] else None
 
+    @_locked
     def manifest_deps(self, project_id: str) -> set[tuple[str, str]] | None:
         """The (ecosystem, package) set of the project's last scan.
 
@@ -507,6 +539,7 @@ class Cache:
         except (ValueError, TypeError):
             return None
 
+    @_locked
     def store_manifest_deps(self, project_id: str,
                             deps: set[tuple[str, str]]) -> None:
         """Record the project's current (ecosystem, package) set."""
@@ -518,6 +551,7 @@ class Cache:
         self.conn.commit()
 
     # --------------------------------------------------------- registry cache
+    @_locked
     def registry_lookup(self, ecosystem: str, package: str,
                         version: str | None) -> dict | None:
         """A fresh registry entry, or None (miss / expired / corrupt).
@@ -556,6 +590,7 @@ class Cache:
             self.registry_misses += 1
             return None
 
+    @_locked
     def registry_store(self, ecosystem: str, package: str,
                        version: str | None, payload: dict,
                        ttl_seconds: int = REGISTRY_CACHE_TTL_SECONDS) -> None:
@@ -590,6 +625,7 @@ class Cache:
             )
             self.conn.commit()
 
+    @_locked
     def registry_purge_packages(self, ecosystem: str,
                                 packages: set[str]) -> int:
         """Drop registry entries for packages no longer listed.
@@ -616,7 +652,118 @@ class Cache:
         self.conn.commit()
         return removed
 
+    # ------------------------------------------------------ tool file cache
+    @_locked
+    def tool_file_lookup(self, project_id: str, tool: str, rel: str,
+                         content_hash: str, versions_fp: str) -> list | None:
+        """Cached per-file findings for one tool, or None.
+
+        Phase 7: Semgrep / Lizard / Gitleaks findings are a pure
+        function of one file's content (+ tool/ruleset version), so
+        an unchanged file's tool findings are reused without
+        re-running the tool. The key is (project, tool, rel, hash,
+        versions_fp) — a tool, rule or ruleset change is a miss.
+        The payload is a JSON list of Finding dicts.
+        """
+        row = self.conn.execute(
+            "SELECT payload FROM tool_file_cache WHERE project_id = ?"
+            " AND tool = ? AND rel = ? AND content_hash = ?"
+            " AND versions_fp = ?",
+            (project_id, tool, rel, content_hash, versions_fp),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            return json.loads(row[0])
+        except (ValueError, TypeError):
+            return None
+
+    @_locked
+    def tool_file_store(self, project_id: str, tool: str, rel: str,
+                        content_hash: str, versions_fp: str,
+                        findings: list, commit: bool = True) -> None:
+        """Persist one file's findings for one tool (bulk-aware)."""
+        self.conn.execute(
+            "INSERT OR REPLACE INTO tool_file_cache"
+            " (project_id, tool, rel, content_hash, versions_fp, payload,"
+            "  updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (project_id, tool, rel, content_hash, versions_fp,
+             json.dumps(findings, separators=(",", ":")),
+             time.time()),
+        )
+        if commit:
+            self.conn.commit()
+        else:
+            self._dirty_projects.add(project_id)
+
+    @_locked
+    def tool_file_purge_missing(self, project_id: str, tool: str,
+                                present: set[str]) -> None:
+        """Drop a tool's cached entries for files no longer present."""
+        rows = self.conn.execute(
+            "SELECT DISTINCT rel FROM tool_file_cache"
+            " WHERE project_id = ? AND tool = ?",
+            (project_id, tool),
+        ).fetchall()
+        for (rel,) in rows:
+            if rel not in present:
+                self.conn.execute(
+                    "DELETE FROM tool_file_cache WHERE project_id = ?"
+                    " AND tool = ? AND rel = ?",
+                    (project_id, tool, rel),
+                )
+        self.conn.commit()
+
+    # ---------------------------------------------------- tool result cache
+    @_locked
+    def tool_result_lookup(self, project_id: str, tool: str,
+                           input_fp: str, versions_fp: str,
+                           ttl_seconds: int) -> str | None:
+        """A fresh whole-tool cached result (raw stdout), or None.
+
+        Phase 7: OSV-Scanner findings depend only on the manifests
+        (+ the live vulnerability DB), so a manifest-unchanged
+        re-scan reuses the whole result until the TTL expires.
+        Expired entries are deleted on read, like the registry
+        cache — a stale security answer is never served past its
+        TTL. The payload is the tool's raw JSON stdout, so the
+        normalizer stays the single parsing path on load.
+        """
+        row = self.conn.execute(
+            "SELECT payload, fetched_at, ttl_seconds FROM tool_result_cache"
+            " WHERE project_id = ? AND tool = ? AND input_fp = ?"
+            " AND versions_fp = ?",
+            (project_id, tool, input_fp, versions_fp),
+        ).fetchone()
+        if row is None:
+            return None
+        payload, fetched_at, ttl = row
+        if time.time() - float(fetched_at) > float(ttl or ttl_seconds):
+            self.conn.execute(
+                "DELETE FROM tool_result_cache WHERE project_id = ?"
+                " AND tool = ? AND input_fp = ? AND versions_fp = ?",
+                (project_id, tool, input_fp, versions_fp),
+            )
+            self.conn.commit()
+            return None
+        return payload
+
+    @_locked
+    def tool_result_store(self, project_id: str, tool: str,
+                          input_fp: str, versions_fp: str, payload: str,
+                          ttl_seconds: int) -> None:
+        """Persist one whole-tool result with its fetch time + TTL."""
+        self.conn.execute(
+            "INSERT OR REPLACE INTO tool_result_cache"
+            " (project_id, tool, input_fp, versions_fp, payload,"
+            "  fetched_at, ttl_seconds) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (project_id, tool, input_fp, versions_fp, payload,
+             time.time(), ttl_seconds),
+        )
+        self.conn.commit()
+
     # -------------------------------------------------------------- statistics
+    @_locked
     def stats(self, project_id: str | None = None) -> dict:
         """Cache statistics: entry counts + this scan's hit rates."""
         if project_id is not None:
@@ -651,6 +798,7 @@ class Cache:
             if reg_total else None,
         }
 
+    @_locked
     def clear_project(self, project_id: str) -> None:
         """Drop every cached entry for one project (explicit invalidation)."""
         self.conn.execute(

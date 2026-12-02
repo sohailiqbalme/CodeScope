@@ -19,6 +19,25 @@ interface AppError {
 
 type Theme = 'light' | 'dark';
 
+/** localStorage key for the current job id (Phase 13 re-attach). */
+const STORED_JOB_ID_KEY = 'codescope-job-id';
+
+function rememberJob(jobId: string) {
+  try {
+    localStorage.setItem(STORED_JOB_ID_KEY, jobId);
+  } catch {
+    // localStorage unavailable — a refresh just loses the re-attach.
+  }
+}
+
+function forgetJob() {
+  try {
+    localStorage.removeItem(STORED_JOB_ID_KEY);
+  } catch {
+    // Ignore persistence failures.
+  }
+}
+
 function initialTheme(): Theme {
   try {
     const saved = localStorage.getItem('codescope-theme');
@@ -69,6 +88,64 @@ export default function App() {
     };
   }, []);
 
+  // Re-attach to the previous job after a refresh (Phase 13): the job
+  // is persisted server-side, so a reload resumes watching it instead
+  // of losing the scan. A finished job restores its results; a failed
+  // job shows the failure panel once, then forgets the id.
+  useEffect(() => {
+    let alive = true;
+    let stored: string | null = null;
+    try {
+      stored = localStorage.getItem(STORED_JOB_ID_KEY);
+    } catch {
+      stored = null;
+    }
+    if (!stored) return;
+    api
+      .getJob(stored)
+      .then((next) => {
+        if (!alive) return;
+        if (next.status === 'done') {
+          setJob(next);
+          return api.getResults(next.job_id).then((res) => {
+            if (!alive) return;
+            setResults(res);
+            setScreen('results');
+          });
+        }
+        if (next.status === 'failed') {
+          const e = next.error;
+          forgetJob();
+          setAppError({
+            title: 'Scan failed',
+            whatHappened:
+              'The scan stopped before finishing, so there are no results to show.',
+            why: e?.detail || e?.error || 'The server reported a failure without a reason.',
+            whatToDo: e?.what_to_do ?? 'Check the source and try again, or start a new scan.',
+            error: new ApiError(e?.error ?? 'Scan failed', {
+              detail: e?.detail,
+              whatToDo: e?.what_to_do,
+              raw: JSON.stringify(e ?? {}),
+            }),
+            retryLabel: 'Try again',
+          });
+          setScreen('input');
+          return;
+        }
+        // queued / running / cancelling / cancelled: resume watching.
+        setJob(next);
+        setScreen('progress');
+      })
+      .catch(() => {
+        // Unknown job (or the server forgot it): drop the stale id and
+        // stay on the input screen.
+        if (alive) forgetJob();
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
   /** Poll the job every second while it runs; ends in results, a failure
    *  panel, or a cancelled state — never a stuck spinner. */
   useEffect(() => {
@@ -102,6 +179,7 @@ export default function App() {
               });
           } else if (next.status === 'failed') {
             const e = next.error;
+            forgetJob();
             setAppError({
               title: 'Scan failed',
               whatHappened:
@@ -142,6 +220,7 @@ export default function App() {
     try {
       const res = await start();
       setServerDown(false);
+      rememberJob(res.job_id);
       setJob({
         job_id: res.job_id,
         source: res.source,
@@ -219,6 +298,7 @@ export default function App() {
   }
 
   function resetToInput() {
+    forgetJob();
     setJob(null);
     setResults(null);
     setAppError(null);

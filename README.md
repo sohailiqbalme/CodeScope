@@ -113,6 +113,11 @@ python -m codescope apply --scan 1 --finding 9 --db /tmp/demo.db \
 # a complete re-analysis)
 python -m codescope rescan --scan 1 --db /tmp/demo.db \
     --work-dir /tmp/demo-work/work [--full]
+
+# Refresh the Trivy vulnerability DB (scans skip the update so scan
+# time never includes a download) and the pinned Semgrep ruleset
+python -m codescope trivy-db-update
+python -m codescope update-semgrep-rules
 ```
 
 A scan prints the file count, total findings, a breakdown by severity and
@@ -149,7 +154,11 @@ one of the bundled samples; watch its progress live (fetching, parsing,
 own rules, dependencies, external tools); read the findings with their
 severity, file, line and suggested fix; apply safe fixes one by one to
 the working copy; and re-scan to prove a fix worked. A scan can be
-cancelled while it runs. At most two scans run at once.
+cancelled while it runs — cancel stops it right away (any running
+tool is killed, not left to finish) — and a scan that runs past the
+20-minute cap is stopped by a watchdog that names the stage it died
+in. A refresh re-attaches to the running scan instead of losing it.
+At most two scans run at once.
 
 The same API the web app uses is open under `/api`:
 
@@ -165,10 +174,11 @@ The same API the web app uses is open under `/api`:
 | `POST /api/scans/{job_id}/cancel` | Cancel a running scan |
 
 Every error answers `{"error", "detail", "what_to_do"}` in plain words.
-Scans are stored in SQLite under `.codescope-server/` (separate from the
-CLI's `codescope.db`); scan jobs themselves live in memory, so after a
-server restart an old job id no longer answers even though its scan is
-still listed.
+Scans and scan jobs are stored in SQLite under `.codescope-server/`
+(separate from the CLI's `codescope.db`); after a server restart an
+old job id still answers — a job that was running when the server
+died comes back as failed with a clear `server_restarted` error
+instead of stuck "running" forever.
 
 ## Sample projects
 

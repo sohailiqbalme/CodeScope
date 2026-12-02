@@ -30,6 +30,16 @@ export class ApiError extends Error {
 
 export type JobStatus = 'queued' | 'running' | 'done' | 'failed' | 'cancelled' | 'cancelling';
 
+/** One external tool's progress inside a running scan (Phase 13). */
+export interface JobTool {
+  tool: string;
+  status: 'pending' | 'running' | 'done' | 'cached' | 'timeout' | 'skipped' | 'error' | 'cancelled';
+  elapsed_seconds?: number | null;
+  cached_findings?: number | null;
+  reason?: string;
+  started_at?: string;
+}
+
 export interface Job {
   job_id: string;
   source: string;
@@ -44,6 +54,10 @@ export interface Job {
   elapsed_seconds: number;
   warnings: string[];
   error: ApiErrorBody | null;
+  /** How long the current stage has been running (Phase 13). */
+  stage_elapsed_seconds?: number | null;
+  /** Per-tool progress, once the tools track starts (Phase 13). */
+  tools?: JobTool[];
 }
 
 export type Severity = 'critical' | 'high' | 'medium' | 'low';

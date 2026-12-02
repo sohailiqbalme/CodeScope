@@ -3,6 +3,146 @@
 History of the build, the test rounds, and the fixes. The README describes
 the project as it is now; this file records how it got there.
 
+## 2026-12-02 — Speed programme Phases 7, 9, 10, 13 (tool optimisation, two-track parallelism, SQLite streaming, persistent jobs + watchdog + real cancel)
+
+The original complaint is closed: a scan can no longer run past the
+20-minute cap while showing "processing", cancel now kills the
+running tools, and a restart recovers jobs instead of losing them.
+Full suite green (243 tests, 220 + 23 new in
+`tests/test_tools_phase7.py`, `tests/test_streaming.py`,
+`tests/test_server_phase13.py`). Sample counts still 13 / 8 / 59
+(sample-deps 59 re-verified; see the OSV flakiness note below).
+
+- **Phase 7 — external tool optimisation** (`codescope/tools.py`,
+  `codescope/config.py`). Semgrep: pinned local ruleset snapshot
+  (`~/.cache/codescope/semgrep/auto.json`, 1,074 rules, refreshed
+  past 7 days, `--config auto` fallback + warning), `--jobs 1`,
+  per-file caching (one invocation for all changed files, cached
+  findings for the rest, check-id prefix stripped for parity).
+  Trivy: `--skip-db-update` when a DB exists; the DB is refreshed
+  by the new `codescope trivy-db-update` (runs `trivy fs
+  --download-db-only` — Trivy 0.76.2 has NO `db update`
+  subcommand; the first draft used it and failed FATAL, fixed
+  2026-12-02). OSV: whole-result cache by manifest fingerprint +
+  24 h TTL, offline mode with online fallback. Gitleaks: per-file
+  only when at most 4 files changed (measured breakeven: whole
+  1.6 s; per-file N=1 1.4 s, N=4 1.1 s, N=8 4.9 s, N=32 29.6 s),
+  else whole-project. Ruff: persistent per-project `--cache-dir`.
+  Lizard per-file cached; jscpd whole-project only (duplication is
+  cross-file). New CLI: `codescope trivy-db-update`,
+  `codescope update-semgrep-rules`. Tool timeouts bite
+  (`ToolRunHandle`: process-group kill, `ToolCancelled`).
+- **Phase 9 — two-track parallelism** (`codescope/scanner.py`).
+  After discovery + fingerprinting, Track B (external tools, own
+  DB connection + Cache) runs on a worker thread while Track A
+  (own rules + dependency checks) runs on the calling thread; the
+  linear STAGES list tracks Track A, per-tool events carry Track
+  B's progress. Worker counts measured on cold synth-big (this
+  VM, 1.5 shared CPUs): 2 → 154.7 s, 4 → 137.1 s, 6 → 135.5 s,
+  8 → 119.4 s (default stays 4). ProcessPoolExecutor verdict:
+  NO-GO on this VM (per-file AST parsing with compact records,
+  never shuttling ASTs — process start + IPC cost more than the
+  parse saves).
+- **Phase 10 — SQLite performance + streaming**
+  (`codescope/store.py`, schema v2; `codescope/scanner.py`).
+  Pragmas (WAL, synchronous=NORMAL, busy_timeout, temp_store=
+  MEMORY); new tables `tool_file_cache`, `tool_result_cache`,
+  `jobs`; indexes on findings + caches. Findings stream to
+  SQLite in batches via `FindingWriter` (flush every 500 rows or
+  0.25 s, incremental dedup identical to `dedup_findings`,
+  codescope-preferred replacement in either arrival order);
+  `scanner.scan` returns lazy `StoredFindings` (DB-backed
+  sequence — a warm huge scan no longer materialises ~1.9 GB).
+  Migrations preserve all scan history. One trap fixed: WAL
+  sidecars (`scan.db-wal`/`-shm`) polluted the project
+  fingerprint when the DB lives inside the project and broke warm
+  reuse — they are now excluded from the fingerprint.
+- **Phase 13 — non-blocking API + worker reliability**
+  (`codescope/server.py`). Jobs persist in SQLite
+  (`save_job`/`load_job`/`recover_crashed_jobs`); refresh
+  re-attaches, never a duplicate worker. Crash recovery marks
+  running jobs failed with `server_restarted`. A real watchdog
+  timer at the scan cap kills running tool subprocesses
+  mid-stage; the job fails with `scan_timeout` naming the stage.
+  Cancel kills the running tools at once (verified live:
+  mid-Semgrep cancel → cancelled in ~3 s, process gone). Job
+  status adds `tools` (per-tool list) and
+  `stage_elapsed_seconds`. A tool timeout is a warning
+  ("Semgrep timed out after 5 minutes — its findings are
+  missing"). Rescan runs via `asyncio.to_thread` (never blocks
+  the event loop; health answered in 0.13 s during a scan).
+  Frontend (minimal): job id in localStorage + re-attach on
+  mount, per-tool list, cancel note now says the scan stops
+  right away; `frontend/dist/` rebuilt.
+- **Measured (bench-v4 fix re-run, `~/workspace/repro/perf/
+  synth-*-v4-fix/`, fixed code — the first v4 run's numbers are
+  superseded where the lock bug corrupted them; ground truth big
+  42,764 / huge 129,542)**:
+  | Scenario | Big (3,033 files) | Huge (10,101 files) |
+  |---|---|---|
+  | Cold full scan | 128.0 s, 716 MiB, 42,764 | 198.4 s, 2,891 MiB, 129,542 |
+  | Warm (no change) | 1.7 s, 96 MiB, 42,764 | 5.3 s, 224 MiB, 129,542 |
+  | 1-file change | 20.9 s, 466 MiB | 81.6 s, 2,500 MiB |
+  | 1% changed | 19.5 s, 499 MiB | 83.8 s, 2,519 MiB |
+  | 10% changed | 22.9 s, 480 MiB, 42,790 | 101.1 s, 2,539 MiB, 129,620 |
+  | Deleted (1%) | 16.9 s, 476 MiB, parity TRUE | 80.7 s, 2,367 MiB, parity TRUE |
+  | Renamed (1%) | — (TRUE in first run) | 80.6 s, 2,488 MiB |
+  | Manifest change | — (TRUE in first run) | 89.6 s, 2,483 MiB, parity TRUE |
+  Per-tool cold (fix re-run): big — Semgrep 42.1 s, OSV 43.7 s,
+  Lizard 8.5 s, Trivy 8.0 s, Gitleaks 3.6 s, Ruff 3.7 s, jscpd
+  2.1 s, Biome 0.8 s; huge — Semgrep 154.7 s, OSV 71.4 s,
+  Lizard 28.3 s, Ruff 11.6 s, Trivy 10.6 s, jscpd 7.2 s,
+  Gitleaks 6.2 s, Biome 1.5 s. 1-file per-tool: big — Semgrep
+  13.2 s, OSV 0.0 s (cached), Trivy 6.6 s; huge — Semgrep
+  19.8 s, OSV 0.0 s (cached), Trivy 12.2 s, Ruff 10.6 s.
+  Versus v3: cold big 127.2 s → 128.0 s (same), cold huge
+  242.9 s → 198.4 s (faster, but tool times move ±20 s run to
+  run on shared CPUs — do not read this as a fix win); warm
+  big 2.2 s → 1.7 s, warm huge 11.1 s → 5.3 s; 1-file big
+  81.1 s → 20.9 s, 1-file huge 164.8 s → 81.6 s (the 1-file
+  win is the tool caching working: Semgrep per-file + OSV
+  result cache). Warm huge RSS 1,873 MiB → 224 MiB (lazy
+  StoredFindings); cold huge RSS 2,623 MiB → 2,891 MiB
+  (slightly worse — two tracks hold more at once; the parse
+  context still holds every AST + text, streaming only moved
+  the findings). Parity: TRUE on every re-run scenario
+  (deleted both fixtures, manifest huge) and on the first
+  run's 1-file / 1pct (both), 10pct huge, renamed big,
+  manifest big. The only FALSEs left are live-registry drift
+  (big 10pct: 3 F1 findings; huge renamed: 1 F1 finding —
+  the truth scan's fresh PyPI lookups returned different
+  data than the scenario's 24 h registry cache; the findings
+  themselves match the unchanged manifest).
+- **Fixes found by bench-v4 (2026-12-02, after the first v4
+  run — re-run in `synth-*-v4-fix/`)**: (1) "database is locked"
+  lost a whole tool's findings twice (big cold: Semgrep / Lizard
+  / OSV at 0.0 s; huge manifest: OSV's 451 findings gone, scan
+  still "done"). Cause: the two per-file-cache readers hit the
+  shared Track B connection outside the Cache lock while the main
+  track flushed R3's huge messages. Fixed in three layers: the
+  readers run under the Cache lock, `busy_timeout` 5000 → 30000 ms
+  (`SQLITE_BUSY_TIMEOUT_MS`), and a cache failure can never drop
+  computed findings (OSV lookup failure = miss, run live; failed
+  store = warning, findings kept). (2) Dedup was first-arrived:
+  the same GHSA flipped between osv and trivy across runs
+  (deleted scenario, both fixtures). Fixed: a fixed tool priority
+  (codescope, then TOOL_KEYS order) in `models.dedup_findings`
+  and `FindingWriter`, so the winner is deterministic. (3)
+  `StoredFindings.counts()` full-scanned the findings table
+  twice (~18 s on huge): fixed with a covering
+  (scan_id, severity, category) index + one GROUP BY; schema
+  version 2 → 3.
+- **Honest notes.** OSV-Scanner itself is flaky: on sample-deps
+  it intermittently returns 14 vulns instead of 42 (one of two
+  result blocks missing); reproduced with both the old and new
+  invocations, 5 rounds alternating — the 59 count is
+  non-deterministic upstream, and CodeScope faithfully reports
+  whatever OSV returns. The 1-file-change case is still
+  tool-bound (Semgrep's fixed ~6 s + per-file runs); the v4
+  numbers say plainly how far it fell. D32 is still not passed
+  on any run (unchanged from v3). The rescan endpoint has no
+  cancel/timeout wiring of its own (it awaits the re-scan).
+
 ## 2026-12-02 — Speed programme Phases 4, 11, 8 (persistent cache, incremental rescan, dependency caching)
 
 The scan database now holds a persistent content-hash cache

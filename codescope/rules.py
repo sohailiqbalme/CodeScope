@@ -1471,7 +1471,7 @@ def rule_b4_missing_import(table: SymbolTable,
 
 def run_per_file_rules(root: str | Path, files, table: SymbolTable,
                        profiler=None, context=None,
-                       rule_errors=None) -> list[Finding]:
+                       rule_errors=None, sink=None) -> list[Finding]:
     """SYNTAX + B1/B2/B3/B5/B6 only — the rules that depend on one file.
 
     These are the cacheable own rules (Phase 4): with the finished
@@ -1481,6 +1481,13 @@ def run_per_file_rules(root: str | Path, files, table: SymbolTable,
     *files* = only the files to (re)analyse; the returned findings
     carry those files only. ``rule_errors`` (optional list) collects
     ``(stage_name, exception)`` per rule, as in :func:`run_all`.
+
+    *sink* (Phase 10, optional): a callable taking one rule's
+    findings list. When given, each rule's findings are passed to
+    the sink as they are produced (so the scanner can stream them
+    to SQLite instead of holding every finding in RAM) and the
+    return value is empty. Without a sink the findings are
+    returned as before.
     """
     root = Path(root)
     rel_files = [Path(f).as_posix() for f in files]
@@ -1492,20 +1499,24 @@ def run_per_file_rules(root: str | Path, files, table: SymbolTable,
     def _timed(name, fn):
         if profiler is None:
             try:
-                return fn()
-            except Exception as exc:
-                rule_errors.append((name, exc))
-                return []
-        with profiler.stage(name) as st:
-            try:
                 out = fn()
             except Exception as exc:
-                st.status = "error"
-                st.meta["error"] = f"{type(exc).__name__}: {exc}"
                 rule_errors.append((name, exc))
                 return []
-            st.findings = len(out)
-            return out
+        else:
+            with profiler.stage(name) as st:
+                try:
+                    out = fn()
+                except Exception as exc:
+                    st.status = "error"
+                    st.meta["error"] = f"{type(exc).__name__}: {exc}"
+                    rule_errors.append((name, exc))
+                    return []
+                st.findings = len(out)
+        if sink is not None:
+            sink(out)
+            return []
+        return out
 
     findings.extend(_timed(
         "rule_syntax", lambda: rule_syntax(root, rel_files, context=context)))
@@ -1516,7 +1527,7 @@ def run_per_file_rules(root: str | Path, files, table: SymbolTable,
 
 
 def run_cross_file_rules(table: SymbolTable, profiler=None,
-                         rule_errors=None) -> list[Finding]:
+                         rule_errors=None, sink=None) -> list[Finding]:
     """R1–R10 + B4 — the rules that depend on the whole project.
 
     These ALWAYS re-run, even on a warm / incremental scan (Phase 4
@@ -1526,6 +1537,12 @@ def run_cross_file_rules(table: SymbolTable, profiler=None,
     files — narrowing them silently would break parity with a full
     scan. ``rule_errors`` (optional list) collects
     ``(stage_name, exception)`` per rule, as in :func:`run_all`.
+
+    *sink* (Phase 10, optional): as in :func:`run_per_file_rules`
+    — each rule's findings stream to the sink as produced (R3 alone
+    is 20k findings with ~100 MB of messages on synth-huge; holding
+    them all plus every other rule's findings was the peak-RSS
+    problem) and the return value is empty.
     """
     findings: list[Finding] = []
     if rule_errors is None:
@@ -1536,20 +1553,24 @@ def run_cross_file_rules(table: SymbolTable, profiler=None,
     def _timed(name, fn):
         if profiler is None:
             try:
-                return fn()
-            except Exception as exc:
-                rule_errors.append((name, exc))
-                return []
-        with profiler.stage(name) as st:
-            try:
                 out = fn()
             except Exception as exc:
-                st.status = "error"
-                st.meta["error"] = f"{type(exc).__name__}: {exc}"
                 rule_errors.append((name, exc))
                 return []
-            st.findings = len(out)
-            return out
+        else:
+            with profiler.stage(name) as st:
+                try:
+                    out = fn()
+                except Exception as exc:
+                    st.status = "error"
+                    st.meta["error"] = f"{type(exc).__name__}: {exc}"
+                    rule_errors.append((name, exc))
+                    return []
+                st.findings = len(out)
+        if sink is not None:
+            sink(out)
+            return []
+        return out
 
     findings.extend(_timed("rule_r1", lambda: rule_r1_undefined_function(table)))
     findings.extend(_timed(

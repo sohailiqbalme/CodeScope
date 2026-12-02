@@ -16,11 +16,16 @@ All queries are parameterised. Timestamps are ISO-8601 UTC.
 """
 from __future__ import annotations
 
+import json
 import sqlite3
+import threading
+import time
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .models import Finding
+from .config import SQLITE_BUSY_TIMEOUT_MS
+from .models import Finding, tool_priority
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS scans (
@@ -51,6 +56,19 @@ CREATE TABLE IF NOT EXISTS findings (
     FOREIGN KEY (scan_id) REFERENCES scans(id)
 );
 CREATE INDEX IF NOT EXISTS idx_findings_scan_id ON findings(scan_id);
+-- Phase 10: the lookups the API and the rescan path actually run.
+CREATE INDEX IF NOT EXISTS idx_findings_scan_tool
+    ON findings(scan_id, tool);
+CREATE INDEX IF NOT EXISTS idx_findings_scan_file
+    ON findings(scan_id, file);
+-- Phase 10 fix (2026-12-02): StoredFindings.counts() groups by
+-- severity and category. Without a covering index both GROUP BYs
+-- fetch every row (including the multi-KB R3 messages) and sort in
+-- a temp B-tree — ~9 s each on the synth-huge DB, ~18 s of every
+-- scan's wall time for a two-dict answer. This index answers both
+-- counts from the index alone.
+CREATE INDEX IF NOT EXISTS idx_findings_scan_counts
+    ON findings(scan_id, severity, category);
 -- Phase 4 cache tables (see codescope/cache.py). Created with
 -- CREATE TABLE IF NOT EXISTS so existing scan history is never
 -- dropped; never store ASTs, source text, or cross-file finding
@@ -92,7 +110,123 @@ CREATE TABLE IF NOT EXISTS registry_cache (
     ttl_seconds INTEGER NOT NULL,
     PRIMARY KEY (ecosystem, package, version)
 );
+-- Phase 7 tool-result caches (see codescope/tools.py). Per-file
+-- tool findings (Semgrep / Lizard / Gitleaks — findings that are a
+-- pure function of one file's content + the tool/ruleset version)
+-- and whole-tool results (OSV-Scanner — findings that depend only
+-- on the manifests + the live vulnerability DB, TTL-bounded).
+-- Payloads are JSON lists of Finding dicts (per-file) or the tool's
+-- raw JSON stdout (whole-result, re-normalised on load so the
+-- normalizer stays the single parsing path).
+CREATE TABLE IF NOT EXISTS tool_file_cache (
+    project_id TEXT NOT NULL,
+    tool TEXT NOT NULL,
+    rel TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    versions_fp TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (project_id, tool, rel, content_hash, versions_fp)
+);
+CREATE INDEX IF NOT EXISTS idx_tool_file_cache_project
+    ON tool_file_cache(project_id, tool);
+CREATE TABLE IF NOT EXISTS tool_result_cache (
+    project_id TEXT NOT NULL,
+    tool TEXT NOT NULL,
+    input_fp TEXT NOT NULL,
+    versions_fp TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    fetched_at REAL NOT NULL,
+    ttl_seconds INTEGER NOT NULL,
+    PRIMARY KEY (project_id, tool, input_fp, versions_fp)
+);
+-- Phase 13 persistent jobs (see codescope/server.py). One row per
+-- API scan job, keyed by the public job_id (uuid). The in-memory
+-- JOBS dict is only a cache over this table: a server restart
+-- recovers every job from here, and a frontend refresh re-attaches
+-- to the same row. warnings_json / error_json are JSON-encoded.
+CREATE TABLE IF NOT EXISTS jobs (
+    job_id TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    source_type TEXT NOT NULL,
+    source_for_scan TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued',
+    stage TEXT NOT NULL DEFAULT '',
+    stage_index INTEGER NOT NULL DEFAULT 0,
+    files_scanned INTEGER NOT NULL DEFAULT 0,
+    files_total INTEGER NOT NULL DEFAULT 0,
+    findings_so_far INTEGER NOT NULL DEFAULT 0,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    duration_seconds REAL,
+    scan_id INTEGER,
+    work_root TEXT NOT NULL DEFAULT '',
+    warnings_json TEXT NOT NULL DEFAULT '[]',
+    error_json TEXT,
+    tools_json TEXT NOT NULL DEFAULT '[]',
+    cache_json TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
 """
+
+# Store schema version (Phase 10): 2 = jobs table + tool caches +
+# scans.error + findings indexes. Recorded in cache_meta; the
+# migration functions below check the actual columns/tables, so an
+# old database upgrades in place without losing scan history.
+STORE_SCHEMA_VERSION = "3"
+
+
+def apply_pragmas(conn: sqlite3.Connection) -> None:
+    """Per-connection SQLite pragmas (Phase 10).
+
+    Measured on the synth-huge cold scan (see DESIGN.md): WAL +
+    synchronous=NORMAL + busy_timeout lets two scan tracks (own
+    rules + external tools) write concurrently without "database is
+    locked", and temp_store=MEMORY keeps big sorts off the small
+    /tmp. These are connection settings, not schema — every
+    connection (scan worker, server endpoints, CLI) must apply
+    them; :func:`init_db` does, and any code opening the database
+    with plain ``sqlite3.connect`` should call this too.
+    """
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA synchronous = NORMAL")
+    conn.execute(f"PRAGMA busy_timeout = {int(SQLITE_BUSY_TIMEOUT_MS)}")
+    conn.execute("PRAGMA temp_store = MEMORY")
+    # 64 MiB page cache: the findings tables are large on huge
+    # projects; a bigger cache avoids re-reading b-tree pages while
+    # the writer inserts 130k rows. Negative = KiB.
+    conn.execute("PRAGMA cache_size = -65536")
+    conn.execute("PRAGMA foreign_keys = ON")
+
+
+def _ensure_scans_error(conn: sqlite3.Connection) -> None:
+    """Add the scans.error column (Phase 13: why a scan failed).
+
+    A crash/timeout/cancel reason belongs on the scan row so the
+    history shows it, not only on the (newer) jobs table.
+    """
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(scans)")]
+    if "error" not in cols:
+        conn.execute("ALTER TABLE scans ADD COLUMN error TEXT")
+        conn.commit()
+
+
+def ensure_jobs_table(conn: sqlite3.Connection) -> None:
+    """Create the Phase 13 jobs table (+ the scans.error column).
+
+    Safe on any database (CREATE TABLE IF NOT EXISTS / guarded
+    ALTER); never drops data.
+    """
+    conn.executescript(SCHEMA)
+    _ensure_files_total(conn)
+    _ensure_reused_from(conn)
+    _ensure_scans_error(conn)
+    conn.execute(
+        "INSERT OR IGNORE INTO cache_meta (key, value)"
+        " VALUES ('store_schema_version', ?)",
+        (STORE_SCHEMA_VERSION,),
+    )
+    conn.commit()
 
 
 def _now() -> str:
@@ -175,17 +309,28 @@ def init_db(path) -> sqlite3.Connection:
     # check_same_thread=False: the registry-cache methods (Cache) are
     # called from future.py's lookup thread pool on this connection;
     # they serialise on Cache._lock, and SQLite itself is serialised.
+    # Phase 9/10: the two scan tracks share one connection the same
+    # way — all writes go through FindingWriter's lock, and WAL +
+    # busy_timeout (see apply_pragmas) keeps concurrent readers and
+    # the second track's connection from hitting "database is locked".
     conn = sqlite3.connect(str(path), check_same_thread=False)
-    conn.execute("PRAGMA foreign_keys = ON")
+    apply_pragmas(conn)
     conn.executescript(SCHEMA)
     # Migration for databases created before files_total existed
     # (fix round 3, 2026-12-01): add the column if it is missing.
     _ensure_files_total(conn)
     # Phase 4: warm-scan reuse pointer + cache tables + version record.
     _ensure_reused_from(conn)
+    # Phase 13: scan failure reason + persistent jobs table.
+    _ensure_scans_error(conn)
     conn.execute(
         "INSERT OR IGNORE INTO cache_meta (key, value)"
         " VALUES ('cache_schema_version', '1')"
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO cache_meta (key, value)"
+        " VALUES ('store_schema_version', ?)",
+        (STORE_SCHEMA_VERSION,),
     )
     conn.commit()
     return conn
@@ -223,6 +368,469 @@ def save_findings(conn: sqlite3.Connection, scan_id: int,
     conn.commit()
 
 
+# ------------------------------------------------------- streaming writer
+
+class FindingWriter:
+    """Batched, thread-safe, incrementally deduped findings writer.
+
+    Phase 10: findings flow to SQLite in batches DURING the scan
+    instead of accumulating in one giant list. ``add`` accepts any
+    iterable of Findings (one rule's output, one tool's normalised
+    output); rows are inserted with ``executemany`` in a single
+    transaction when the batch reaches ``batch_size`` (default 500)
+    or ``flush_interval_s`` (default 0.25 s) has passed since the
+    last flush — never a commit per finding (that cost 178 s for
+    3,033 files in the Phase 4 cache) and never one giant commit at
+    the end (a crash would lose the whole scan).
+
+    Dedup is incremental and identical to
+    :func:`codescope.models.dedup_findings`: the key is
+    ``Finding.dedup_key`` (file, line, rule, first 120 chars of the
+    normalised message — the key is SMALL even though the R3
+    messages are kilobytes, so the seen-set stays tens of MB while
+    the messages themselves stream through). When a finding arrives
+    for a key already stored, the higher-priority tool wins
+    (``models.TOOL_PRIORITY``: codescope first, then the external
+    tools in TOOL_KEYS order) — same preference as the old
+    whole-list dedup, in any arrival order (the two-track scan may
+    write a tool finding before the own rules run, and tools finish
+    in varying order). The losing row is replaced (deleted +
+    re-inserted) whether it is still pending or already flushed.
+
+    Thread safety: one writer is shared by both scan tracks (own
+    rules on the main thread, tools on the worker thread); every
+    mutation holds ``self._lock`` and the connection was opened
+    with ``check_same_thread=False``. A crash between flushes loses
+    at most one unflushed batch of non-critical findings; the scan
+    row itself is only marked done by :meth:`finish`, which is the
+    tiered-durability boundary (see DESIGN.md).
+    """
+
+    def __init__(self, conn: sqlite3.Connection, scan_id: int,
+                 batch_size: int = 500, flush_interval_s: float = 0.25,
+                 lock: threading.RLock | None = None):
+        self.conn = conn
+        self.scan_id = scan_id
+        self.batch_size = batch_size
+        self.flush_interval_s = flush_interval_s
+        # *lock* (Phase 9): the scan shares one connection between
+        # the two tracks, so the writer must serialise on the same
+        # lock the Cache object uses — the scanner passes
+        # cache_obj._lock when a cache exists. Without one the
+        # writer owns a private lock.
+        self.lock = lock if lock is not None else threading.RLock()
+        self._lock = self.lock
+        self._pending: list[Finding] = []
+        self._pending_deletes: list[int] = []
+        # dedup_key -> (rowid or None, tool, pending index or None)
+        self._seen: dict = {}
+        self._stored = 0
+        self._last_flush = time.monotonic()
+
+    @property
+    def stored(self) -> int:
+        """Findings stored so far (after dedup)."""
+        with self._lock:
+            return self._stored + len(self._pending) - len(
+                self._pending_deletes)
+
+    def add(self, findings) -> int:
+        """Stream findings in; returns how many were kept (post-dedup)."""
+        kept = 0
+        with self._lock:
+            for f in findings:
+                key = f.dedup_key()
+                entry = self._seen.get(key)
+                if entry is None:
+                    self._pending.append(f)
+                    self._seen[key] = (None, f.tool, len(self._pending) - 1)
+                    kept += 1
+                else:
+                    rowid, tool, _idx = entry
+                    if tool_priority(f.tool) < tool_priority(tool):
+                        # Higher-priority tool for the same issue:
+                        # replace the stored row (in place while it
+                        # is still pending, delete + re-insert once
+                        # flushed). A lower-priority duplicate — or
+                        # an equal-priority one, first-arrived wins —
+                        # is dropped, as in dedup_findings.
+                        if rowid is None:
+                            # Still pending: replace in place.
+                            self._pending[_idx] = f
+                            self._seen[key] = (None, f.tool, _idx)
+                        else:
+                            self._pending_deletes.append(rowid)
+                            self._pending.append(f)
+                            self._seen[key] = (
+                                None, f.tool, len(self._pending) - 1)
+                        kept += 1
+            self._maybe_flush_locked()
+        return kept
+
+    def _maybe_flush_locked(self) -> None:
+        if not self._pending and not self._pending_deletes:
+            return
+        now = time.monotonic()
+        if (len(self._pending) >= self.batch_size
+                or now - self._last_flush >= self.flush_interval_s):
+            self._flush_locked()
+
+    def flush(self) -> None:
+        """Write every pending row now (one transaction)."""
+        with self._lock:
+            self._flush_locked()
+
+    def _flush_locked(self) -> None:
+        if self._pending_deletes:
+            self.conn.executemany(
+                "DELETE FROM findings WHERE id = ?",
+                [(rowid,) for rowid in self._pending_deletes],
+            )
+            self._stored -= len(self._pending_deletes)
+            self._pending_deletes = []
+        if self._pending:
+            self.conn.executemany(
+                "INSERT INTO findings (scan_id, tool, rule_id, category,"
+                " severity, file, line, col, message, fix, safe_fix, status)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [(
+                    self.scan_id, f.tool, f.rule_id, f.category, f.severity,
+                    f.file, int(f.line), int(f.col), f.message, f.fix,
+                    1 if f.safe_fix else 0, f.status,
+                ) for f in self._pending],
+            )
+            # Rowids from one executemany on an INTEGER PRIMARY KEY
+            # are consecutive; last_insert_rowid() is the last one
+            # inserted on this connection (executemany itself leaves
+            # cursor.lastrowid as None).
+            last_id = self.conn.execute(
+                "SELECT last_insert_rowid()").fetchone()[0]
+            first_id = last_id - len(self._pending) + 1
+            for offset, f in enumerate(self._pending):
+                self._seen[f.dedup_key()] = (
+                    first_id + offset, f.tool, None)
+            self._stored += len(self._pending)
+            self._pending = []
+        self.conn.commit()
+        self._last_flush = time.monotonic()
+
+    def discard(self, status: str, error: str | None = None) -> None:
+        """Drop a cancelled/failed scan's partial findings (Phase 13).
+
+        A scan that did not finish leaves no finding rows behind
+        (the old whole-list path never saved them either, so a
+        cancelled scan is not a usable baseline for a rescan
+        comparison). Marks the scan row with the terminal status.
+        """
+        with self._lock:
+            self._pending = []
+            self._pending_deletes = []
+            self.conn.execute(
+                "DELETE FROM findings WHERE scan_id = ?", (self.scan_id,))
+            if error is not None:
+                _ensure_scans_error(self.conn)
+                self.conn.execute(
+                    "UPDATE scans SET finished_at = ?, status = ?,"
+                    " total_findings = 0, error = ? WHERE id = ?",
+                    (_now(), status, error, self.scan_id),
+                )
+            else:
+                self.conn.execute(
+                    "UPDATE scans SET finished_at = ?, status = ?,"
+                    " total_findings = 0 WHERE id = ?",
+                    (_now(), status, self.scan_id),
+                )
+            self.conn.commit()
+            self._stored = 0
+
+    def finish(self, status: str = "done", error: str | None = None) -> int:
+        """Flush and mark the scan row finished. Returns the total."""
+        with self._lock:
+            self._flush_locked()
+            total = self._stored
+            if error is not None:
+                _ensure_scans_error(self.conn)
+                self.conn.execute(
+                    "UPDATE scans SET finished_at = ?, status = ?,"
+                    " total_findings = ?, error = ? WHERE id = ?",
+                    (_now(), status, total, error, self.scan_id),
+                )
+            else:
+                self.conn.execute(
+                    "UPDATE scans SET finished_at = ?, status = ?,"
+                    " total_findings = ? WHERE id = ?",
+                    (_now(), status, total, self.scan_id),
+                )
+            self.conn.commit()
+            return total
+
+
+# ------------------------------------------------------- lazy findings view
+
+def count_scan_findings(conn: sqlite3.Connection, scan_id: int,
+                        reused_from: int | None = None) -> int:
+    """Row count for one scan (following the warm-reuse pointer)."""
+    row = conn.execute(
+        "SELECT COUNT(*) FROM findings WHERE scan_id = ?",
+        (reused_from if reused_from is not None else scan_id,),
+    ).fetchone()
+    return int(row[0]) if row else 0
+
+
+def load_findings_page(db_path, scan_id: int, limit: int,
+                       offset: int) -> list[Finding]:
+    """One page of a scan's findings, in stored order."""
+    conn = sqlite3.connect(str(db_path))
+    try:
+        apply_pragmas(conn)
+        rows = conn.execute(
+            "SELECT tool, rule_id, category, severity, file, line, col,"
+            " message, fix, safe_fix, status FROM findings"
+            " WHERE scan_id = ? ORDER BY id LIMIT ? OFFSET ?",
+            (scan_id, limit, offset),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [
+        Finding(tool=r[0], rule_id=r[1], category=r[2], severity=r[3],
+                file=r[4], line=r[5], col=r[6], message=r[7], fix=r[8],
+                safe_fix=bool(r[9]), status=r[10])
+        for r in rows
+    ]
+
+
+class StoredFindings(Sequence):
+    """A scan's findings as a lazy, DB-backed sequence.
+
+    Phase 10: ``scanner.scan`` returns this instead of a list of
+    130k Finding objects. ``len()``, iteration, indexing and
+    slicing all read from SQLite in pages (500 rows) — a warm scan
+    of synth-huge no longer materialises 1.9 GB of findings to
+    report "no changes". It behaves like a read-only list for the
+    callers that need one (``len()``, ``for f in ...``, ``[0]``,
+    ``sorted(...)``); callers that need a real list use
+    :meth:`to_list`. The scan row's ``total_findings`` is the
+    length; a warm-reuse scan follows ``reused_from_scan_id``.
+    """
+
+    PAGE = 500
+
+    def __init__(self, db_path, scan_id: int, total: int | None = None,
+                 reused_from: int | None = None):
+        self.db_path = str(db_path)
+        self.scan_id = int(reused_from if reused_from is not None
+                           else scan_id)
+        self._total = total
+
+    def __len__(self) -> int:
+        if self._total is None:
+            conn = sqlite3.connect(self.db_path)
+            try:
+                apply_pragmas(conn)
+                self._total = count_scan_findings(conn, self.scan_id)
+            finally:
+                conn.close()
+        return self._total
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            start, stop, step = index.indices(len(self))
+            if step != 1:
+                return [self[i] for i in range(start, stop, step)]
+            if stop <= start:
+                return []
+            return load_findings_page(
+                self.db_path, self.scan_id, stop - start, start)
+        n = len(self)
+        if index < 0:
+            index += n
+        if index < 0 or index >= n:
+            raise IndexError("StoredFindings index out of range")
+        return load_findings_page(
+            self.db_path, self.scan_id, 1, index)[0]
+
+    def __iter__(self):
+        offset = 0
+        while True:
+            page = load_findings_page(
+                self.db_path, self.scan_id, self.PAGE, offset)
+            if not page:
+                return
+            yield from page
+            offset += len(page)
+
+    def to_list(self) -> list[Finding]:
+        """Materialise all findings (only when the caller really needs a list)."""
+        return list(self)
+
+    def counts(self) -> dict:
+        """Severity/category counts from SQL (no materialisation).
+
+        One GROUP BY over the covering index
+        (scan_id, severity, category) — both dicts come from the
+        index alone, without touching the finding messages. The
+        two-query version full-scanned the findings table twice
+        (~9 s each on synth-huge, 2026-12-02).
+        """
+        conn = sqlite3.connect(self.db_path)
+        try:
+            apply_pragmas(conn)
+            rows = conn.execute(
+                "SELECT severity, category, COUNT(*) FROM findings"
+                " WHERE scan_id = ? GROUP BY severity, category",
+                (self.scan_id,)).fetchall()
+        finally:
+            conn.close()
+        sev: dict[str, int] = {}
+        cat: dict[str, int] = {}
+        for severity, category, n in rows:
+            sev[severity] = sev.get(severity, 0) + n
+            cat[category] = cat.get(category, 0) + n
+        return {"severity": sev, "category": cat}
+
+
+# ------------------------------------------------------- persistent jobs
+
+def save_job(conn: sqlite3.Connection, job: dict) -> None:
+    """Insert or replace one job row from a server job dict."""
+    import json as _json
+
+    conn.execute(
+        "INSERT OR REPLACE INTO jobs"
+        " (job_id, source, source_type, source_for_scan, status, stage,"
+        "  stage_index, files_scanned, files_total, findings_so_far,"
+        "  started_at, finished_at, duration_seconds, scan_id, work_root,"
+        "  warnings_json, error_json, tools_json, cache_json)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            job["job_id"], job["source"], job["source_type"],
+            job["source_for_scan"], job["status"], job.get("stage") or "",
+            job.get("stage_index") or 0, job.get("files_scanned") or 0,
+            job.get("files_total") or 0, job.get("findings_so_far") or 0,
+            job.get("started_at") or _now(), job.get("finished_at"),
+            job.get("duration_seconds"), job.get("scan_id"),
+            job.get("work_root") or "",
+            _json.dumps(list(job.get("warnings") or [])),
+            _json.dumps(job["error"]) if job.get("error") is not None
+            else None,
+            _json.dumps(list(job.get("tools") or [])),
+            _json.dumps(job["cache"]) if job.get("cache") is not None
+            else None,
+        ),
+    )
+    conn.commit()
+
+
+def load_job(conn: sqlite3.Connection, job_id: str) -> dict | None:
+    """One job row as a server job dict (or None)."""
+    import json as _json
+
+    row = conn.execute(
+        "SELECT job_id, source, source_type, source_for_scan, status,"
+        " stage, stage_index, files_scanned, files_total, findings_so_far,"
+        " started_at, finished_at, duration_seconds, scan_id, work_root,"
+        " warnings_json, error_json, tools_json, cache_json"
+        " FROM jobs WHERE job_id = ?",
+        (job_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    (jid, source, source_type, source_for_scan, status, stage,
+     stage_index, files_scanned, files_total, findings_so_far,
+     started_at, finished_at, duration_seconds, scan_id, work_root,
+     warnings_json, error_json, tools_json, cache_json) = row
+    # Rebuild the monotonic clock fields from the stored wall times:
+    # elapsed = now - started_at (a re-attached job shows the time
+    # since it started, including across a server restart).
+    try:
+        started_dt = datetime.fromisoformat(started_at)
+        if started_dt.tzinfo is None:
+            started_dt = started_dt.replace(tzinfo=timezone.utc)
+        elapsed = max(
+            0.0, (datetime.now(timezone.utc) - started_dt).total_seconds())
+    except (TypeError, ValueError):
+        elapsed = 0.0
+    now_mono = time.monotonic()
+    return {
+        "job_id": jid,
+        "source": source,
+        "source_type": source_type,
+        "source_for_scan": source_for_scan,
+        "status": status,
+        "stage": stage or None,
+        "stage_index": stage_index,
+        "files_scanned": files_scanned,
+        "files_total": files_total,
+        "findings_so_far": findings_so_far,
+        "started_mono": now_mono - elapsed,
+        "started_at": started_at,
+        "finished_mono": (now_mono - elapsed + duration_seconds
+                          if finished_at is not None
+                          and duration_seconds is not None else None),
+        "finished_at": finished_at,
+        "duration_seconds": duration_seconds,
+        "scan_id": scan_id,
+        "work_root": work_root,
+        "warnings": _json.loads(warnings_json or "[]"),
+        "error": _json.loads(error_json) if error_json else None,
+        "cancel_requested": False,
+        "tools": _json.loads(tools_json or "[]"),
+        "cache": _json.loads(cache_json) if cache_json else None,
+    }
+
+
+def list_jobs(conn: sqlite3.Connection) -> list[dict]:
+    """All jobs, newest first (summaries, no findings)."""
+    rows = conn.execute(
+        "SELECT job_id FROM jobs ORDER BY started_at DESC").fetchall()
+    return [load_job(conn, r[0]) for r in rows]
+
+
+def recover_crashed_jobs(conn: sqlite3.Connection) -> list[str]:
+    """Mark jobs that were running when the server died as failed.
+
+    Called once at server startup (Phase 13): a job in queued /
+    running / cancelling can never finish after a restart, so it
+    comes back as ``failed`` with a clear ``server_restarted``
+    error instead of stuck "running" forever. The scan row (if
+    any) is marked failed the same way. Returns the recovered job
+    ids. A job that was already terminal (done / failed /
+    cancelled) is untouched.
+    """
+    ensure_jobs_table(conn)
+    rows = conn.execute(
+        "SELECT job_id, scan_id FROM jobs WHERE status IN"
+        " ('queued', 'running', 'cancelling')").fetchall()
+    recovered = []
+    for job_id, scan_id in rows:
+        error = {
+            "error": "server_restarted",
+            "detail": "The server restarted while this scan was running,"
+                      " so the scan did not finish.",
+            "what_to_do": "Start a new scan if you still want this"
+                          " project checked.",
+        }
+        import json as _json
+
+        conn.execute(
+            "UPDATE jobs SET status = 'failed',"
+            " finished_at = ?, error_json = ? WHERE job_id = ?",
+            (_now(), _json.dumps(error), job_id),
+        )
+        if scan_id is not None:
+            _ensure_scans_error(conn)
+            conn.execute(
+                "UPDATE scans SET status = 'failed',"
+                " finished_at = ?, error = ? WHERE id = ? AND status = 'running'",
+                (_now(), "server restarted while the scan was running",
+                 scan_id),
+            )
+        recovered.append(job_id)
+    if recovered:
+        conn.commit()
+    return recovered
+
+
 def set_files_scanned(conn: sqlite3.Connection, scan_id: int, count: int,
                       files_total: int | None = None) -> None:
     """Record how many files a scan covered.
@@ -242,6 +850,26 @@ def set_files_scanned(conn: sqlite3.Connection, scan_id: int, count: int,
             " WHERE id = ?", (count, files_total, scan_id)
         )
     conn.commit()
+
+
+def get_scan_summary(conn: sqlite3.Connection, scan_id: int) -> dict | None:
+    """One scan's metadata without its findings (no materialisation)."""
+    _ensure_files_total(conn)
+    _ensure_reused_from(conn)
+    row = conn.execute(
+        "SELECT id, source, source_type, started_at, finished_at, status,"
+        " files_scanned, files_total, total_findings, reused_from_scan_id"
+        " FROM scans WHERE id = ?",
+        (scan_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return {
+        "id": row[0], "source": row[1], "source_type": row[2],
+        "started_at": row[3], "finished_at": row[4], "status": row[5],
+        "files_scanned": row[6], "files_total": row[7],
+        "total_findings": row[8], "reused_from_scan_id": row[9],
+    }
 
 
 def get_scan(conn: sqlite3.Connection, scan_id: int) -> dict | None:
@@ -304,6 +932,10 @@ def list_scans(conn: sqlite3.Connection) -> list[dict]:
     ]
 
 
-__all__ = ["init_db", "create_scan", "save_findings", "set_files_scanned",
-           "get_scan", "list_scans", "ensure_cache_tables",
-           "mark_scan_reused"]
+__all__ = ["init_db", "apply_pragmas", "create_scan", "save_findings",
+           "set_files_scanned", "get_scan", "get_scan_summary",
+           "list_scans", "ensure_cache_tables", "mark_scan_reused",
+           "FindingWriter", "StoredFindings", "count_scan_findings",
+           "load_findings_page", "save_job", "load_job", "list_jobs",
+           "recover_crashed_jobs", "ensure_jobs_table",
+           "STORE_SCHEMA_VERSION"]

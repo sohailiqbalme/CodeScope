@@ -15,13 +15,14 @@ from __future__ import annotations
 import logging
 import shutil
 import tempfile
+import threading
 import zipfile
-from collections import Counter
 from pathlib import Path
 
 from . import future, normalizer, profiler as profiler_mod, store, tools
-from .config import EXCLUDE_DIRS, MANIFEST_FILES, SOURCE_EXTENSIONS, TOOL_TIMEOUT
-from .models import Finding, dedup_findings
+from .config import (EXCLUDE_DIRS, MANIFEST_FILES, SCAN_TIMEOUT_SECONDS,
+                       SOURCE_EXTENSIONS, TOOL_TIMEOUT)
+from .models import Finding
 
 # Cache result states (Phase 4 / Phase 11) — also the states the later
 # UI worker shows per file. See codescope/cache.py for the definitions.
@@ -305,7 +306,22 @@ def _is_scan_artifact(root, rel, db_path) -> bool:
         return False
 
 
-def _warn_trivy_uv_lock(findings: list[Finding], warnings: list[str]) -> None:
+_TOOL_DISPLAY_NAMES = {
+    "semgrep": "Semgrep", "trivy": "Trivy", "gitleaks": "Gitleaks",
+    "ruff": "Ruff", "biome": "Biome", "lizard": "Lizard",
+    "jscpd": "jscpd", "osv": "OSV",
+}
+
+
+def _timeout_text(seconds: int) -> str:
+    """Plain-words duration for a timeout warning ("5 minutes" / "45s")."""
+    if seconds >= 60 and seconds % 60 == 0:
+        minutes = seconds // 60
+        return f"{minutes} minute{'s' if minutes != 1 else ''}"
+    return f"{seconds}s"
+
+
+def _warn_trivy_uv_lock(conn, scan_id: int, warnings: list[str]) -> None:
     """Warn when Trivy reports nothing on a uv.lock that OSV flags.
 
     Verified 2026-12-01 (fix round 3): Trivy 0.76.2 with a current
@@ -317,15 +333,20 @@ def _warn_trivy_uv_lock(findings: list[Finding], warnings: list[str]) -> None:
     CodeScope input problem (the file is fed to Trivy as-is), so
     there is no code fix — but a bare "trivy 0" must not read as
     "clean" when OSV found vulnerabilities in the same file.
+
+    Phase 10: reads the stored rows (findings stream to SQLite
+    during the scan) instead of an in-memory list.
     """
-    osv_uv = sum(
-        1 for f in findings
-        if f.tool == "osv" and f.file.endswith("uv.lock")
-    )
-    trivy_uv = sum(
-        1 for f in findings
-        if f.tool == "trivy" and f.file.endswith("uv.lock")
-    )
+    osv_uv = conn.execute(
+        "SELECT COUNT(*) FROM findings WHERE scan_id = ? AND tool = 'osv'"
+        " AND file LIKE '%uv.lock'",
+        (scan_id,),
+    ).fetchone()[0]
+    trivy_uv = conn.execute(
+        "SELECT COUNT(*) FROM findings WHERE scan_id = ? AND tool = 'trivy'"
+        " AND file LIKE '%uv.lock'",
+        (scan_id,),
+    ).fetchone()[0]
     if osv_uv and not trivy_uv:
         warnings.append(
             f"Trivy reports no vulnerabilities in uv.lock, but "
@@ -338,14 +359,18 @@ def _warn_trivy_uv_lock(findings: list[Finding], warnings: list[str]) -> None:
 
 def scan(source: str, db_path, work_root=None, progress_callback=None,
          should_cancel=None, profiler=None, use_cache=True,
-         project_id=None, previous_scan_id=None) -> dict:
+         project_id=None, previous_scan_id=None,
+         on_tool_event=None, tool_handle=None) -> dict:
     """Run a full scan and persist it. Returns the summary dict:
 
     {scan_id, source, files_scanned, files_total,
      files_with_findings, findings, counts, warnings,
      performance, performance_path, cache, file_states}
-    where findings is a list of Finding objects and counts is
-    {"severity": {...}, "category": {...}}.
+    where findings is a lazy DB-backed sequence
+    (:class:`codescope.store.StoredFindings` — ``len()``, iteration,
+    indexing and slicing read from SQLite in pages; a warm scan of
+    synth-huge no longer materialises 1.9 GB of findings) and
+    counts is {"severity": {...}, "category": {...}}.
 
     ``performance`` is the profiler report (see
     :mod:`codescope.profiler`): per-stage duration_ms, file/byte and
@@ -365,6 +390,21 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
     (optional) is a zero-argument callable checked between stages;
     returning True aborts the scan with ScanCancelled. Both default
     to None, which keeps the CLI behaviour identical.
+
+    Two tracks (Phase 9): after discovery + fingerprinting, the
+    external tools run on a worker thread (Track B) while the own
+    rules + dependency checks run on the calling thread (Track A),
+    so a long Semgrep run no longer waits for parsing and vice
+    versa. The linear STAGES list tracks Track A; Track B's live
+    progress is the per-tool events delivered to ``on_tool_event``
+    (``on_tool_event(tool, event, detail)`` with event in started /
+    finished / cached / timeout / skipped / error). Both tracks
+    stream findings to SQLite through one shared
+    :class:`codescope.store.FindingWriter` (batched, incrementally
+    deduped) — findings never accumulate in RAM. ``tool_handle``
+    (optional :class:`codescope.tools.ToolRunHandle`) owns the live
+    tool subprocesses; the server passes one so cancel / the
+    watchdog can kill a running tool instead of waiting for it.
 
     Caching (Phase 4, Phase 11) — ``use_cache`` (default True):
     files whose content hash matches a cached entry are NOT re-read
@@ -388,11 +428,13 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
     file to one of freshly_analyzed / reused_from_cache /
     partially_revalidated / skipped / failed (see cache.py).
 
-    Cancellation / timeout limits, stated honestly: the checks run
-    BETWEEN stages only. A scan stuck inside one stage — a slow
-    ``git clone`` (bounded by its own 300 s timeout) or one external
-    tool call (bounded by TOOL_TIMEOUT) — finishes that call first,
-    then aborts at the next stage boundary.
+    Cancellation / timeout limits (Phase 13): the stage-boundary
+    checks above still apply, AND a running tool subprocess is
+    killed outright — ``tool_handle.cancel()`` (user cancel, or the
+    server watchdog when the scan exceeds SCAN_TIMEOUT_SECONDS)
+    SIGTERMs the tool's process group, so a scan stuck inside one
+    tool call aborts promptly instead of finishing that call first.
+    A slow ``git clone`` is still bounded by its own 300 s timeout.
 
     The three file numbers mean different things, and the output
     must not blur them (fix round 3, 2026-12-01 — the old output
@@ -416,12 +458,12 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
     scan_id = store.create_scan(conn, source, source_type)
     profiler.scan_id = scan_id
     files: list = []
-    findings: list[Finding] = []
     files_total = 0
     # Cache state (Phase 4 / 11): filled in after discovery; the
     # defaults describe a scan that ran with the cache off.
     cache_obj = None
     resolved_project_id: str | None = None
+    project_fps: dict | None = None
     project_fp_hash: str | None = None
     manifest_hash: str | None = None
     file_states: dict[str, str] = {}
@@ -431,18 +473,127 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
         "affected_files": [], "project_id": None,
         "warm_reuse": False, "warm_reuse_scan_id": None,
     }
+    # Streaming writer (Phase 10) + Track B state (Phase 9): filled
+    # in after the warm-reuse check; None until then.
+    writer: store.FindingWriter | None = None
+    track_b_thread: threading.Thread | None = None
+    track_b_error: dict = {}
+    tool_results: dict[str, dict] = {}
+    tool_warnings: list[str] = []
+    _handle = tool_handle if tool_handle is not None \
+        else tools.ToolRunHandle()
 
-    def _finish_report() -> Path | None:
+    def _finish_report(total_findings: int | None = None) -> Path | None:
         """Write the profiler report next to the DB; return its path."""
-        profiler.set_totals(files=len(files),
-                            n_bytes=profiler.fingerprinted_bytes,
-                            findings=len(findings))
+        profiler.set_totals(
+            files=len(files),
+            n_bytes=profiler.fingerprinted_bytes,
+            findings=(writer.stored if writer is not None
+                      else (total_findings or 0)))
         try:
             return profiler.write_json(
                 Path(db_path).parent / f"perf-scan-{scan_id}.json")
         except OSError as exc:
             logger.warning("could not write performance report: %s", exc)
             return None
+
+    def _cancel_track_b(reason: str) -> None:
+        """Kill the tools track (if running) and wait for it to stop."""
+        if track_b_thread is not None and track_b_thread.is_alive():
+            _handle.cancel(reason)
+            track_b_thread.join(timeout=30)
+
+    def _on_tool_done(tool: str, result: dict) -> None:
+        """One tool finished: warn, normalise, stream to the writer.
+
+        Runs on the tools (Track B) thread as each tool completes,
+        so a fast tool's findings reach SQLite while Semgrep is
+        still running — nothing waits for the slowest tool.
+        """
+        tool_results[tool] = result
+        skipped = result.get("skipped_reason")
+        if skipped:
+            if skipped.startswith("timeout"):
+                tool_warnings.append(
+                    f"{_TOOL_DISPLAY_NAMES.get(tool, tool)} timed out after "
+                    f"{_timeout_text(TOOL_TIMEOUT)} — its findings are"
+                    " missing from this scan.")
+            elif not skipped.startswith("cancelled"):
+                tool_warnings.append(f"{tool} skipped: {skipped}")
+        elif "findings" in result:
+            # Per-file-cached tool (Semgrep / Lizard / Gitleaks):
+            # findings arrive pre-normalised (cached + fresh). The
+            # dict -> Finding conversion is this tool's normalise
+            # stage, so the profiler keeps a normalize_<tool> stage
+            # for every tool, as before.
+            with profiler.stage(f"normalize_{tool}") as st:
+                converted = [Finding.from_dict(d)
+                             for d in result["findings"]]
+                st.findings = len(converted)
+                writer.add(converted)
+        else:
+            try:
+                with profiler.stage(f"normalize_{tool}") as st:
+                    stdout = result.get("stdout") or ""
+                    st.n_bytes = len(stdout)
+                    tool_findings = normalizer.normalize(
+                        tool, stdout, root)
+                    st.findings = len(tool_findings)
+                    writer.add(tool_findings)
+            except Exception as exc:  # normalizer never raises, belt & braces
+                tool_warnings.append(
+                    f"normalizer failed for {tool}: {exc}")
+        db = result.get("trivy_db")
+        if isinstance(db, dict) and db.get("stale"):
+            tool_warnings.append(
+                "Trivy vulnerability DB is stale (updated "
+                f"{db.get('updated_at')}); run `codescope "
+                "trivy-db-update` to refresh it.")
+        if result.get("osv_offline_fallback"):
+            tool_warnings.append(result["osv_offline_fallback"])
+        if result.get("ruleset_warning"):
+            tool_warnings.append(result["ruleset_warning"])
+
+    def _track_b() -> None:
+        """Track B body: external tools on a worker thread."""
+        try:
+            conn_b = store.init_db(db_path)
+            try:
+                cache_b = None
+                if cache_obj is not None:
+                    from . import cache as cache_mod_b
+
+                    cache_b = cache_mod_b.Cache(conn_b)
+                tools.run_all(
+                    root, timeout=TOOL_TIMEOUT, profiler=profiler,
+                    cache=cache_b, project_id=resolved_project_id,
+                    project_fps=project_fps, rule_files=files,
+                    manifest_fp=tools.osv_manifest_fingerprint(project_fps),
+                    on_event=on_tool_event, on_tool_done=_on_tool_done,
+                    handle=_handle)
+            finally:
+                conn_b.close()
+        except tools.ToolCancelled as exc:
+            track_b_error["exc"] = exc
+        except Exception as exc:  # run_all only raises ToolCancelled
+            track_b_error["exc"] = exc
+            logger.warning("tools track failed: %s", exc)
+
+    def _join_track_b() -> dict:
+        """Wait for Track B; re-raise a cancellation, else merge warnings."""
+        if track_b_thread is None:
+            return {}
+        track_b_thread.join()
+        exc = track_b_error.get("exc")
+        if exc is not None:
+            if isinstance(exc, tools.ToolCancelled):
+                raise exc
+            warnings.append(f"tool run failed: {exc}")
+        warnings.extend(tool_warnings)
+        return tool_results
+
+    def _live_findings() -> int:
+        return writer.stored if writer is not None else 0
 
     try:
         _report(progress_callback, should_cancel,
@@ -469,6 +620,8 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
                 "warnings": warnings + [f"source preparation failed: {exc}"],
                 "performance": profiler.report(),
                 "performance_path": str(perf_path) if perf_path else None,
+                "cache": cache_summary,
+                "file_states": file_states,
             }
 
         # Fresh vendored state for this working copy (the detector caches
@@ -516,7 +669,6 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
                         status="ok",
                         note="folded into the single-pass discovery stage")
         store.set_files_scanned(conn, scan_id, len(files), files_total)
-        findings = []
 
         # ---- Cache: project identity + whole-project fingerprint ----
         # The fingerprint covers EVERY file in the working copy (not
@@ -533,8 +685,20 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
                     or cache_mod.project_id_for_source(source, source_type))
                 cache_summary["project_id"] = resolved_project_id
                 with profiler.stage("cache_fingerprint") as st:
+                    # The DB lives next to the project in tests (and
+                    # sometimes in real use); WAL mode leaves
+                    # scan.db-wal / scan.db-shm sidecars beside it.
+                    # They are scanner artifacts, not project content
+                    # — excluding only the DB file itself let a
+                    # warm scan see the sidecars as "changed files"
+                    # and miss the reuse (2026-12-02).
+                    db_resolved = Path(db_path).resolve()
                     project_fps = cache_mod.fingerprint_project(
-                        root, exclude_files={Path(db_path).resolve()})
+                        root, exclude_files={
+                            db_resolved,
+                            Path(str(db_resolved) + "-wal"),
+                            Path(str(db_resolved) + "-shm"),
+                        })
                     project_fp_hash = cache_mod.project_fingerprint_hash(
                         project_fps)
                     manifest_hash = _manifest_hash(
@@ -544,13 +708,12 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
                 reused_scan_id = cache_obj.lookup_project(
                     resolved_project_id, project_fp_hash)
                 if reused_scan_id is not None:
-                    reused = store.get_scan(conn, reused_scan_id)
+                    reused = store.get_scan_summary(conn, reused_scan_id)
                     if reused is not None and reused.get("status") == "done":
-                        findings = [Finding.from_dict(f)
-                                    for f in reused["findings"]]
+                        total_reused = reused["total_findings"]
                         store.mark_scan_reused(
                             conn, scan_id, reused_scan_id, len(files),
-                            files_total, len(findings))
+                            files_total, total_reused)
                         file_states = {
                             Path(f).as_posix(): FILE_STATE_REUSED
                             for f in files
@@ -570,21 +733,22 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
                         warnings.append(
                             f"No changes since scan {reused_scan_id} — "
                             "reused cached results.")
+                        files_with = conn.execute(
+                            "SELECT COUNT(DISTINCT file) FROM findings"
+                            " WHERE scan_id = ?", (reused_scan_id,),
+                        ).fetchone()[0]
+                        stored = store.StoredFindings(
+                            db_path, scan_id, total=total_reused,
+                            reused_from=reused_scan_id)
                         conn.close()
-                        perf_path = _finish_report()
-                        counts = {
-                            "severity": dict(Counter(
-                                f.severity for f in findings)),
-                            "category": dict(Counter(
-                                f.category for f in findings)),
-                        }
+                        perf_path = _finish_report(total_reused)
                         return {
                             "scan_id": scan_id, "source": source,
                             "files_scanned": len(files),
                             "files_total": files_total,
-                            "files_with_findings": len(
-                                {f.file for f in findings if f.file}),
-                            "findings": findings, "counts": counts,
+                            "files_with_findings": files_with,
+                            "findings": stored,
+                            "counts": stored.counts(),
                             "warnings": warnings,
                             "performance": profiler.report(),
                             "performance_path": (
@@ -597,16 +761,35 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
                 warnings.append(f"cache unavailable ({exc}); ran uncached.")
                 cache_obj = None
                 resolved_project_id = None
+                project_fps = None
                 project_fp_hash = None
+
+        # The streaming writer (Phase 10): both tracks write through
+        # it. It shares the cache's lock when a cache exists, so the
+        # tools track's writes and the own-rules track's cache writes
+        # serialise on the one shared connection instead of racing it.
+        writer = store.FindingWriter(
+            conn, scan_id,
+            lock=(cache_obj._lock if cache_obj is not None else None))
+
+        # ---- Track B launch (Phase 9) ----
+        # The external tools start NOW, in parallel with Track A
+        # (own rules + dependency checks below) — a slow Semgrep no
+        # longer waits for parsing, and parsing no longer waits for
+        # the tools. Track B gets its own DB connection + Cache
+        # instance (WAL mode: concurrent readers/writers are fine).
+        track_b_thread = threading.Thread(
+            target=_track_b, name="codescope-tools", daemon=True)
+        track_b_thread.start()
 
         # 1. Own rules (R1-R10, B1-B6, SYNTAX) — guarded, other wave's modules.
         # Both stage reports go before the guarded block: the symbol-table
         # build ("Parsing code") is fast, and reporting inside the block
         # would put the callback inside an ``except Exception`` guard.
         _report(progress_callback, should_cancel,
-                "Parsing code", 2, len(files), 0)
+                "Parsing code", 2, len(files), _live_findings())
         _report(progress_callback, should_cancel,
-                "Running own rules", 3, len(files), 0)
+                "Running own rules", 3, len(files), _live_findings())
         if rules_mod is not None and symbol_table_mod is not None:
             try:
                 # Incremental own-rules path (Phase 4 / 11): files
@@ -700,7 +883,9 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
                 # finished whole-project table (B3 needs same-file
                 # defs; B1 needs the file's imports — both are in the
                 # assembled table). Reused files contribute their
-                # cached findings.
+                # cached findings. Both stream to the writer (Phase
+                # 10); per_file_by_rel is still built — the cache
+                # store below needs each changed file's findings.
                 fresh_per_file = rules_mod.run_per_file_rules(
                     root, changed, table, profiler=profiler,
                     context=context, rule_errors=rule_errors)
@@ -711,11 +896,15 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
                     per_file_by_rel[rel] = [
                         Finding.from_dict(d) for d in entry["findings"]
                     ]
-                for rel, flist in per_file_by_rel.items():
-                    findings.extend(flist)
-                # Cross-file rules ALWAYS re-run project-wide.
-                findings.extend(rules_mod.run_cross_file_rules(
-                    table, profiler=profiler, rule_errors=rule_errors))
+                for flist in per_file_by_rel.values():
+                    writer.add(flist)
+                # Cross-file rules ALWAYS re-run project-wide, and
+                # stream rule-by-rule through the sink (R3 alone is
+                # ~100 MB of messages on synth-huge — holding them
+                # all was the peak-RSS problem).
+                rules_mod.run_cross_file_rules(
+                    table, profiler=profiler, rule_errors=rule_errors,
+                    sink=writer.add)
                 for stage_name, exc in rule_errors:
                     warnings.append(
                         f"own rule {stage_name} failed "
@@ -782,9 +971,9 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
                 cache_summary["analyzed"] = len(changed)
                 cache_summary["reused"] = len(reused_entries)
                 # The parse trees have served their purpose: drop
-                # them before the long external-tools stage, so the
-                # scan does not carry 10k ASTs in memory (the compact
-                # symbol table is what survives).
+                # them now, so the scan does not carry 10k ASTs in
+                # memory while the tools finish (the compact symbol
+                # table is what survives).
                 context.clear()
             except Exception as exc:  # a rule bug must not kill the scan
                 warnings.append(f"core rules failed: {exc}")
@@ -796,9 +985,9 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
 
         # 2. Future-error dependency checks (F1).
         _report(progress_callback, should_cancel,
-                "Checking dependencies", 4, len(files), len(findings))
+                "Checking dependencies", 4, len(files), _live_findings())
         try:
-            findings.extend(future.check_dependencies(
+            writer.add(future.check_dependencies(
                 root, files, profiler=profiler, warnings=warnings,
                 manifest_paths=[p.as_posix() for p in discovery.manifests],
                 cache=cache_obj, project_id=resolved_project_id))
@@ -806,73 +995,113 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
             warnings.append(f"dependency check failed: {exc}")
             logger.warning("dependency check failed: %s", exc)
 
-        # 3. External tools + normalisation.
+        # 3. External tools (Track B) — join here. The tools have
+        # been running since discovery; the "Running external tools"
+        # stage is reported once they finish, and the per-tool
+        # progress in the meantime came through on_tool_event.
+        tool_results = _join_track_b()
         _report(progress_callback, should_cancel,
-                "Running external tools", 5, len(files), len(findings))
-        try:
-            tool_results = tools.run_all(root, timeout=TOOL_TIMEOUT,
-                                         profiler=profiler)
-        except Exception as exc:
-            warnings.append(f"tool run failed: {exc}")
-            tool_results = {}
-            logger.warning("tool run failed: %s", exc)
-        for tool_name, result in tool_results.items():
-            if result.get("skipped_reason"):
-                warnings.append(f"{tool_name} skipped: {result['skipped_reason']}")
-                continue
-            try:
-                with profiler.stage(f"normalize_{tool_name}") as st:
-                    stdout = result.get("stdout") or ""
-                    st.n_bytes = len(stdout)
-                    tool_findings = normalizer.normalize(
-                        tool_name, stdout, root)
-                    st.findings = len(tool_findings)
-                    findings.extend(tool_findings)
-            except Exception as exc:  # normalizer itself never raises, belt & braces
-                warnings.append(f"normalizer failed for {tool_name}: {exc}")
+                "Running external tools", 5, len(files), _live_findings())
 
-        # 4. Dedup, save, summarise.
+        # 4. Finalise. Dedup is incremental (FindingWriter) — the
+        # stage is recorded, not re-run. The writer flushes, the
+        # Trivy/uv warning reads the stored rows, and finish()
+        # marks the scan done (the tiered-durability boundary).
         _report(progress_callback, should_cancel,
-                "Saving results", 6, len(files), len(findings))
+                "Saving results", 6, len(files), _live_findings())
         with profiler.stage("dedup") as st:
-            findings = dedup_findings(findings)
-            st.findings = len(findings)
-        _warn_trivy_uv_lock(findings, warnings)
+            st.findings = writer.stored
+            st.meta["note"] = ("incremental dedup in FindingWriter; "
+                               "no whole-list dedup pass")
+        writer.flush()
+        _warn_trivy_uv_lock(conn, scan_id, warnings)
         with profiler.stage("sqlite_persistence") as st:
-            store.save_findings(conn, scan_id, findings)
-            st.findings = len(findings)
+            total = writer.finish()
+            st.findings = total
+            st.meta["note"] = ("findings streamed in batches during the"
+                               " scan; this stage is only the final flush")
         # Record this scan as the findings source for its whole-project
         # fingerprint, so a no-change re-scan reuses it (Phase 4).
         if cache_obj is not None and project_fp_hash is not None:
             cache_obj.store_project(
                 resolved_project_id, project_fp_hash, scan_id,
                 manifest_hash=manifest_hash)
+    except tools.ToolCancelled as exc:
+        # Cancel / watchdog kill from Track B: the tool subprocesses
+        # are already dead; drop the partial findings and report the
+        # terminal state the caller expects.
+        if exc.reason == "timeout":
+            if writer is not None:
+                writer.discard(
+                    "failed",
+                    f"Scan exceeded the {SCAN_TIMEOUT_SECONDS // 60}-minute"
+                    " cap and was stopped.")
+            conn.close()
+            _finish_report()
+            raise TimeoutError(
+                f"Scan exceeded the {SCAN_TIMEOUT_SECONDS // 60}-minute cap"
+                " and was stopped.")
+        if writer is not None:
+            writer.discard("cancelled", "Scan cancelled.")
+        conn.close()
+        _finish_report()
+        raise ScanCancelled("Scan cancelled.")
     except ScanCancelled:
         # The scan row was created before the pipeline started; mark it
         # cancelled (not failed — the user asked for this) and re-raise
         # so the caller can mark the job cancelled too.
-        conn.execute(
-            "UPDATE scans SET status = 'cancelled',"
-            " finished_at = datetime('now') WHERE id = ?", (scan_id,),
-        )
-        conn.commit()
+        _cancel_track_b("cancelled")
+        if writer is not None:
+            writer.discard("cancelled", "Scan cancelled.")
+        else:
+            conn.execute(
+                "UPDATE scans SET status = 'cancelled',"
+                " finished_at = datetime('now') WHERE id = ?", (scan_id,),
+            )
+            conn.commit()
         conn.close()
         _finish_report()
         raise
     except TimeoutError:
-        conn.execute(
-            "UPDATE scans SET status = 'failed',"
-            " finished_at = datetime('now') WHERE id = ?", (scan_id,),
-        )
-        conn.commit()
+        _cancel_track_b("timeout")
+        if writer is not None:
+            writer.discard(
+                "failed",
+                f"Scan exceeded the {SCAN_TIMEOUT_SECONDS // 60}-minute cap"
+                " and was stopped.")
+        else:
+            conn.execute(
+                "UPDATE scans SET status = 'failed',"
+                " finished_at = datetime('now') WHERE id = ?", (scan_id,),
+            )
+            conn.commit()
         conn.close()
         _finish_report()
         raise
+    except Exception as exc:
+        # An unexpected failure must never leave the scan row stuck
+        # "running" (the old code left it; the server had to guess).
+        _cancel_track_b("cancelled")
+        if writer is not None:
+            writer.discard("failed", f"{type(exc).__name__}: {exc}")
+        else:
+            conn.execute(
+                "UPDATE scans SET status = 'failed',"
+                " finished_at = datetime('now') WHERE id = ?", (scan_id,),
+            )
+            conn.commit()
+        conn.close()
+        _finish_report()
+        raise
+    files_with_findings = conn.execute(
+        "SELECT COUNT(DISTINCT file) FROM findings WHERE scan_id = ?",
+        (scan_id,),
+    ).fetchone()[0]
     conn.close()
     # Findings are saved and the scan row says 'done'; the final report
     # carries no cancel check — a cancel arriving here must not un-do
     # a finished scan.
-    _report(progress_callback, None, "Done", 7, len(files), len(findings))
+    _report(progress_callback, None, "Done", 7, len(files), total)
     # Profiler cache counters: real hits / misses (file cache +
     # registry cache), with a note saying what the counts cover.
     if cache_obj is not None:
@@ -880,9 +1109,11 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
         cache_summary["misses"] = cache_obj.file_misses
         cache_summary["registry_hits"] = cache_obj.registry_hits
         cache_summary["registry_misses"] = cache_obj.registry_misses
-        total = cache_obj.file_hits + cache_obj.file_misses
+        total_cache = cache_obj.file_hits + cache_obj.file_misses
         cache_summary["hit_rate"] = round(
-            cache_obj.file_hits / total, 4) if total else None
+            cache_obj.file_hits / total_cache, 4) if total_cache else None
+        cache_summary["tool_cached"] = sum(
+            (r.get("cached_findings") or 0) for r in tool_results.values())
         profiler.cache_hits = (
             cache_obj.file_hits + cache_obj.registry_hits)
         profiler.cache_misses = (
@@ -893,27 +1124,27 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
             f"{cache_obj.registry_hits} hits / "
             f"{cache_obj.registry_misses} misses; "
             f"{cache_summary['reused']} files reused, "
-            f"{cache_summary['analyzed']} freshly analyzed")
+            f"{cache_summary['analyzed']} freshly analyzed; "
+            f"{cache_summary['tool_cached']} tool findings reused from cache")
     perf_path = _finish_report()
 
-    counts = {
-        "severity": dict(Counter(f.severity for f in findings)),
-        "category": dict(Counter(f.category for f in findings)),
-    }
+    stored_findings = store.StoredFindings(db_path, scan_id, total=total)
     return {
         "scan_id": scan_id,
         "source": source,
         "files_scanned": len(files),
         "files_total": files_total,
-        "files_with_findings": len({f.file for f in findings if f.file}),
-        "findings": findings,
-        "counts": counts,
+        "files_with_findings": files_with_findings,
+        "findings": stored_findings,
+        "counts": stored_findings.counts(),
         "warnings": warnings,
         "performance": profiler.report(),
         "performance_path": str(perf_path) if perf_path else None,
         "cache": cache_summary,
         "file_states": file_states,
     }
+
+
 
 
 def rescan(db_path, previous_scan_id: int, work_dir,

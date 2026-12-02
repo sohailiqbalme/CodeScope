@@ -38,12 +38,23 @@ def _finding(tool: str, file: str) -> Finding:
                    severity="High", file=file, line=0, col=0, message="m")
 
 
+def _warn_db(tmp_path, findings: list[Finding]):
+    """A scan DB holding *findings*, for the warning helper (Phase 10:
+    it reads stored rows, not an in-memory list)."""
+    db_path = tmp_path / "warn.db"
+    conn = store.init_db(db_path)
+    scan_id = store.create_scan(conn, "x", "local")
+    store.save_findings(conn, scan_id, findings)
+    return conn, scan_id
+
+
 def test_trivy_uv_lock_warning_fires(tmp_path):
     """OSV flags a uv.lock and Trivy reports nothing on it: warn,
     and name the OSV count — a bare 'trivy 0' must not read as clean."""
+    conn, scan_id = _warn_db(
+        tmp_path, [_finding("osv", "uv.lock"), _finding("osv", "uv.lock")])
     warnings: list[str] = []
-    scanner._warn_trivy_uv_lock(
-        [_finding("osv", "uv.lock"), _finding("osv", "uv.lock")], warnings)
+    scanner._warn_trivy_uv_lock(conn, scan_id, warnings)
     assert len(warnings) == 1
     assert "2" in warnings[0]
     assert "OSV" in warnings[0] and "Trivy" in warnings[0]
@@ -52,11 +63,14 @@ def test_trivy_uv_lock_warning_fires(tmp_path):
 def test_trivy_uv_lock_warning_silent_when_agreeing(tmp_path):
     """No warning when Trivy also reports on the uv.lock, or when
     OSV finds nothing there either (both tools agree)."""
+    conn, scan_id = _warn_db(
+        tmp_path, [_finding("osv", "uv.lock"), _finding("trivy", "uv.lock")])
     warnings: list[str] = []
-    scanner._warn_trivy_uv_lock(
-        [_finding("osv", "uv.lock"), _finding("trivy", "uv.lock")], warnings)
+    scanner._warn_trivy_uv_lock(conn, scan_id, warnings)
     assert warnings == []
-    scanner._warn_trivy_uv_lock([_finding("osv", "requirements.txt")], warnings)
+    conn2, scan_id2 = _warn_db(
+        tmp_path, [_finding("osv", "requirements.txt")])
+    scanner._warn_trivy_uv_lock(conn2, scan_id2, warnings)
     assert warnings == []
 
 

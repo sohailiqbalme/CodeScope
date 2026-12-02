@@ -5,6 +5,8 @@ Usage:
     python -m codescope serve [--port 8000]
     python -m codescope apply --scan ID --finding N [--db PATH] [--work-dir PATH]
     python -m codescope rescan --scan ID [--db PATH] [--work-dir PATH]
+    python -m codescope trivy-db-update
+    python -m codescope update-semgrep-rules
     python -m codescope --help
 
 Scanning never executes the scanned code; fixes are applied only to the
@@ -268,6 +270,50 @@ def cmd_rescan(args) -> int:
     return 0
 
 
+def cmd_trivy_db_update(args) -> int:
+    """Update the Trivy vulnerability DB (Phase 7).
+
+    Scans skip the DB update (they pass --skip-db-update when a DB
+    exists) so scan time never includes a download; run this
+    command to refresh the DB instead. Prints the DB age afterwards.
+    """
+    from . import tools
+
+    result = tools.trivy_db_update()
+    if result["ok"]:
+        print(f"Trivy DB updated in {result['elapsed']:.1f}s.")
+    else:
+        print(f"Trivy DB update failed: {result['error'] or 'unknown error'}")
+        return 1
+    info = tools.trivy_db_info()
+    if info is not None:
+        print(f"DB updated at {info.get('updated_at')}; "
+              f"next update {info.get('next_update')}.")
+    return 0
+
+
+def cmd_update_semgrep_rules(args) -> int:
+    """Refresh the pinned Semgrep ruleset snapshot (Phase 7).
+
+    Downloads https://semgrep.dev/c/auto once and stores it under
+    ~/.cache/codescope/semgrep/auto.json; scans reuse the snapshot
+    until it is older than SEMGREP_RULESET_MAX_AGE_DAYS (default 7).
+    """
+    from . import tools
+
+    result = tools.update_semgrep_ruleset()
+    if not result["ok"]:
+        print(f"Semgrep ruleset refresh failed: "
+              f"{result['error'] or 'unknown error'}")
+        return 1
+    if result.get("warning"):
+        print(f"Warning: {result['warning']}")
+    print(f"Semgrep ruleset refreshed: {result['path']} "
+          f"({result['rules']} rules)")
+    print(f"SHA-256: {result['sha256']}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the CodeScope argument parser."""
     parser = argparse.ArgumentParser(
@@ -310,6 +356,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_rescan.add_argument("--full", action="store_true",
                           help="Force a full re-analysis (ignore the cache)")
     p_rescan.set_defaults(func=cmd_rescan)
+
+    p_trivy = sub.add_parser(
+        "trivy-db-update",
+        help="Update the Trivy vulnerability DB (scans skip the update).")
+    p_trivy.set_defaults(func=cmd_trivy_db_update)
+
+    p_rules = sub.add_parser(
+        "update-semgrep-rules",
+        help="Refresh the pinned Semgrep ruleset snapshot.")
+    p_rules.set_defaults(func=cmd_update_semgrep_rules)
 
     return parser
 

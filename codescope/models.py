@@ -59,16 +59,44 @@ class Finding:
         return (self.file, self.line, self.rule_id, normalised)
 
 
+# Tool priority for dedup: when several tools report the same issue
+# (same file, line, rule, normalised message), the winner is the
+# earliest tool in this order — own rules first, then the external
+# tools in TOOL_KEYS order (see tools.TOOL_KEYS; keep the two in
+# sync). This is the old whole-list dedup order made explicit: the
+# scanner used to append findings in this order and keep the first,
+# so the winner was deterministic. The streaming writer (Phase 10)
+# sees tools in completion order, which varies run to run — without
+# a fixed priority the same vulnerability flips between e.g. trivy
+# and osv (seen live 2026-12-02, bench-v4 deleted scenario, both
+# fixtures). Unknown tools sort last and keep first-arrived.
+TOOL_PRIORITY = (
+    "codescope", "semgrep", "trivy", "gitleaks", "ruff", "biome",
+    "lizard", "jscpd", "osv",
+)
+_TOOL_PRIORITY_INDEX = {t: i for i, t in enumerate(TOOL_PRIORITY)}
+
+
+def tool_priority(tool: str) -> int:
+    """Dedup rank of a tool: lower wins; unknown tools sort last."""
+    return _TOOL_PRIORITY_INDEX.get(tool, len(TOOL_PRIORITY))
+
+
 def dedup_findings(findings: list[Finding]) -> list[Finding]:
-    """Merge duplicates on (file, line, rule_id, normalised message). Prefer codescope findings."""
+    """Merge duplicates on (file, line, rule_id, normalised message).
+
+    The winner is the highest-priority tool (see TOOL_PRIORITY),
+    regardless of arrival order — the old code kept the first in
+    list order, which was this same order, so results are identical
+    for lists built the old way and deterministic for any order.
+    """
     best: dict[tuple, Finding] = {}
     for f in findings:
         key = f.dedup_key()
-        if key not in best:
-            best[key] = f
-        elif best[key].tool != "codescope" and f.tool == "codescope":
+        if key not in best or tool_priority(f.tool) < tool_priority(best[key].tool):
             best[key] = f
     return list(best.values())
 
 
-__all__ = ["Finding", "SEVERITIES", "CATEGORIES", "dedup_findings"]
+__all__ = ["Finding", "SEVERITIES", "CATEGORIES", "dedup_findings",
+           "TOOL_PRIORITY", "tool_priority"]

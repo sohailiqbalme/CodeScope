@@ -39,20 +39,100 @@ Binaries: semgrep/ruff/lizard live in the repo venv (.venv/bin), NOT on
 the system PATH — _resolve_binary falls back to <repo>/.venv/bin so a
 scan works even when the venv is not activated. Trivy, Gitleaks and
 OSV-Scanner are in /usr/local/bin; Biome and jscpd in /usr/bin.
+
+Speed programme, Phase 7 (2026-12-02) — what changed and why
+(measured on synth-big / synth-huge, this VM, 1.5 shared CPUs;
+see DESIGN.md "External tool optimisation"):
+
+- Semgrep is the bottleneck (25 s alone on synth-big, 67–98 s when
+  run in parallel with the other 7 tools — CPU contention, not
+  rules). It is also the only tool whose per-file cost is small
+  (~6 ms/file) next to a ~6 s fixed cost (loading the 1,074-rule
+  auto ruleset). So Semgrep runs ONCE with all changed files as
+  targets and reuses cached per-file findings for unchanged files
+  (tool_file_cache) — a 1-file change costs ~6 s instead of ~70 s.
+  Semgrep OSS rules are per-file (taint is intra-file); the parity
+  bench (12 mutated scenarios x 2 fixtures) plus the
+  whole-vs-chunked equivalence test prove the findings are
+  identical. NEVER silently reduce rules: the ruleset is the full
+  `--config auto` set, snapshotted as JSON (see below).
+- The auto ruleset is fetched from semgrep.dev on EVERY run
+  (verified: without the proxy the run fails after 98 s of
+  retries). The runner keeps a pinned local snapshot
+  (~/.cache/codescope/semgrep/auto.json, JSON — a local YAML copy
+  of the same ruleset costs 17.9 s to parse vs 2.8 s for JSON) and
+  refreshes it when older than SEMGREP_RULESET_MAX_AGE_DAYS (7);
+  a failed refresh keeps the old snapshot and warns, and with no
+  snapshot at all the scan falls back to `--config auto`. A local
+  config prefixes every check_id with the config path (semgrep's
+  convert_config_id_to_prefix), so the runner strips exactly that
+  prefix — rule_ids stay identical to `--config auto` runs.
+- OSV-Scanner is network-bound (44–62 s alone, no caching) and its
+  findings depend only on the manifests + the live vulnerability
+  DB, so the whole result is cached under the manifest fingerprint
+  with a 24 h TTL (tool_result_cache). A manifest-unchanged
+  re-scan reuses it in ~0 s. `--offline-vulnerabilities` is
+  available via CODESCOPE_OSV_OFFLINE=1 (falls back to online with
+  a warning when the local DB is missing).
+- Trivy: splitting the scanners is NOT a win (vuln-only 0.2 s +
+  misconfig/secret/license 4.8 s > combined 3.0 s), so Trivy still
+  runs whole-project with all four scanners. `--skip-db-update`
+  is used when a DB exists (the update check is free when fresh
+  but downloads when stale); the DB is updated by the separate
+  `codescope trivy-db-update` command, and a stale DB is reported
+  (age + a warning) instead of silently serving old data.
+- Lizard findings are per-file, so Lizard runs once with the
+  changed files as targets (10 files: 0.2 s vs 6.9 s whole).
+- Gitleaks findings are per-file, but each invocation costs
+  ~0.9 s, so per-file runs only pay off for small change sets
+  (<= GITLEAKS_PER_FILE_MAX, default 8); above that one
+  whole-project run (2–11 s) is cheaper.
+- Ruff uses a persistent --cache-dir under ~/.cache/codescope
+  (per project) instead of --no-cache; Ruff's own cache is
+  content-addressed, and the directory is outside the working
+  copy, so later tools never pick it up as source.
+- Biome and jscpd still run whole-project every time (0.4 s /
+  1.2 s alone — caching them would save nothing measurable;
+  jscpd duplication is cross-file, so per-file caching is not
+  sound for it).
+
+Cancellation / timeouts (Phase 13): every tool runs under
+``subprocess.Popen`` in its own process group, tracked by a
+:class:`ToolRunHandle`. ``handle.cancel()`` kills the running
+processes (SIGTERM, then SIGKILL) instead of waiting for the
+tool to finish — the old ``subprocess.run(timeout=...)`` path
+could only abort between tools. A tool that exceeds
+``TOOL_TIMEOUT`` is killed the same way and reported as a
+timeout warning, never a hang.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
+import re
 import shutil
+import signal
 import subprocess
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 from pathlib import Path
 
-from .config import TOOL_TIMEOUT
+from .config import (
+    GITLEAKS_PER_FILE_MAX,
+    OSV_CACHE_TTL_SECONDS,
+    OSV_OFFLINE,
+    SEMGREP_JOBS,
+    SEMGREP_MAX_MEMORY_MB,
+    SEMGREP_RULESET_MAX_AGE_DAYS,
+    TOOL_TIMEOUT,
+    TOOL_WORKERS,
+    TOOL_VERSIONS,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +154,134 @@ BINARIES = {
 # caches, virtualenvs and vendored trees. Tools that support an exclude
 # flag get these passed explicitly (see _commands).
 SCAN_EXCLUDES = (".ruff_cache", ".venv", "node_modules", ".git", "__pycache__")
+
+# Files whose contents OSV-Scanner reads: manifests + lockfiles. The
+# OSV whole-result cache key is the fingerprint of exactly these
+# files (a source-code change cannot move an OSV finding).
+OSV_INPUT_NAMES = {
+    "requirements.txt", "pyproject.toml", "package.json",
+    "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
+    "Gemfile", "Gemfile.lock", "Cargo.toml", "Cargo.lock",
+    "go.mod", "pom.xml", "composer.json", "composer.lock",
+    "Pipfile", "Pipfile.lock", "poetry.lock", "uv.lock",
+}
+
+# Project-level config that changes what a per-file tool reports:
+# if one of these files changes, the cached per-file findings for
+# that tool are invalid even though the source files did not change.
+# Folded into the tool's versions fingerprint (see tool_versions_fp).
+TOOL_CONFIG_FILES = {
+    "semgrep": {".semgrepignore", ".semgrep.yml", "semgrep.yaml",
+                ".semgrep.yaml"},
+    "gitleaks": {".gitleaks.toml", ".gitleaksignore"},
+    "lizard": set(),
+}
+
+# Semgrep auto ruleset: fetched as JSON from semgrep.dev (the client
+# sends Accept: application/json; curl gets YAML for the same URL,
+# which is why the snapshot must be fetched with requests, not curl).
+SEMGREP_RULESET_URL = "https://semgrep.dev/c/auto"
+
+
+class ToolCancelled(Exception):
+    """Raised when a tool run is cancelled (user cancel / watchdog).
+
+    ``reason`` is "cancelled" or "timeout"; the scanner turns a
+    timeout into a TimeoutError naming the stage, and a cancel into
+    ScanCancelled.
+    """
+
+    def __init__(self, reason: str = "cancelled"):
+        super().__init__(f"tool run {reason}")
+        self.reason = reason
+
+
+class ToolRunHandle:
+    """Live subprocesses of one run_all() call + the cancel signal.
+
+    Created per scan (or per run_all call) and shared by the tools
+    thread pool and whoever may cancel the scan (the API cancel
+    endpoint, the watchdog timer). :meth:`cancel` sets the event
+    and kills every registered process group immediately; the
+    running :func:`_run_one` notices the event (or its process
+    disappearing) and returns a cancelled result instead of
+    waiting for the tool to finish.
+    """
+
+    def __init__(self):
+        self.cancel_event = threading.Event()
+        self.cancel_reason = "cancelled"
+        self._procs: set[subprocess.Popen] = set()
+        self._lock = threading.Lock()
+
+    @property
+    def cancelled(self) -> bool:
+        return self.cancel_event.is_set()
+
+    def register(self, proc: subprocess.Popen) -> None:
+        with self._lock:
+            self._procs.add(proc)
+
+    def unregister(self, proc: subprocess.Popen) -> None:
+        with self._lock:
+            self._procs.discard(proc)
+
+    def live_pids(self) -> list[int]:
+        """PIDs still running (for the cancel test / diagnostics)."""
+        with self._lock:
+            return [p.pid for p in self._procs if p.poll() is None]
+
+    def cancel(self, reason: str = "cancelled") -> None:
+        """Signal cancellation and kill every live tool subprocess."""
+        self.cancel_reason = reason
+        self.cancel_event.set()
+        with self._lock:
+            procs = list(self._procs)
+        for proc in procs:
+            _kill_proc(proc)
+        # A process that ignores SIGTERM gets SIGKILL from a daemon
+        # thread, so cancel() itself never blocks the caller.
+        survivors = [p for p in procs if p.poll() is None]
+        if survivors:
+            def _force_kill():
+                time.sleep(3)
+                for proc in survivors:
+                    if proc.poll() is None:
+                        _kill_proc(proc, force=True)
+
+            threading.Thread(target=_force_kill, daemon=True).start()
+
+
+def _kill_proc(proc: subprocess.Popen, force: bool = False) -> None:
+    """Kill a process group (SIGTERM, or SIGKILL when force=True).
+
+    The child runs in its own session (start_new_session=True), so
+    killing the group also kills grandchildren (semgrep-core,
+    trivy's helpers) instead of orphaning them.
+    """
+    try:
+        sig = signal.SIGKILL if force else signal.SIGTERM
+        os.killpg(proc.pid, sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.terminate() if not force else proc.kill()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        if not force:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                pass
 
 
 def _resolve_binary(key: str) -> str | None:
@@ -103,48 +311,312 @@ def _looks_like_json(text: str) -> bool:
         return False
 
 
-def _run_one(binary: str, args: list[str], root: Path, timeout: int) -> dict:
-    """Run one command; return the standard result dict."""
-    start = time.monotonic()
+# ------------------------------------------------------- semgrep ruleset
+
+def semgrep_ruleset_dir() -> Path:
+    """Directory holding the pinned Semgrep ruleset snapshot."""
+    return Path.home() / ".cache" / "codescope" / "semgrep"
+
+
+def semgrep_ruleset_path() -> Path:
+    return semgrep_ruleset_dir() / "auto.json"
+
+
+def semgrep_ruleset_fingerprint() -> str:
+    """SHA-256 of the snapshot file, or "auto:live" when absent.
+
+    Part of the Semgrep per-file cache key: a ruleset refresh
+    invalidates every cached Semgrep finding.
+    """
+    path = semgrep_ruleset_path()
     try:
-        proc = subprocess.run(
-            [binary, *args], cwd=str(root),
-            capture_output=True, text=True, timeout=timeout,
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return "auto:live"
+
+
+def ensure_semgrep_ruleset(max_age_days: int = SEMGREP_RULESET_MAX_AGE_DAYS,
+                           force: bool = False) -> tuple[Path | None, str | None]:
+    """Return (snapshot path, warning) for the Semgrep auto ruleset.
+
+    Downloads https://semgrep.dev/c/auto (Accept: application/json
+    — the endpoint returns the 1,074-rule auto set as JSON; the same
+    URL returns YAML to curl, and a local YAML copy costs 17.9 s to
+    parse vs 2.8 s for JSON) when the snapshot is missing or older
+    than *max_age_days*. The write is atomic (temp file + rename)
+    so a concurrent scan never reads a half-written ruleset. On a
+    download failure the old snapshot is kept (with a warning) and
+    with no snapshot at all the caller falls back to `--config
+    auto` (also with a warning). Never raises.
+    """
+    path = semgrep_ruleset_path()
+    try:
+        age_days = (time.time() - path.stat().st_mtime) / 86400.0
+    except OSError:
+        age_days = None
+    if not force and age_days is not None and age_days <= max_age_days:
+        return path, None
+    try:
+        import requests
+
+        resp = requests.Session().get(
+            SEMGREP_RULESET_URL,
+            headers={"Accept": "application/json"}, timeout=60)
+        resp.raise_for_status()
+        data = resp.json()
+        rules = data.get("rules") if isinstance(data, dict) else None
+        if not isinstance(rules, list) or not rules:
+            raise ValueError("ruleset download did not contain a rules list")
+    except Exception as exc:  # network down, bad response, no requests
+        if path.is_file():
+            return path, (
+                f"Could not refresh the Semgrep ruleset ({exc}); using the"
+                f" snapshot from {time.strftime('%Y-%m-%d', time.localtime(path.stat().st_mtime))}."
+            )
+        return None, (
+            f"Could not download the Semgrep ruleset ({exc}); falling back"
+            " to `--config auto` (live download on every Semgrep run)."
         )
-        elapsed = time.monotonic() - start
-        # Non-zero exit with usable JSON on stdout counts as success:
-        # linters/scanners exit 1 when they find issues.
-        ok = proc.returncode == 0 or _looks_like_json(proc.stdout)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_bytes(resp.content)
+        os.replace(tmp, path)
+    except OSError as exc:
+        if path.is_file():
+            return path, f"Could not store the Semgrep ruleset ({exc}); using the old snapshot."
+        return None, (
+            f"Could not store the Semgrep ruleset ({exc}); falling back"
+            " to `--config auto`."
+        )
+    return path, None
+
+
+def update_semgrep_ruleset() -> dict:
+    """Force-refresh the ruleset snapshot (``codescope update-semgrep-rules``)."""
+    path, warning = ensure_semgrep_ruleset(force=True)
+    if path is None:
+        return {"ok": False, "path": None, "rules": 0, "error": warning}
+    try:
+        rules = len(json.loads(path.read_text(encoding="utf-8")).get("rules") or [])
+    except (OSError, ValueError):
+        rules = 0
+    return {"ok": True, "path": str(path), "rules": rules,
+            "sha256": semgrep_ruleset_fingerprint(),
+            "warning": warning}
+
+
+def tool_versions_fp(base_versions_fp: str, tool: str,
+                     project_fps: dict | None = None) -> str:
+    """Cache key fingerprint for one tool: base + tool-specific inputs.
+
+    Semgrep: + the ruleset snapshot hash + the project's Semgrep
+    config files (.semgrepignore / semgrep.yaml). Gitleaks: + the
+    project's Gitleaks config files. Other tools: the base
+    fingerprint (module sources + tool versions + vuln-DB listing).
+    """
+    digest = hashlib.sha256(base_versions_fp.encode("utf-8"))
+    if tool == "semgrep":
+        digest.update(semgrep_ruleset_fingerprint().encode("utf-8"))
+    if project_fps is not None:
+        config_files = TOOL_CONFIG_FILES.get(tool, set())
+        if config_files:
+            for rel in sorted(project_fps):
+                if Path(rel).name in config_files:
+                    digest.update(f"{rel}:{project_fps[rel]}\n".encode("utf-8"))
+    return digest.hexdigest()
+
+
+def osv_manifest_fingerprint(project_fps: dict | None) -> str | None:
+    """One hash for the manifest/lockfile contents OSV-Scanner reads."""
+    if not project_fps:
+        return None
+    digest = hashlib.sha256()
+    found = False
+    for rel in sorted(project_fps):
+        if Path(rel).name in OSV_INPUT_NAMES:
+            digest.update(f"{rel}:{project_fps[rel]}\n".encode("utf-8"))
+            found = True
+    return digest.hexdigest() if found else None
+
+
+def _semgrep_id_prefix(config_path: Path, cwd: Path) -> str:
+    """Replicate semgrep's convert_config_id_to_prefix for a local config.
+
+    Semgrep prepends the config file's parent path (relative to the
+    scan cwd when inside it, else absolute, dots joined, sanitised)
+    to every rule id from a local config file. The runner strips
+    exactly this prefix so rule_ids stay identical to `--config
+    auto` runs (verified: `tmp.python.lang...` vs
+    `python.lang...` for the same rule).
+    """
+    p = Path(config_path)
+    try:
+        p = p.resolve().relative_to(Path(cwd).resolve())
+    except (ValueError, OSError):
+        pass
+    prefix = ".".join(p.parts[:-1]).lstrip("./").lstrip(".")
+    prefix = re.sub(r"[^a-zA-Z0-9._-]", "", prefix)
+    return prefix + "." if prefix else ""
+
+
+def _strip_semgrep_prefix(stdout: str, prefix: str) -> str:
+    """Remove the local-config check_id prefix from Semgrep JSON output."""
+    if not prefix or not stdout:
+        return stdout
+    try:
+        data = json.loads(stdout)
+    except (json.JSONDecodeError, ValueError):
+        return stdout
+    for item in data.get("results") or []:
+        check_id = item.get("check_id") or ""
+        if check_id.startswith(prefix):
+            item["check_id"] = check_id[len(prefix):]
+    return json.dumps(data)
+
+
+# ------------------------------------------------------------ trivy DB
+
+def trivy_db_info() -> dict | None:
+    """The local Trivy vulnerability DB's age, or None if absent.
+
+    Reads ~/.cache/trivy/db/metadata.json (UpdatedAt / NextUpdate).
+    A missing DB means Trivy must download one (the scan then runs
+    WITHOUT --skip-db-update); a stale DB (past NextUpdate) is
+    reported, never silently served.
+    """
+    meta_path = Path.home() / ".cache" / "trivy" / "db" / "metadata.json"
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    from datetime import datetime, timezone as _tz
+
+    def _parse(value):
+        try:
+            dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            return dt if dt.tzinfo is not None else dt.replace(tzinfo=_tz.utc)
+        except ValueError:
+            return None
+
+    updated = _parse(meta.get("UpdatedAt"))
+    next_update = _parse(meta.get("NextUpdate"))
+    now = datetime.now(_tz.utc)
+    return {
+        "updated_at": meta.get("UpdatedAt"),
+        "next_update": meta.get("NextUpdate"),
+        "age_hours": round((now - updated).total_seconds() / 3600, 1)
+        if updated else None,
+        "stale": bool(next_update and now > next_update),
+    }
+
+
+def trivy_db_update(timeout: int = 600) -> dict:
+    """Update the Trivy vulnerability DB (``codescope trivy-db-update``).
+
+    Trivy has no ``db update`` subcommand (verified on 0.76.2: it
+    exits FATAL "unknown command"); the supported way to refresh
+    the DB without scanning is ``trivy fs --download-db-only``.
+    It runs against an empty temp dir, so nothing is scanned.
+    """
+    binary = _resolve_binary("trivy")
+    if binary is None:
+        return {"ok": False, "elapsed": 0.0, "error": "trivy not installed"}
+    with tempfile.TemporaryDirectory(prefix="codescope-trivy-db-") as tmp:
+        result = _run_one(binary, ["fs", "--download-db-only", "."],
+                          Path(tmp), timeout)
+    return {
+        "ok": bool(result.get("ok")),
+        "elapsed": result.get("elapsed", 0.0),
+        "error": (result.get("stderr", "") or "")[-500:] or None,
+        "db": trivy_db_info(),
+    }
+
+
+# ------------------------------------------------------------ run core
+
+def _run_one(binary: str, args: list[str], root: Path, timeout: int,
+             handle: ToolRunHandle | None = None) -> dict:
+    """Run one command; return the standard result dict.
+
+    Popen in its own process group (start_new_session=True) so a
+    cancel/timeout kills the whole group (semgrep-core, trivy's
+    helpers) instead of orphaning children. The poll loop checks
+    the cancel event and the timeout every 0.2 s — a tool that
+    ignores SIGTERM is SIGKILLed after a 3 s grace.
+    """
+    start = time.monotonic()
+    if handle is not None and handle.cancelled:
         return {
-            "ok": ok,
-            "returncode": proc.returncode,
-            "stdout": proc.stdout,
-            "stderr": proc.stderr,
-            "elapsed": round(elapsed, 2),
-            "skipped_reason": None,
+            "ok": False, "returncode": None, "stdout": "",
+            "stderr": "cancelled before start",
+            "elapsed": round(time.monotonic() - start, 2),
+            "skipped_reason": f"cancelled ({handle.cancel_reason})",
         }
-    except subprocess.TimeoutExpired as exc:
-        elapsed = time.monotonic() - start
-        return {
-            "ok": False,
-            "returncode": None,
-            "stdout": exc.stdout.decode() if isinstance(exc.stdout, bytes) else (exc.stdout or ""),
-            "stderr": f"timed out after {timeout}s",
-            "elapsed": round(elapsed, 2),
-            "skipped_reason": f"timeout after {timeout}s",
-        }
+    try:
+        proc = subprocess.Popen(
+            [binary, *args], cwd=str(root),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, start_new_session=True,
+        )
     except OSError as exc:
         return {
-            "ok": False,
-            "returncode": None,
-            "stdout": "",
+            "ok": False, "returncode": None, "stdout": "",
             "stderr": str(exc),
             "elapsed": round(time.monotonic() - start, 2),
             "skipped_reason": str(exc),
         }
+    if handle is not None:
+        handle.register(proc)
+    timed_out = False
+    cancelled = False
+    try:
+        while True:
+            try:
+                stdout, stderr = proc.communicate(timeout=0.2)
+                break
+            except subprocess.TimeoutExpired:
+                if handle is not None and handle.cancelled:
+                    cancelled = True
+                    break
+                if time.monotonic() - start > timeout:
+                    timed_out = True
+                    break
+                continue
+    finally:
+        if handle is not None:
+            handle.unregister(proc)
+    elapsed = time.monotonic() - start
+    if cancelled or timed_out:
+        _kill_proc(proc)
+        try:
+            stdout, stderr = proc.communicate(timeout=5)
+        except Exception:
+            stdout, stderr = "", ""
+        reason = (f"cancelled ({handle.cancel_reason})"
+                  if cancelled and handle is not None
+                  else f"timeout after {timeout}s")
+        return {
+            "ok": False, "returncode": None,
+            "stdout": stdout or "", "stderr": stderr or "",
+            "elapsed": round(elapsed, 2), "skipped_reason": reason,
+        }
+    # Non-zero exit with usable JSON on stdout counts as success:
+    # linters/scanners exit 1 when they find issues.
+    ok = proc.returncode == 0 or _looks_like_json(stdout)
+    return {
+        "ok": ok,
+        "returncode": proc.returncode,
+        "stdout": stdout,
+        "stderr": stderr,
+        "elapsed": round(elapsed, 2),
+        "skipped_reason": None,
+    }
 
 
-def _run_gitleaks(binary: str, root: Path, timeout: int) -> dict:
+def _run_gitleaks(binary: str, root: Path, timeout: int,
+                  handle: ToolRunHandle | None = None,
+                  target: Path | None = None) -> dict:
     """Gitleaks (8.30.1): plain `gitleaks dir`, findings via --report-path.
 
     There is no --no-git flag in 8.30.1 (unknown flag, exit 126), so no
@@ -152,7 +624,8 @@ def _run_gitleaks(binary: str, root: Path, timeout: int) -> dict:
     without leaks — so the JSON report is written to a temp file OUTSIDE
     the scanned directory and read back into the result; a report that
     parses as a JSON list counts as success even though gitleaks exits
-    1 when leaks are found.
+    1 when leaks are found. *target* is one file for the per-file
+    path (Phase 7); None means the whole working copy.
     """
     fd, report_path = tempfile.mkstemp(prefix="codescope-gitleaks-", suffix=".json")
     os.close(fd)
@@ -160,13 +633,16 @@ def _run_gitleaks(binary: str, root: Path, timeout: int) -> dict:
         result = _run_one(
             binary,
             ["dir", "--redact", "--report-format", "json",
-             "--report-path", report_path, str(root)],
-            root, timeout,
+             "--report-path", report_path,
+             str(target if target is not None else root)],
+            root, timeout, handle=handle,
         )
         result["command"] = (
             "gitleaks dir --redact --report-format json "
             "--report-path <tmpfile> <dir>"
         )
+        if result.get("skipped_reason"):
+            return result
         try:
             text = Path(report_path).read_text(encoding="utf-8")
         except OSError as exc:
@@ -183,7 +659,8 @@ def _run_gitleaks(binary: str, root: Path, timeout: int) -> dict:
             pass
 
 
-def _run_jscpd(binary: str, root: Path, timeout: int) -> dict:
+def _run_jscpd(binary: str, root: Path, timeout: int,
+               handle: ToolRunHandle | None = None) -> dict:
     """jscpd (5.4.3 Rust rewrite): JSON report via --output to a temp dir.
 
     --min-tokens 20: the default 50 silently skips small files (a
@@ -199,9 +676,11 @@ def _run_jscpd(binary: str, root: Path, timeout: int) -> dict:
             binary,
             [".", "--reporters", "json", "--min-tokens", "20",
              "--output", out_dir],
-            root, timeout,
+            root, timeout, handle=handle,
         )
         result["command"] = "jscpd . --reporters json --min-tokens 20 --output <tmpdir>"
+        if result.get("skipped_reason"):
+            return result
         report_path = Path(out_dir) / "jscpd-report.json"
         try:
             if report_path.is_file():
@@ -231,8 +710,9 @@ def _commands(root: Path) -> dict[str, tuple[str, list[str]]]:
     }
 
 
-def _run_tool(key: str, root: Path, timeout: int) -> dict:
-    """Run one tool and return its standard result dict.
+def _run_tool(key: str, root: Path, timeout: int,
+              handle: ToolRunHandle | None = None) -> dict:
+    """Run one tool whole-project and return its standard result dict.
 
     Separated out of run_all() so the tools can run in parallel:
     every tool is a subprocess (the GIL is released while waiting),
@@ -249,58 +729,593 @@ def _run_tool(key: str, root: Path, timeout: int) -> dict:
             "command": None,
         }
     if key == "gitleaks":
-        return _run_gitleaks(binary, root, timeout)
+        return _run_gitleaks(binary, root, timeout, handle=handle)
     if key == "jscpd":
-        return _run_jscpd(binary, root, timeout)
+        return _run_jscpd(binary, root, timeout, handle=handle)
     _binary_name, args = _commands(root)[key]
-    result = _run_one(binary, args, root, timeout)
+    result = _run_one(binary, args, root, timeout, handle=handle)
     result["command"] = " ".join([BINARIES[key], *args])
     return result
 
 
-def run_all(root, timeout: int = TOOL_TIMEOUT, profiler=None) -> dict[str, dict]:
+# ------------------------------------------------------- per-file caching
+
+def _cached_file_set(cache, project_id: str, tool: str,
+                     versions_fp: str) -> set[tuple[str, str]]:
+    """(rel, content_hash) pairs already cached for one tool.
+
+    The read runs under the Cache lock: the tools share one Cache /
+    one connection across the pool threads, and a direct
+    ``conn.execute`` outside the lock can collide with another
+    thread's store/commit on the same connection ("database is
+    locked", bench-v4 2026-12-02). A failed read is an empty set —
+    the tool simply re-runs those files, it never loses findings.
+    """
+    try:
+        lock = getattr(cache, "_lock", None) or nullcontext()
+        with lock:
+            rows = cache.conn.execute(
+                "SELECT rel, content_hash FROM tool_file_cache"
+                " WHERE project_id = ? AND tool = ? AND versions_fp = ?",
+                (project_id, tool, versions_fp),
+            ).fetchall()
+    except Exception:
+        return set()
+    return {(r[0], r[1]) for r in rows}
+
+
+def _cached_file_payloads(cache, project_id: str, tool: str,
+                          versions_fp: str) -> dict[tuple[str, str], list]:
+    """{(rel, content_hash): findings} for one tool, in one query.
+
+    Under the Cache lock, like _cached_file_set (same reason: the
+    pool threads share one connection). A failed read is {} — the
+    tool re-runs those files instead of losing findings.
+    """
+    try:
+        lock = getattr(cache, "_lock", None) or nullcontext()
+        with lock:
+            rows = cache.conn.execute(
+                "SELECT rel, content_hash, payload FROM tool_file_cache"
+                " WHERE project_id = ? AND tool = ? AND versions_fp = ?",
+                (project_id, tool, versions_fp),
+            ).fetchall()
+    except Exception:
+        return {}
+    out: dict[tuple[str, str], list] = {}
+    for rel, sha, payload in rows:
+        try:
+            out[(rel, sha)] = json.loads(payload)
+        except (ValueError, TypeError):
+            continue
+    return out
+
+
+def _run_semgrep(root: Path, timeout: int, handle: ToolRunHandle | None,
+                 cache=None, project_id: str | None = None,
+                 project_fps: dict | None = None,
+                 versions_fp: str | None = None) -> dict:
+    """Semgrep with per-file caching + the pinned ruleset snapshot.
+
+    Without a cache this is the old whole-project run (plus the
+    snapshot + --jobs 1 + --max-memory when set). With a cache,
+    only files whose content hash has no cached entry are passed
+    as targets (one invocation for all of them); unchanged files
+    contribute their cached findings. The result carries
+    ``findings`` (Finding dicts, cached + fresh) and ``cached``
+    (True when every finding came from the cache); the scanner
+    streams those directly instead of normalising stdout.
+    """
+    from .normalizer import normalize as _normalize
+
+    binary = _resolve_binary("semgrep")
+    if binary is None:
+        return {"ok": False, "returncode": None, "stdout": "", "stderr": "",
+                "elapsed": 0.0, "skipped_reason": "not installed",
+                "command": None}
+    # The ruleset snapshot first: its hash is part of the cache key,
+    # so a download here must happen before the key is computed.
+    ruleset_path, ruleset_warning = ensure_semgrep_ruleset()
+    if ruleset_path is not None:
+        config_arg = str(ruleset_path)
+        ruleset = {"source": "snapshot", "path": str(ruleset_path),
+                   "sha256": semgrep_ruleset_fingerprint()}
+    else:
+        config_arg = "auto"
+        ruleset = {"source": "auto"}
+    versions = tool_versions_fp(versions_fp or "", "semgrep", project_fps)
+    excludes = [a for d in SCAN_EXCLUDES for a in ("--exclude", d)]
+    base_args = ["scan", "--config", config_arg, "--json",
+                 "--jobs", str(SEMGREP_JOBS)]
+    if SEMGREP_MAX_MEMORY_MB:
+        base_args += ["--max-memory", str(SEMGREP_MAX_MEMORY_MB)]
+    base_args += excludes
+
+    def _run_targets(targets: list[str]) -> dict:
+        result = _run_one(binary, [*base_args, *targets], root, timeout,
+                          handle=handle)
+        result["command"] = " ".join(
+            [BINARIES["semgrep"], *base_args, *targets[:3],
+             ("..." if len(targets) > 3 else "")])
+        if result.get("skipped_reason"):
+            return result
+        if ruleset_path is not None:
+            prefix = _semgrep_id_prefix(ruleset_path, root)
+            result["stdout"] = _strip_semgrep_prefix(
+                result.get("stdout") or "", prefix)
+        result["ruleset"] = ruleset
+        if ruleset_warning:
+            result["ruleset_warning"] = ruleset_warning
+        return result
+
+    if cache is None or project_id is None or project_fps is None:
+        return _run_targets(["."])
+
+    # Per-file path: which files in the working copy lack a cached entry?
+    cached = _cached_file_set(cache, project_id, "semgrep", versions)
+    payloads = _cached_file_payloads(cache, project_id, "semgrep", versions)
+    targets = [rel for rel, sha in sorted(project_fps.items())
+               if (rel, sha) not in cached]
+    findings: list[dict] = []
+    for rel, sha in sorted(project_fps.items()):
+        if (rel, sha) in cached:
+            findings.extend(payloads.get((rel, sha), []))
+    if not targets:
+        return {"ok": True, "returncode": 0, "stdout": "", "stderr": "",
+                "elapsed": 0.0, "skipped_reason": None,
+                "command": "semgrep (all findings from cache)",
+                "findings": findings, "cached": True,
+                "cached_findings": len(findings), "ruleset": ruleset}
+    result = _run_targets(targets)
+    if result.get("skipped_reason"):
+        # A failed/cancelled run must not serve a partial mix: the
+        # caller reports the tool as skipped/timed out, not cached.
+        return result
+    fresh = _normalize("semgrep", result.get("stdout") or "", root)
+    by_rel: dict[str, list[dict]] = {}
+    for f in fresh:
+        by_rel.setdefault(f.file, []).append(f.to_dict())
+    try:
+        for rel in targets:
+            cache.tool_file_store(project_id, "semgrep", rel,
+                                  project_fps[rel], versions,
+                                  by_rel.get(rel, []), commit=False)
+        cache.flush()
+    except Exception as exc:
+        # The findings are already computed — a cache-write failure
+        # (e.g. "database is locked" under two-track contention,
+        # bench-v4 2026-12-02) must not discard them. Warn and
+        # continue; the next scan simply re-runs these files.
+        logger.warning("semgrep file-cache store failed: %s", exc)
+    findings.extend(f.to_dict() for f in fresh)
+    result["findings"] = findings
+    result["cached"] = False
+    result["cached_findings"] = len(findings) - len(fresh)
+    result["stdout"] = ""  # findings are carried pre-normalised
+    return result
+
+
+def _run_lizard(root: Path, timeout: int, handle: ToolRunHandle | None,
+                cache=None, project_id: str | None = None,
+                rule_files=None, project_fps: dict | None = None,
+                versions_fp: str | None = None) -> dict:
+    """Lizard with per-file caching (findings are per-file).
+
+    Same shape as :func:`_run_semgrep`: without a cache, the old
+    whole-project run; with one, a single invocation on the changed
+    files plus cached findings for the rest.
+    """
+    from .normalizer import normalize as _normalize
+
+    binary = _resolve_binary("lizard")
+    if binary is None:
+        return {"ok": False, "returncode": None, "stdout": "", "stderr": "",
+                "elapsed": 0.0, "skipped_reason": "not installed",
+                "command": None}
+    versions = tool_versions_fp(versions_fp or "", "lizard", project_fps)
+    if cache is None or project_id is None or rule_files is None:
+        result = _run_one(binary, ["--csv", "."], root, timeout,
+                          handle=handle)
+        result["command"] = "lizard --csv ."
+        return result
+    # The file universe is the rule-run list; fingerprints come from
+    # the project map (a rule file missing from it was unreadable —
+    # treat it as changed so it is scanned, not silently skipped).
+    fps = project_fps or {}
+    cached = _cached_file_set(cache, project_id, "lizard", versions)
+    payloads = _cached_file_payloads(cache, project_id, "lizard", versions)
+    rels = sorted({Path(f).as_posix() for f in rule_files})
+    targets = [rel for rel in rels
+               if (rel, fps.get(rel, "")) not in cached]
+    findings: list[dict] = []
+    for rel in rels:
+        sha = fps.get(rel)
+        if sha is not None and (rel, sha) in cached:
+            findings.extend(payloads.get((rel, sha), []))
+    if not targets:
+        return {"ok": True, "returncode": 0, "stdout": "", "stderr": "",
+                "elapsed": 0.0, "skipped_reason": None,
+                "command": "lizard (all findings from cache)",
+                "findings": findings, "cached": True,
+                "cached_findings": len(findings)}
+    result = _run_one(binary, ["--csv", *targets], root, timeout,
+                      handle=handle)
+    result["command"] = "lizard --csv " + " ".join(targets[:3]) + (
+        " ..." if len(targets) > 3 else "")
+    if result.get("skipped_reason"):
+        return result
+    fresh = _normalize("lizard", result.get("stdout") or "", root)
+    by_rel: dict[str, list[dict]] = {}
+    for f in fresh:
+        by_rel.setdefault(f.file, []).append(f.to_dict())
+    try:
+        for rel in targets:
+            sha = fps.get(rel)
+            if sha is not None:
+                cache.tool_file_store(project_id, "lizard", rel, sha, versions,
+                                      by_rel.get(rel, []), commit=False)
+        cache.flush()
+    except Exception as exc:
+        # As in _run_semgrep: the findings are already computed, so
+        # a cache-write failure must not discard them.
+        logger.warning("lizard file-cache store failed: %s", exc)
+    findings.extend(f.to_dict() for f in fresh)
+    result["findings"] = findings
+    result["cached"] = False
+    result["cached_findings"] = len(findings) - len(fresh)
+    result["stdout"] = ""
+    return result
+
+
+def _run_gitleaks_cached(root: Path, timeout: int,
+                         handle: ToolRunHandle | None,
+                         cache=None, project_id: str | None = None,
+                         project_fps: dict | None = None,
+                         versions_fp: str | None = None) -> dict:
+    """Gitleaks with per-file caching for small change sets.
+
+    Gitleaks findings are per-file (a secret in one file never
+    depends on another), but each invocation costs ~0.9 s, so the
+    per-file path only runs when at most GITLEAKS_PER_FILE_MAX
+    files changed; above that one whole-project run is cheaper.
+    The per-file invocations run in a small pool (4 workers).
+    """
+    from .normalizer import normalize as _normalize
+
+    binary = _resolve_binary("gitleaks")
+    if binary is None:
+        return {"ok": False, "returncode": None, "stdout": "", "stderr": "",
+                "elapsed": 0.0, "skipped_reason": "not installed",
+                "command": None}
+    versions = tool_versions_fp(versions_fp or "", "gitleaks", project_fps)
+    if cache is None or project_id is None or project_fps is None:
+        return _run_gitleaks(binary, root, timeout, handle=handle)
+    cached = _cached_file_set(cache, project_id, "gitleaks", versions)
+    payloads = _cached_file_payloads(cache, project_id, "gitleaks", versions)
+    rels = sorted(project_fps)
+    changed = [rel for rel in rels
+               if (rel, project_fps[rel]) not in cached]
+    if len(changed) > GITLEAKS_PER_FILE_MAX:
+        return _run_gitleaks(binary, root, timeout, handle=handle)
+    findings: list[dict] = []
+    for rel in rels:
+        sha = project_fps[rel]
+        if (rel, sha) in cached:
+            findings.extend(payloads.get((rel, sha), []))
+    if not changed:
+        return {"ok": True, "returncode": 0, "stdout": "", "stderr": "",
+                "elapsed": 0.0, "skipped_reason": None,
+                "command": "gitleaks (all findings from cache)",
+                "findings": findings, "cached": True,
+                "cached_findings": len(findings)}
+    # One invocation per changed file, in parallel (each ~0.9 s).
+    per_file: dict[str, list[dict]] = {}
+    errors: list[str] = []
+    started = time.monotonic()
+
+    def _one(rel: str):
+        res = _run_gitleaks(binary, root, timeout, handle=handle,
+                            target=root / rel)
+        if res.get("skipped_reason"):
+            return rel, None, res["skipped_reason"]
+        found = _normalize("gitleaks", res.get("stdout") or "", root)
+        return rel, [f.to_dict() for f in found], None
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = {pool.submit(_one, rel): rel for rel in changed}
+        for fut in as_completed(futures):
+            rel, found, err = fut.result()
+            if err is not None:
+                errors.append(f"{rel}: {err}")
+                continue
+            per_file[rel] = found or []
+            findings.extend(found or [])
+    if errors:
+        # A failed per-file run must not serve a partial mix.
+        return {"ok": False, "returncode": None, "stdout": "",
+                "stderr": "; ".join(errors),
+                "elapsed": round(time.monotonic() - started, 2),
+                "skipped_reason": "; ".join(errors),
+                "command": "gitleaks (per-file)"}
+    try:
+        for rel in changed:
+            cache.tool_file_store(project_id, "gitleaks", rel,
+                                  project_fps[rel], versions,
+                                  per_file.get(rel, []), commit=False)
+        cache.flush()
+    except Exception as exc:
+        # As in _run_semgrep: the findings are already computed, so
+        # a cache-write failure must not discard them.
+        logger.warning("gitleaks file-cache store failed: %s", exc)
+    return {"ok": True, "returncode": 0, "stdout": "", "stderr": "",
+            "elapsed": round(time.monotonic() - started, 2),
+            "skipped_reason": None,
+            "command": "gitleaks (per-file, %d changed)" % len(changed),
+            "findings": findings, "cached": False,
+            "cached_findings": len(findings) - sum(
+                len(v) for v in per_file.values())}
+
+
+def _run_osv(root: Path, timeout: int, handle: ToolRunHandle | None,
+             cache=None, project_id: str | None = None,
+             manifest_fp: str | None = None,
+             versions_fp: str | None = None) -> dict:
+    """OSV-Scanner with whole-result caching (manifest fingerprint + TTL).
+
+    OSV findings depend only on the manifests + the live
+    vulnerability DB. A manifest-unchanged re-scan reuses the
+    cached stdout (re-normalised by the scanner, so the normalizer
+    stays the single parsing path) until the TTL expires. Offline
+    mode (CODESCOPE_OSV_OFFLINE=1) passes --offline-vulnerabilities
+    and falls back to the online run with a warning when the local
+    DB is missing.
+    """
+    binary = _resolve_binary("osv")
+    if binary is None:
+        return {"ok": False, "returncode": None, "stdout": "", "stderr": "",
+                "elapsed": 0.0, "skipped_reason": "not installed",
+                "command": None}
+    versions = tool_versions_fp(versions_fp or "", "osv")
+    if cache is not None and project_id is not None and manifest_fp:
+        try:
+            cached_stdout = cache.tool_result_lookup(
+                project_id, "osv", manifest_fp, versions, OSV_CACHE_TTL_SECONDS)
+        except Exception as exc:
+            # A cache failure must not lose the findings: treat it
+            # as a miss and run live (bench-v4 lost OSV's 451
+            # findings to "database is locked", 2026-12-02).
+            logger.warning("osv result-cache lookup failed: %s", exc)
+            cached_stdout = None
+        if cached_stdout is not None:
+            return {"ok": True, "returncode": 0, "stdout": cached_stdout,
+                    "stderr": "", "elapsed": 0.0, "skipped_reason": None,
+                    "command": "osv-scanner (result from cache)",
+                    "cached": True, "cache_ttl_seconds": OSV_CACHE_TTL_SECONDS}
+
+    def _run(args):
+        result = _run_one(binary, args, root, timeout, handle=handle)
+        result["command"] = " ".join([BINARIES["osv"], *args])
+        return result
+
+    args = ["scan", "-r", ".", "--format", "json"]
+    result = _run([*args, "--offline-vulnerabilities"] if OSV_OFFLINE else args)
+    if OSV_OFFLINE and not result.get("ok") and not _looks_like_json(
+            result.get("stdout") or ""):
+        # No local OSV database (or another offline failure): fall
+        # back to the online run instead of losing the findings.
+        result = _run(args)
+        if result.get("ok") or _looks_like_json(result.get("stdout") or ""):
+            result["osv_offline_fallback"] = (
+                "OSV offline database unavailable; ran the online scan instead.")
+    if (cache is not None and project_id is not None and manifest_fp
+            and result.get("ok") and result.get("stdout")):
+        try:
+            cache.tool_result_store(project_id, "osv", manifest_fp, versions,
+                                    result["stdout"], OSV_CACHE_TTL_SECONDS)
+        except Exception as exc:
+            # As in _run_semgrep: the findings are already computed,
+            # so a cache-write failure must not discard them.
+            logger.warning("osv result-cache store failed: %s", exc)
+    return result
+
+
+def _run_trivy(root: Path, timeout: int, handle: ToolRunHandle | None) -> dict:
+    """Trivy whole-project, with --skip-db-update when a DB exists.
+
+    The DB update check is free when the DB is fresh but downloads
+    when stale, so scans skip it and the DB is updated by the
+    separate `codescope trivy-db-update` command. A stale DB is
+    reported in the result (the scanner turns it into a warning)
+    instead of silently serving old vulnerability data. Splitting
+    the scanners is NOT a win (measured: vuln-only 0.2 s +
+    misconfig/secret/license 4.8 s > combined 3.0 s), so all four
+    scanners still run together.
+    """
+    binary = _resolve_binary("trivy")
+    if binary is None:
+        return {"ok": False, "returncode": None, "stdout": "", "stderr": "",
+                "elapsed": 0.0, "skipped_reason": "not installed",
+                "command": None}
+    db = trivy_db_info()
+    args = ["fs", "--format", "json",
+            "--scanners", "vuln,misconfig,secret,license"]
+    if db is not None:
+        args.append("--skip-db-update")
+    args += ["--skip-dirs", ",".join(SCAN_EXCLUDES), "."]
+    result = _run_one(binary, args, root, timeout, handle=handle)
+    result["command"] = " ".join([BINARIES["trivy"], *args])
+    result["trivy_db"] = db
+    return result
+
+
+def _run_ruff(root: Path, timeout: int, handle: ToolRunHandle | None,
+              project_id: str | None = None) -> dict:
+    """Ruff with a persistent per-project --cache-dir (Phase 7).
+
+    Ruff's own cache is content-addressed, so reusing it is sound;
+    the directory lives under ~/.cache/codescope (never inside the
+    working copy, so later tools never pick it up as source).
+    Without a project id (no cache) the old --no-cache run is kept.
+    """
+    binary = _resolve_binary("ruff")
+    if binary is None:
+        return {"ok": False, "returncode": None, "stdout": "", "stderr": "",
+                "elapsed": 0.0, "skipped_reason": "not installed",
+                "command": None}
+    excludes = [a for d in SCAN_EXCLUDES for a in ("--exclude", d)]
+    if project_id is not None:
+        cache_dir = Path.home() / ".cache" / "codescope" / "ruff" / project_id
+        args = ["check", "--output-format", "json",
+                "--cache-dir", str(cache_dir), *excludes, "."]
+    else:
+        args = ["check", "--output-format", "json", "--no-cache",
+                *excludes, "."]
+    result = _run_one(binary, args, root, timeout, handle=handle)
+    result["command"] = " ".join([BINARIES["ruff"], *args])
+    return result
+
+
+def run_all(root, timeout: int = TOOL_TIMEOUT, profiler=None, cache=None,
+            project_id: str | None = None, project_fps: dict | None = None,
+            rule_files=None, manifest_fp: str | None = None,
+            on_event=None, on_tool_done=None, handle: ToolRunHandle | None = None,
+            workers: int | None = None) -> dict[str, dict]:
     """Run every tool once on the working copy at ``root``.
 
     Returns {tool: {ok, returncode, stdout, stderr, elapsed,
     skipped_reason}} for semgrep, trivy, gitleaks, ruff, biome, lizard,
     jscpd, osv. Missing binaries give ok=False + skipped_reason
-    "not installed". Never raises for a missing/failed tool.
+    "not installed". Never raises for a missing/failed tool — except
+    :class:`ToolCancelled`, which propagates when the run is
+    cancelled (the scanner turns it into ScanCancelled / TimeoutError).
 
-    The tools run IN PARALLEL (one thread each — they are subprocesses,
-    so they genuinely overlap) and the results are reassembled in
-    TOOL_KEYS order, so callers see exactly the same dict as the old
-    sequential run. Measured on click (103 files, this machine):
-    26.1s sequential -> ~19.5s parallel; the wall time is then
-    Semgrep alone (19.3s), which is the floor unless Semgrep itself
-    gets faster — the other seven tools finish inside its run.
+    Phase 7 caching (see the module docstring): with *cache* +
+    *project_id* + *project_fps* given, Semgrep / Lizard / Gitleaks
+    reuse cached per-file findings and OSV reuses its whole result;
+    without them every tool runs whole-project as before. Results
+    for a per-file-cached tool carry ``findings`` (Finding dicts,
+    cached + fresh) and ``cached`` instead of stdout — the scanner
+    streams those directly. A cached OSV result carries the raw
+    stdout, re-normalised by the scanner.
+
+    *on_event* (optional) is called as ``on_event(tool, event,
+    detail)`` with event in started / finished / cached / timeout /
+    skipped / error — the server uses it for per-tool progress.
+    *on_tool_done* (optional) is called as ``on_tool_done(tool,
+    result)`` as soon as one tool finishes, so the scanner can
+    normalise + stream that tool's findings immediately instead of
+    waiting for the slowest tool. *handle* (optional
+    :class:`ToolRunHandle`) owns the live subprocesses; one is
+    created when omitted. *workers* caps the parallel pool
+    (default ``TOOL_WORKERS`` = 4 — measured: 8-way parallelism
+    slows Semgrep from 25 s alone to 67–98 s on 1.5 CPUs).
 
     *profiler* (optional :class:`codescope.profiler.ScanProfiler`)
     records a ``tools`` stage (the parallel wall time) plus one
     ``tool_<key>`` stage per tool from the tool's own measured
     elapsed time, with stdout bytes and a status of ``ok``,
-    ``skipped`` (not installed) or ``error`` (failed / timed out).
-    Per-tool durations overlap in wall time — they sum to more than
-    the ``tools`` wall stage, by design. Passing no profiler changes
-    nothing about the results.
+    ``skipped`` (not installed), ``cached`` or ``error`` (failed /
+    timed out). Per-tool durations overlap in wall time — they sum
+    to more than the ``tools`` wall stage, by design. Passing no
+    profiler changes nothing about the results.
     """
     root = Path(root)
+    if handle is None:
+        handle = ToolRunHandle()
+    if workers is None:
+        workers = TOOL_WORKERS
+    versions_fp = cache.versions_fp if cache is not None else ""
+    manifest_fp = manifest_fp or osv_manifest_fingerprint(project_fps)
+
+    def _emit(tool, event, detail=None):
+        if on_event is not None:
+            try:
+                on_event(tool, event, detail or {})
+            except Exception:
+                logger.warning("tool event callback failed for %s", tool)
+
+    def _run_key(key: str) -> dict:
+        _emit(key, "started")
+        try:
+            if key == "semgrep":
+                result = _run_semgrep(root, timeout, handle, cache=cache,
+                                      project_id=project_id,
+                                      project_fps=project_fps,
+                                      versions_fp=versions_fp)
+            elif key == "trivy":
+                result = _run_trivy(root, timeout, handle)
+            elif key == "gitleaks":
+                result = _run_gitleaks_cached(root, timeout, handle,
+                                              cache=cache,
+                                              project_id=project_id,
+                                              project_fps=project_fps,
+                                              versions_fp=versions_fp)
+            elif key == "ruff":
+                result = _run_ruff(root, timeout, handle,
+                                   project_id=project_id)
+            elif key == "lizard":
+                result = _run_lizard(root, timeout, handle, cache=cache,
+                                     project_id=project_id,
+                                     rule_files=rule_files,
+                                     project_fps=project_fps,
+                                     versions_fp=versions_fp)
+            elif key == "osv":
+                result = _run_osv(root, timeout, handle, cache=cache,
+                                  project_id=project_id,
+                                  manifest_fp=manifest_fp,
+                                  versions_fp=versions_fp)
+            else:
+                result = _run_tool(key, root, timeout, handle=handle)
+        except ToolCancelled:
+            # Emit the terminal event before propagating: without it
+            # the job's tool list would show this tool as "running"
+            # forever on a cancelled / timed-out scan (seen live
+            # 2026-12-02 — the job was cancelled but Semgrep stayed
+            # "running" in the status). The watchdog's timeout and
+            # a user cancel report differently.
+            _emit(key, "timeout" if handle.cancel_reason == "timeout"
+                  else "cancelled", {})
+            raise
+        except Exception as exc:  # one tool's crash must not kill the scan
+            logger.warning("tool %s failed: %s", key, exc)
+            result = {"ok": False, "returncode": None, "stdout": "",
+                      "stderr": str(exc), "elapsed": 0.0,
+                      "skipped_reason": str(exc), "command": None}
+        if handle.cancelled:
+            raise ToolCancelled(handle.cancel_reason)
+        skipped = result.get("skipped_reason") or ""
+        if result.get("cached"):
+            _emit(key, "cached", {"findings": result.get("cached_findings", 0)})
+        elif skipped.startswith("timeout"):
+            _emit(key, "timeout", {"elapsed": result.get("elapsed", 0.0)})
+        elif skipped.startswith("cancelled"):
+            _emit(key, "cancelled", {})
+        elif skipped:
+            _emit(key, "skipped", {"reason": skipped})
+        else:
+            _emit(key, "finished", {"elapsed": result.get("elapsed", 0.0)})
+        if on_tool_done is not None:
+            try:
+                on_tool_done(key, result)
+            except Exception:
+                logger.warning("on_tool_done callback failed for %s", key)
+        return result
+
     results: dict[str, dict] = {}
     wall_started_offset = (
         profiler._offset_ms() if profiler is not None else None)
     if profiler is None:
-        with ThreadPoolExecutor(max_workers=len(TOOL_KEYS)) as pool:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = {
-                pool.submit(_run_tool, key, root, timeout): key
-                for key in TOOL_KEYS
+                pool.submit(_run_key, key): key for key in TOOL_KEYS
             }
             for future in as_completed(futures):
                 results[futures[future]] = future.result()
     else:
         with profiler.stage("tools") as st:
-            with ThreadPoolExecutor(max_workers=len(TOOL_KEYS)) as pool:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
                 futures = {
-                    pool.submit(_run_tool, key, root, timeout): key
-                    for key in TOOL_KEYS
+                    pool.submit(_run_key, key): key for key in TOOL_KEYS
                 }
                 for future in as_completed(futures):
                     results[futures[future]] = future.result()
@@ -308,8 +1323,11 @@ def run_all(root, timeout: int = TOOL_TIMEOUT, profiler=None) -> dict[str, dict]
         for key in TOOL_KEYS:
             result = results[key]
             skipped = result.get("skipped_reason")
-            status = ("skipped" if skipped
-                      else "ok" if result.get("ok") else "error")
+            if result.get("cached"):
+                status = "cached"
+            else:
+                status = ("skipped" if skipped
+                          else "ok" if result.get("ok") else "error")
             profiler.record(
                 f"tool_{key}",
                 (result.get("elapsed") or 0.0) * 1000.0,
@@ -318,8 +1336,14 @@ def run_all(root, timeout: int = TOOL_TIMEOUT, profiler=None) -> dict[str, dict]
                 started_offset_ms=wall_started_offset,
                 skipped_reason=skipped,
                 returncode=result.get("returncode"),
+                cached_findings=result.get("cached_findings", 0),
+                ruleset=(result.get("ruleset") or {}).get("source"),
             )
     return {key: results[key] for key in TOOL_KEYS}
 
 
-__all__ = ["run_all", "TOOL_KEYS"]
+__all__ = ["run_all", "TOOL_KEYS", "ToolRunHandle", "ToolCancelled",
+           "ensure_semgrep_ruleset", "update_semgrep_ruleset",
+           "semgrep_ruleset_fingerprint", "trivy_db_info",
+           "trivy_db_update", "osv_manifest_fingerprint",
+           "tool_versions_fp"]

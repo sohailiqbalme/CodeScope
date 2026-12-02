@@ -3,36 +3,60 @@
 Wraps the existing scan engine (``scanner`` / ``store`` / ``fixer``)
 for the web frontend. No scan logic lives here: this module
 validates input, runs ``scanner.scan`` in a worker thread, tracks
-job progress in memory, and shapes the results the frontend needs.
+job progress, and shapes the results the frontend needs.
 
 Run it with: ``python -m codescope serve [--port 8000]``
 (``http://127.0.0.1:8000`` by default).
 
-State:
+State (Phase 13 — persistent jobs):
 - Scans are stored in SQLite (``store``) under the server data dir,
   so ``GET /api/scans`` and ``GET .../results`` survive a restart.
-- Jobs (progress, cancel flag, working-copy location) live only in
-  memory: after a server restart an old job id is unknown (404)
-  even though its scan row is still listed under ``GET /api/scans``.
-  Apply / re-scan need a live job, so they need a scan started by
-  this server process.
+- Jobs are persisted in the same SQLite database (``store`` jobs
+  table) as well as kept in memory: after a server restart an old
+  job id re-attaches to its stored state instead of 404ing, and a
+  job that was running when the server died comes back as failed
+  with a clear ``server_restarted`` error — never stuck "running"
+  forever. Recovery runs once, lazily, on the first request after
+  the process starts (so tests can point DATA_DIR at a tmp dir
+  before any recovery happens). A refresh never starts a duplicate
+  worker: ``GET /api/scans/{job_id}`` returns the existing job,
+  live or recovered.
+- Apply / re-scan need a live job, so they need a scan started by
+  this server process (the working copy lives under the job dir).
 
 Limits, enforced and reported, never silent:
-- At most 2 scans run at once; a third submit gets 429.
+- At most 2 scans run at once (config MAX_CONCURRENT_SCANS); a
+  third submit gets 429.
 - Each external tool call is bounded by config TOOL_TIMEOUT.
-- A whole scan is capped at SCAN_TIMEOUT_SECONDS (20 minutes),
-  checked at every pipeline stage boundary.
+- A whole scan is capped at SCAN_TIMEOUT_SECONDS (20 minutes).
+  The cap is enforced TWICE: at every pipeline stage boundary
+  (the progress callback raises TimeoutError), and by a watchdog
+  timer that fires even in the middle of a long stage — it kills
+  the running tool subprocesses through the job's ToolRunHandle,
+  so a scan stuck inside one tool call ends instead of waiting
+  for that call. The job fails with a ``scan_timeout`` error
+  naming the stage it died in.
 - ZIP uploads are capped at MAX_ZIP_MB (config, 200 MB).
 
-Cancellation is honest about its granularity: the scan thread
-checks the cancel flag BETWEEN pipeline stages. A cancel requested
-while the scan is inside one stage (a ``git clone``, one external
-tool call) waits for that call to finish — bounded by its own
-timeout — then aborts at the next stage boundary. The job goes
-``cancelling`` -> ``cancelled``; a finished scan cannot be cancelled.
+Cancellation is real: ``POST .../cancel`` kills the running tool
+subprocesses at once (process-group SIGTERM through the handle)
+and sets the cancel flag, so the scan thread aborts at the next
+check — the job goes ``cancelling`` -> ``cancelled`` promptly,
+not after the current tool finishes. A finished scan cannot be
+cancelled. A tool that times out on its own is reported as a
+WARNING on the results ("Semgrep timed out after 5 minutes —
+its findings are missing"), not silently missing.
+
+Progress never goes silent: the status carries the pipeline stage
+plus a per-tool list (started / running / done / cached / timeout
+/ skipped) with elapsed seconds, and the elapsed time of the
+current stage. The rescan endpoint runs the blocking re-scan in a
+worker thread, so it never blocks the event loop or the health
+check while a scan is running.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -58,8 +82,11 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import fixer, scanner, store
 from .config import EXCLUDE_DIRS, MANIFEST_FILES, MAX_ZIP_MB as _CONFIG_MAX_ZIP_MB
+from .config import MAX_CONCURRENT_SCANS as _CONFIG_MAX_CONCURRENT_SCANS
+from .config import SCAN_TIMEOUT_SECONDS as _CONFIG_SCAN_TIMEOUT_SECONDS
 from .config import SOURCE_EXTENSIONS
 from .models import Finding
+from .tools import ToolRunHandle
 
 logger = logging.getLogger(__name__)
 
@@ -76,12 +103,14 @@ DATA_DIR = Path(os.environ.get("CODESCOPE_DATA_DIR") or
 # Pipeline stage names, in order (mirrors scanner.STAGES).
 STAGES = list(scanner.STAGES)
 
-# At most 2 scans run at once; a third submit gets 429.
-MAX_CONCURRENT_SCANS = 2
-# Whole-scan wall-clock cap, enforced at stage boundaries (see the
-# module docstring: a scan stuck inside one tool call finishes that
-# call — bounded by TOOL_TIMEOUT — then aborts).
-SCAN_TIMEOUT_SECONDS = 20 * 60
+# At most 2 scans run at once (config, CODESCOPE_MAX_CONCURRENT_SCANS);
+# a third submit gets 429.
+MAX_CONCURRENT_SCANS = _CONFIG_MAX_CONCURRENT_SCANS
+# Whole-scan wall-clock cap (config, CODESCOPE_SCAN_TIMEOUT_SECONDS).
+# Enforced at stage boundaries AND by the watchdog timer (see the
+# module docstring) — a scan stuck inside one tool call is killed,
+# not left "processing" past the cap.
+SCAN_TIMEOUT_SECONDS = _CONFIG_SCAN_TIMEOUT_SECONDS
 # ZIP size cap for uploads (config value; module-level so tests can
 # monkeypatch a tiny limit instead of creating a 200 MB file).
 MAX_ZIP_MB = _CONFIG_MAX_ZIP_MB
@@ -96,6 +125,12 @@ _ZIP_MAGIC = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
 _SCANNABLE_SUFFIXES = set(SOURCE_EXTENSIONS) | {".sql", ".json"}
 
 _SEVERITIES = ("Critical", "High", "Medium", "Low")
+# tools.run_all on_event events -> the job tool-entry status.
+_TOOL_EVENT_STATUS = {
+    "started": "running", "finished": "done", "cached": "cached",
+    "timeout": "timeout", "skipped": "skipped", "error": "error",
+    "cancelled": "cancelled",
+}
 
 app = FastAPI(title="CodeScope API")
 
@@ -105,6 +140,10 @@ _SCAN_SEMAPHORE = threading.Semaphore(MAX_CONCURRENT_SCANS)
 _JOBS_LOCK = threading.Lock()
 # job_id (uuid str) -> job dict. See _new_job for the fields.
 JOBS: dict[str, dict] = {}
+# DATA_DIR the crash recovery below has run for (None = not yet).
+# Recovery is lazy + per-directory so a test can point DATA_DIR at
+# a tmp dir before the first request.
+_RECOVERED_FOR: Path | None = None
 
 
 # ---------------------------------------------------------------- errors
@@ -167,6 +206,14 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _timeout_text(seconds: int) -> str:
+    """Plain-words duration for a timeout error ("20 minutes" / "45s")."""
+    if seconds >= 60 and seconds % 60 == 0:
+        minutes = seconds // 60
+        return f"{minutes} minute{'s' if minutes != 1 else ''}"
+    return f"{seconds}s"
+
+
 def _open_conn() -> sqlite3.Connection:
     return store.init_db(db_path())
 
@@ -174,7 +221,7 @@ def _open_conn() -> sqlite3.Connection:
 def _mark_scan_status(scan_id: int, status: str) -> None:
     """Best-effort status update for one stored scan row."""
     try:
-        conn = sqlite3.connect(str(db_path()))
+        conn = _open_conn()
         try:
             conn.execute(
                 "UPDATE scans SET status = ?, finished_at = datetime('now')"
@@ -197,7 +244,7 @@ def _mark_latest_running_scan_failed(source: str) -> None:
     the job status is the authoritative record.
     """
     try:
-        conn = sqlite3.connect(str(db_path()))
+        conn = _open_conn()
         try:
             row = conn.execute(
                 "SELECT id FROM scans WHERE status = 'running' AND source = ?"
@@ -215,6 +262,67 @@ def _mark_latest_running_scan_failed(source: str) -> None:
         logger.warning("could not mark running scan failed: %s", exc)
 
 
+def _persist_job(job: dict) -> None:
+    """Best-effort: write the job's current state to SQLite.
+
+    Called on creation, every stage change, every tool event,
+    cancel and finish — so a refresh or a restart re-attaches to
+    the latest state instead of a stale one. A persistence failure
+    never breaks the scan itself (the in-memory job is the live
+    record; the failure is logged).
+    """
+    try:
+        with _JOBS_LOCK:
+            snapshot = dict(job)
+        conn = _open_conn()
+        try:
+            store.save_job(conn, snapshot)
+        finally:
+            conn.close()
+    except Exception as exc:
+        logger.warning("could not persist job %s: %s",
+                       job.get("job_id"), exc)
+
+
+def _job_from_persisted(row: dict) -> dict:
+    """A stored job row (store.load_job) + the runtime-only fields."""
+    job = dict(row)
+    job["handle"] = ToolRunHandle()
+    job["watchdog"] = None
+    job["stage_started_mono"] = time.monotonic()
+    job["watchdog_stage"] = None
+    job["performance_path"] = None
+    return job
+
+
+def _ensure_recovered() -> None:
+    """Crash recovery, once per DATA_DIR, on the first request.
+
+    Jobs that were queued / running / cancelling when the server
+    died are marked failed (``server_restarted``) in the DB and
+    loaded into memory, so a refresh after a restart shows the
+    failed job instead of a 404 or a job stuck "running" forever.
+    """
+    global _RECOVERED_FOR
+    with _JOBS_LOCK:
+        if _RECOVERED_FOR == DATA_DIR:
+            return
+        target = DATA_DIR
+    try:
+        conn = _open_conn()
+        try:
+            store.recover_crashed_jobs(conn)
+            for row in store.list_jobs(conn):
+                if row["job_id"] not in JOBS:
+                    JOBS[row["job_id"]] = _job_from_persisted(row)
+        finally:
+            conn.close()
+    except Exception as exc:
+        logger.warning("job recovery failed: %s", exc)
+    with _JOBS_LOCK:
+        _RECOVERED_FOR = target
+
+
 # -------------------------------------------------------------- job model
 
 def _new_job(job_id: str, job_dir: Path, display_source: str,
@@ -227,38 +335,66 @@ def _new_job(job_id: str, job_dir: Path, display_source: str,
         "status": "queued",
         "stage": STAGES[0],
         "stage_index": 0,
+        "stage_started_mono": time.monotonic(),
         "files_scanned": 0,
         "files_total": 0,
         "findings_so_far": 0,
         "started_mono": time.monotonic(),
         "started_at": _now_iso(),
         "finished_mono": None,
+        "finished_at": None,
         "duration_seconds": None,
         "scan_id": None,
         "work_root": str(job_dir),
         "warnings": [],
         "error": None,
         "cancel_requested": False,
+        # Per-tool progress (Phase 13): one entry per tool, updated
+        # from tools.run_all's on_event callback — {tool, status,
+        # elapsed_seconds?, cached_findings?, reason?}. Empty until
+        # the tools track starts.
+        "tools": [],
+        # Runtime-only (never persisted): the handle owns the live
+        # tool subprocesses so cancel / the watchdog can kill them;
+        # the watchdog is the Timer that fires at the scan cap.
+        "handle": ToolRunHandle(),
+        "watchdog": None,
+        "watchdog_stage": None,
     }
 
 
 def _finish_job(job: dict, status: str, error: dict | None = None) -> None:
     job["status"] = status
     job["finished_mono"] = time.monotonic()
+    job["finished_at"] = _now_iso()
     job["duration_seconds"] = round(
         job["finished_mono"] - job["started_mono"], 1)
     if error is not None:
         job["error"] = error
+    watchdog = job.get("watchdog")
+    if watchdog is not None:
+        watchdog.cancel()
+        job["watchdog"] = None
+    _persist_job(job)
 
 
 def _job_status(job: dict) -> dict:
     """The pollable status shape (a copy; never the live dict)."""
     with _JOBS_LOCK:
         snapshot = dict(job)
+        tools = [dict(t) for t in (snapshot.get("tools") or [])]
     if snapshot["finished_mono"] is not None:
         elapsed = snapshot["duration_seconds"]
     else:
         elapsed = round(time.monotonic() - snapshot["started_mono"], 1)
+    stage_started = snapshot.get("stage_started_mono")
+    if stage_started is None:
+        stage_elapsed = None
+    elif snapshot["finished_mono"] is not None:
+        stage_elapsed = round(
+            max(0.0, snapshot["finished_mono"] - stage_started), 1)
+    else:
+        stage_elapsed = round(time.monotonic() - stage_started, 1)
     return {
         "job_id": snapshot["job_id"],
         "source": snapshot["source"],
@@ -271,6 +407,11 @@ def _job_status(job: dict) -> dict:
         "files_total": snapshot["files_total"],
         "findings_so_far": snapshot["findings_so_far"],
         "elapsed_seconds": elapsed,
+        # Phase 13: how long the current stage has been running
+        # (None when unknown), and the per-tool list — the frontend
+        # shows "Semgrep running, 45s" instead of a silent spinner.
+        "stage_elapsed_seconds": stage_elapsed,
+        "tools": tools,
         "performance_path": snapshot.get("performance_path"),
         "warnings": list(snapshot["warnings"]),
         "error": snapshot["error"],
@@ -282,7 +423,25 @@ def _job_status(job: dict) -> dict:
 
 
 def _get_job(job_id: str) -> dict | JSONResponse:
+    _ensure_recovered()
     job = JOBS.get(job_id)
+    if job is None:
+        # A job row written by this server (or a previous process)
+        # but not in memory — e.g. the process restarted after the
+        # recovery pass. Re-attach to it instead of 404ing.
+        row = None
+        try:
+            conn = _open_conn()
+            try:
+                row = store.load_job(conn, job_id)
+            finally:
+                conn.close()
+        except Exception as exc:
+            logger.warning("could not load job %s: %s", job_id, exc)
+        if row is not None:
+            job = _job_from_persisted(row)
+            with _JOBS_LOCK:
+                JOBS[job_id] = job
     if job is None:
         return _err(
             "job_not_found",
@@ -299,13 +458,72 @@ def _working_copy(job: dict) -> Path | None:
     return work if work.is_dir() else None
 
 
+def _record_tool_event(job: dict, tool: str, event: str,
+                       detail: dict) -> None:
+    """Fold one tools.run_all on_event callback into job["tools"]."""
+    with _JOBS_LOCK:
+        tools = job.setdefault("tools", [])
+        entry = next((t for t in tools if t.get("tool") == tool), None)
+        if entry is None:
+            entry = {"tool": tool, "status": "pending"}
+            tools.append(entry)
+        status = _TOOL_EVENT_STATUS.get(event)
+        if status is not None:
+            entry["status"] = status
+        if event == "started":
+            entry["started_at"] = _now_iso()
+        if event in ("finished", "timeout"):
+            elapsed = detail.get("elapsed")
+            if isinstance(elapsed, (int, float)):
+                entry["elapsed_seconds"] = round(float(elapsed), 1)
+        if event == "cached":
+            entry["cached_findings"] = detail.get("findings")
+        if event == "skipped":
+            entry["reason"] = detail.get("reason")
+        if event == "error":
+            entry["reason"] = detail.get("error") or detail.get("reason")
+
+
+def _watchdog_fire(job_id: str) -> None:
+    """The scan-cap watchdog: kill the job's running tools, now.
+
+    Fires even in the middle of a long stage — that is the point.
+    The handle's cancel kills the tool process groups, so the
+    scanner's ToolCancelled path turns this into a scan_timeout
+    failure naming the stage recorded here. A job that already
+    finished is left alone.
+    """
+    job = JOBS.get(job_id)
+    if job is None or job["status"] not in ("queued", "running",
+                                            "cancelling"):
+        return
+    job["watchdog_stage"] = job["stage"]
+    job["handle"].cancel("timeout")
+    _persist_job(job)
+
+
 # ------------------------------------------------------------ scan worker
 
 def _run_scan(job_id: str) -> None:
     """Worker-thread body: run scanner.scan and record the outcome."""
     job = JOBS[job_id]
     job["status"] = "running"
+    job["stage_started_mono"] = time.monotonic()
+    _persist_job(job)
     started_mono = job["started_mono"]
+    handle = job["handle"]
+
+    # The watchdog is the real cap: a Timer that fires at
+    # SCAN_TIMEOUT_SECONDS even while the scan sits inside one tool
+    # call, and kills the running tool subprocesses. The
+    # stage-boundary check in progress() below is the second line
+    # of defence (it also covers a scan stuck before the tools, e.g.
+    # in source preparation).
+    watchdog = threading.Timer(SCAN_TIMEOUT_SECONDS, _watchdog_fire,
+                               args=(job_id,))
+    watchdog.daemon = True
+    job["watchdog"] = watchdog
+    watchdog.start()
 
     def progress(stage: str, index: int, files: int, findings: int) -> None:
         # Wall-clock cap, enforced at stage boundaries. The "Done"
@@ -316,19 +534,27 @@ def _run_scan(job_id: str) -> None:
             raise TimeoutError(
                 f"Scan ran longer than {SCAN_TIMEOUT_SECONDS // 60} minutes"
                 " and was stopped.")
+        if stage != job["stage"]:
+            job["stage_started_mono"] = time.monotonic()
         job["stage"] = stage
         job["stage_index"] = index
         job["files_scanned"] = files
         job["findings_so_far"] = findings
+        _persist_job(job)
 
     def should_cancel() -> bool:
         return job["cancel_requested"]
+
+    def on_tool_event(tool: str, event: str, detail: dict) -> None:
+        _record_tool_event(job, tool, event, detail)
+        _persist_job(job)
 
     try:
         result = scanner.scan(
             job["source_for_scan"], db_path=str(db_path()),
             work_root=Path(job["work_root"]),
             progress_callback=progress, should_cancel=should_cancel,
+            on_tool_event=on_tool_event, tool_handle=handle,
         )
     except scanner.ScanCancelled:
         _finish_job(job, "cancelled", error={
@@ -339,9 +565,15 @@ def _run_scan(job_id: str) -> None:
         })
         return
     except TimeoutError as exc:
+        # The stage the watchdog recorded (or the current stage for
+        # a stage-boundary timeout) — the user sees where it died,
+        # not just that it timed out.
+        stage = job.get("watchdog_stage") or job["stage"]
         _finish_job(job, "failed", error={
             "error": "scan_timeout",
-            "detail": str(exc),
+            "detail": f"Scan ran longer than "
+                      f"{_timeout_text(SCAN_TIMEOUT_SECONDS)} and was "
+                      f"stopped (stage: {stage}).",
             "what_to_do": "Try a smaller project, or split this project "
                           "into parts and scan them separately.",
         })
@@ -393,6 +625,7 @@ def _launch_scan(display_source: str, source_type: str,
     The caller has already prepared the source (saved upload / zipped
     sample) under job_dir; on 429 the job dir is removed again.
     """
+    _ensure_recovered()
     if not _SCAN_SEMAPHORE.acquire(blocking=False):
         shutil.rmtree(job_dir, ignore_errors=True)
         return _err(
@@ -405,6 +638,7 @@ def _launch_scan(display_source: str, source_type: str,
                    source_for_scan)
     with _JOBS_LOCK:
         JOBS[job_id] = job
+    _persist_job(job)
     _EXECUTOR.submit(_run_scan, job_id)
     return JSONResponse(
         status_code=202,
@@ -466,6 +700,7 @@ async def health():
 
 @app.get("/api/scans")
 async def list_scans():
+    _ensure_recovered()
     conn = _open_conn()
     try:
         return store.list_scans(conn)
@@ -758,6 +993,10 @@ async def rescan_job(job_id: str):
     round-trip, so the project identity and cache entries survive),
     changed files are re-analysed, unchanged files reuse their
     cached records, and cross-file rules + tools re-run project-wide.
+
+    The blocking re-scan runs in a worker thread (asyncio.to_thread),
+    so this endpoint never blocks the event loop — health checks and
+    other jobs stay responsive while a re-scan runs.
     """
     job = _get_job(job_id)
     if isinstance(job, JSONResponse):
@@ -779,9 +1018,8 @@ async def rescan_job(job_id: str):
         )
     before_scan_id = job["scan_id"]
     try:
-        # Runs synchronously; a re-scan takes about as long as the
-        # original scan (less the cached files' parse time).
-        result = scanner.rescan(str(db_path()), before_scan_id, work)
+        result = await asyncio.to_thread(
+            scanner.rescan, str(db_path()), before_scan_id, work)
     except ValueError as exc:
         return _err(
             "rescan_failed",
@@ -807,6 +1045,7 @@ async def rescan_job(job_id: str):
     job["findings_so_far"] = len(result.get("findings") or [])
     job["warnings"] = list(result.get("warnings") or [])
     job["cache"] = result.get("cache")
+    _persist_job(job)
     return {
         "before_scan_id": before_scan_id,
         "after_scan_id": after_scan_id,
@@ -834,6 +1073,12 @@ async def cancel_job(job_id: str):
         return _job_status(job)
     job["cancel_requested"] = True
     job["status"] = "cancelling"
+    # Real cancellation: kill the running tool subprocesses at once
+    # (process-group SIGTERM through the handle) instead of waiting
+    # for the current tool call to finish. The scan thread sees the
+    # cancelled handle / the cancel flag and aborts promptly.
+    job["handle"].cancel("cancelled")
+    _persist_job(job)
     return _job_status(job)
 
 

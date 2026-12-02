@@ -1,4 +1,4 @@
-import type { Job } from '../api';
+import type { Job, JobTool } from '../api';
 import { formatDuration } from '../api';
 
 interface ProgressScreenProps {
@@ -6,6 +6,32 @@ interface ProgressScreenProps {
   /** True while the cancel request is in flight ("Cancelling…"). */
   cancelling: boolean;
   onCancel: () => void;
+}
+
+const TOOL_DISPLAY_NAMES: Record<string, string> = {
+  semgrep: 'Semgrep',
+  trivy: 'Trivy',
+  gitleaks: 'Gitleaks',
+  ruff: 'Ruff',
+  biome: 'Biome',
+  lizard: 'Lizard',
+  jscpd: 'jscpd',
+  osv: 'OSV',
+};
+
+const TOOL_STATUS_LABELS: Record<JobTool['status'], string> = {
+  pending: 'Waiting',
+  running: 'Running',
+  done: 'Done',
+  cached: 'Done (cached)',
+  timeout: 'Timed out',
+  skipped: 'Skipped',
+  error: 'Error',
+  cancelled: 'Cancelled',
+};
+
+function toolDisplayName(tool: string): string {
+  return TOOL_DISPLAY_NAMES[tool] ?? tool;
 }
 
 export default function ProgressScreen({ job, cancelling, onCancel }: ProgressScreenProps) {
@@ -85,6 +111,38 @@ export default function ProgressScreen({ job, cancelling, onCancel }: ProgressSc
         </div>
       </dl>
 
+      {job.tools && job.tools.length > 0 ? (
+        <div className="tools-box">
+          <h3>External tools</h3>
+          <ol className="tool-list">
+            {job.tools.map((tool) => (
+              <li key={tool.tool} className={`tool tool-${tool.status}`}>
+                <span className="tool-mark" aria-hidden="true">
+                  {tool.status === 'done' || tool.status === 'cached'
+                    ? '✓'
+                    : tool.status === 'running'
+                      ? <span className="spinner spinner-small" />
+                      : tool.status === 'timeout' || tool.status === 'error'
+                        ? '!'
+                        : '·'}
+                </span>
+                <span className="tool-name">{toolDisplayName(tool.tool)}</span>
+                <span className="tool-state">
+                  {TOOL_STATUS_LABELS[tool.status]}
+                  {tool.elapsed_seconds != null
+                    ? ` · ${formatDuration(tool.elapsed_seconds)}`
+                    : ''}
+                  {tool.status === 'cached' && tool.cached_findings != null
+                    ? ` · ${tool.cached_findings} cached`
+                    : ''}
+                  {tool.reason ? ` · ${tool.reason}` : ''}
+                </span>
+              </li>
+            ))}
+          </ol>
+        </div>
+      ) : null}
+
       {job.warnings.length > 0 ? (
         <div className="warnings-box">
           <strong>Warnings</strong>
@@ -109,7 +167,7 @@ export default function ProgressScreen({ job, cancelling, onCancel }: ProgressSc
       ) : (
         <p className="cancel-note">
           {job.status === 'cancelling'
-            ? 'Cancelling… the scan will stop as soon as the current step finishes.'
+            ? 'Cancelling… the scan stops right away — any running tool is killed, not left to finish.'
             : 'Scan cancelled. Nothing was changed in your project.'}
         </p>
       )}

@@ -790,16 +790,295 @@ and the 8-worker pool and the 180 s stage budget are unchanged; an
 offline registry still degrades gracefully (incomplete checks
 reported as a warning, never blocking).
 
-**Still slow / not done (honest).** The external tools are the floor
-for any changed project (Semgrep alone is ~74 s on synth-big, ~141 s
-on synth-huge) — partial scans save the parse + own-rules time only.
-Peak RSS is UNCHANGED by the cache (560 MiB big, 2,610 MiB huge):
-the parse context still holds every AST + text until the rules
-finish, and the R3 messages still total 1.74 GB on huge — the
-streaming / SQLite-findings fix belongs to the later worker phases.
-``scan_usage`` still re-reads every source file on every scan
-(4.7 s on huge). The registry stage's first cold lookup is still
-network-bound (subsequent scans hit the TTL cache).
+**Still slow / not done (honest).** The external tools are the
+floor for any changed project: a 1-file change costs 20.9 s
+(big) / 81.6 s (huge) even with per-file tool caching — Semgrep
+alone is 42–98 s on synth-big and 111–158 s on synth-huge cold
+(and ~13–20 s even for one changed file: ruleset load + one
+invocation), OSV is 44–71 s cold when its result cache misses,
+Trivy/Ruff/Lizard add 6–28 s. Partial scans save the parse +
+own-rules time only. Peak RSS on a cold scan is WORSE than v3
+(716 MiB big, 2,891 MiB huge vs 560 / 2,623 MiB): two tracks
+hold more at once, and the parse context still holds every AST
++ text until the rules finish — streaming moved the FINDINGS
+out of RAM, not the parse. The warm huge RSS is the real win
+there (1,873 MiB → 224 MiB: lazy `StoredFindings`). The R3
+messages still total ~1.74 GB on huge. `scan_usage` still
+re-reads every source file on every scan (4.7 s on huge). The
+registry stage's first cold lookup is still network-bound
+(subsequent scans hit the TTL cache). A tool that fails under
+two-track contention is now retried / non-fatal (see the lock
+fix in Phase 10), but a silently incomplete tool result is
+still only visible in the scan warnings + the tool's skipped
+status — there is no scan-level "a tool produced zero
+findings, is that plausible?" check.
+
+## External tool optimisation (speed programme, Phase 7, 2026-12-02)
+
+The partial-scan cost was tool-bound: a 1-file change still cost
+81 s (big) / 165 s (huge) because every tool re-ran whole-project.
+Each tool now caches soundly or reports why it cannot
+(``codescope/tools.py``; per-tool before/after in
+``~/workspace/repro/perf/bench-v4/``). NEVER silently reduce rules:
+a tool that cannot be made faster without losing coverage keeps
+its whole-project run and says so with the measured number.
+
+- **Semgrep (the bottleneck, ~70–112 s wall).** `--config auto`
+  fetches `https://semgrep.dev/c/auto` on EVERY run; the runner now
+  keeps a pinned local snapshot (`~/.cache/codescope/semgrep/
+  auto.json`, refreshed when older than
+  `SEMGREP_RULESET_MAX_AGE_DAYS` = 7, `codescope
+  update-semgrep-rules` forces a refresh; a failed refresh keeps
+  the old snapshot + a warning, and with no snapshot at all it
+  falls back to `--config auto` + a warning). The snapshot is
+  fetched as JSON (2,286,541 bytes, 1,074 rules — curl gets YAML
+  for the same URL, so the snapshot must be fetched with
+  `requests`, not curl). A local config prefixes every check_id
+  with the config path (semgrep's `convert_config_id_to_prefix`),
+  so the runner strips exactly that prefix
+  (`_semgrep_id_prefix` / `_strip_semgrep_prefix`) — verified:
+  `tmp.python.lang.security...` becomes
+  `python.lang.security...`, identical to auto. `--jobs 1`
+  (default; `--jobs 4` was SLOWER on 1.5 CPUs, 29.2 s vs 24.9 s
+  alone) and `--max-memory` when `SEMGREP_MAX_MEMORY_MB` is set.
+  Per-file caching: only files with no cached entry are passed as
+  targets (one invocation for all of them); the cache key is
+  (project, file, content hash, versions incl. the ruleset hash).
+  Findings arrive pre-normalised; 0 Semgrep findings on
+  synth-big/huge, so equivalence is proven on a fixture WITH real
+  findings (`tests/test_tools_phase7.py`, `/tmp/sg-fix` shape:
+  whole run == fresh per-file run == fully cached run).
+- **Trivy.** Scans pass `--skip-db-update` when a DB exists (the
+  DB-update time is separate from scan time); the DB is refreshed
+  by `codescope trivy-db-update`, which runs `trivy fs
+  --download-db-only` on an empty temp dir — Trivy 0.76.2 has NO
+  `db update` subcommand (the first draft used it and failed
+  FATAL; fixed 2026-12-02). A stale DB is reported in the result
+  (the scanner turns it into a warning), never served silently.
+  Splitting the scanners is NOT a win (measured: vuln-only 0.2 s +
+  misconfig/secret/license 4.8 s > combined 3.0 s), so all four
+  scanners still run together.
+- **OSV-Scanner.** Whole-result cache keyed by the manifest
+  fingerprint + TTL (`OSV_CACHE_TTL_SECONDS` = 86400); a
+  manifest-unchanged re-scan reuses the cached stdout
+  (re-normalised, so the normalizer stays the single parsing
+  path). Offline mode (`CODESCOPE_OSV_OFFLINE=1`) passes
+  `--offline-vulnerabilities` and falls back to the online run
+  with a warning when the local DB is missing. NOTE — OSV itself
+  is flaky: on sample-deps it intermittently returns 14 vulns
+  instead of 42 (one of the two result blocks for
+  requirements.txt goes missing); reproduced with BOTH the old
+  (`osv-scanner --format json .`) and new (`osv-scanner scan -r .
+  --format json`) invocations, 5 rounds alternating — the count
+  is non-deterministic upstream, and CodeScope faithfully reports
+  whatever OSV returns (the normalizer returns all 42 when the
+  stdout has 42). A re-run giving 59 after a 30 is the same
+  flakiness, not a fix.
+- **Gitleaks.** Findings are per-file, so the per-file path runs
+  one invocation per changed file (4-worker pool) with cached
+  results for the rest — but ONLY when at most
+  `GITLEAKS_PER_FILE_MAX` = 4 files changed (measured 2026-12-02
+  on synth-big: whole-project 1.6 s; per-file N=1 1.4 s, N=2
+  1.6 s, N=4 1.1 s, N=8 4.9 s, N=16 13.4 s, N=32 29.6 s — the
+  per-invocation startup dominates, so the breakeven is ~4).
+  Above that, one whole-project run. Output is redacted; raw
+  secrets are never stored.
+- **Ruff.** One project-level JSON invocation with a persistent
+  per-project `--cache-dir` (`~/.cache/codescope/ruff/
+  <project_id>`; Ruff's own cache is content-addressed, so reusing
+  it is sound); `--no-cache` only when no project id is given.
+  Skipped only when there are zero Python files.
+- **Biome.** Same shape for JS/TS; **Lizard** per-file cached
+  (findings are per-file); **jscpd** whole-project only —
+  duplication is cross-file, so per-file caching is not sound.
+  `tests/test_tools_phase7.py` proves whole == cached for
+  Semgrep, Lizard and Gitleaks on fixtures with real findings,
+  OSV cache reuse (second run cached + faster), Trivy
+  `--skip-db-update`, Ruff `--cache-dir`, and that a tool timeout
+  returns a `timeout ...` skipped result instead of hanging.
+- **Tool timeouts that bite** (`codescope/tools.py`,
+  `ToolRunHandle`): every tool runs via `Popen(start_new_session=
+  True)` with a 0.2 s poll loop checking the cancel event and the
+  timeout; cancel kills the process GROUP (SIGTERM, SIGKILL after
+  a 3 s grace via a daemon thread). `ToolCancelled(reason)` —
+  `cancelled` / `timeout` — propagates; a timed-out tool becomes a
+  skipped result naming the timeout, which the scanner turns into
+  a warning ("Semgrep timed out after 5 minutes — its findings
+  are missing"), never a silent gap.
+
+## Two-track parallelism (speed programme, Phase 9, 2026-12-02)
+
+After discovery + fingerprinting, the scan splits
+(`codescope/scanner.py`): Track A (calling thread — own rules,
+dependency checks) and Track B (worker thread — external tools,
+its own DB connection + Cache instance). The tools start
+immediately; a slow Semgrep no longer waits for parsing and vice
+versa. The linear STAGES list tracks Track A; Track B's live
+progress is the per-tool events (`on_tool_event`: started /
+finished / cached / timeout / skipped / error). Both tracks
+stream findings through one shared `FindingWriter` (see Phase 10)
+under the cache's lock. The scanner joins Track B where the old
+tools section was and reports the "Running external tools" stage
+at the join. `tests/test_server_phase13.py::test_two_track_overlap`
+pins the overlap (tools start before "Checking dependencies").
+
+Worker counts (measured 2026-12-02, cold synth-big, this VM's
+1.5 shared CPUs — `~/workspace/repro/perf/bench-v4/workers.json`):
+TOOL_WORKERS 2 → 154.7 s, 4 → 137.1 s, 6 → 135.5 s, 8 → 119.4 s
+(peak RSS 693–751 MiB; findings 42,764 except the workers=2 run's
+42,761 — the OSV flake above, not a code difference). The default
+stays 4 (`CODESCOPE_TOOL_WORKERS`): 8 is fastest here but
+oversubscribes a small machine, and Semgrep alone is slower at
+higher job counts. **ProcessPoolExecutor: GO on the
+micro-benchmark, NO-GO for adoption** (measured
+`~/workspace/repro/perf/exp/exp_pool.py` — per-file AST parsing
+to compact records, never shuttling ASTs; numbers in
+`~/workspace/repro/perf/bench-v4/pool.json`): sequential vs pool
+— big 2.6 s vs 1.6 s (2 workers, 1.57×) / 1.3 s (4 workers,
+2.05×), huge 5.5 s vs 4.0 s (1.40×) / 4.3 s (1.30×), identical
+results. The pool genuinely speeds up the isolated parse. It is
+still not adopted: the real parse stage is only ~22 s of a 263 s
+huge cold scan (tools dominate — Semgrep 158 s, OSV 59 s, plus
+~117 s accumulated jscpd normalisation), so even a perfect 2×
+on parsing saves ~4% end-to-end, while adding four worker
+processes, IPC, and a new failure mode. The pipeline stays
+single-process with threads for subprocess / network
+orchestration; revisit only if parsing ever becomes the
+bottleneck.
+
+## SQLite performance + streaming (speed programme, Phase 10, 2026-12-02)
+
+`codescope/store.py`, schema version 3 (`STORE_SCHEMA_VERSION =
+"3"`; migrations preserve ALL scan history — old databases gain
+the new tables/columns/indexes in `init_db`, never a drop; the
+Phase 4 cache tables keep working). New tables: `tool_file_cache`,
+`tool_result_cache`, `jobs`; new indexes on findings
+(scan+tool, scan+file, scan+severity+category), the tool caches
+and jobs. Per-connection pragmas (`apply_pragmas`, called by
+`init_db`): WAL, `synchronous=NORMAL`,
+`busy_timeout=30000` (`SQLITE_BUSY_TIMEOUT_MS`, config — raised
+from 5000 on 2026-12-02, see the lock fix below),
+`temp_store=MEMORY`, `cache_size=-65536`, `foreign_keys=ON`.
+
+The memory fix: findings stream to SQLite in batches DURING the
+scan (`FindingWriter` — `executemany`, flush every 500 rows or
+0.25 s, never a commit per finding and never one giant commit at
+the end) instead of accumulating in RAM. Dedup is incremental and
+identical to `models.dedup_findings` (key: file/line/rule/first
+120 chars of the normalised message — the key is SMALL even
+though the R3 messages are kilobytes); when a finding arrives for
+a key already stored, the higher-priority tool wins
+(`models.TOOL_PRIORITY`: codescope first, then the external tools
+in TOOL_KEYS order — the old whole-list order made explicit, so
+the winner no longer depends on arrival order) and the losing row
+is replaced (in place when still pending, DELETE + re-insert when
+flushed). The R3 message FORMAT is unchanged; only the holding
+strategy changed. `scanner.scan` returns a lazy `StoredFindings`
+(DB-backed `Sequence`: `len` / iteration / indexing / slicing
+read in 500-row pages; `counts()` is ONE SQL GROUP BY over the
+covering (scan, severity, category) index — the two-query version
+full-scanned the findings table twice, ~18 s on synth-huge,
+fixed 2026-12-02) — a warm scan of synth-huge no longer
+materialises ~1.9 GB of findings. `store.get_scan_summary` is the
+light metadata lookup the warm path uses instead of materialising
+the scan. Tiered durability: stage transitions / findings flush
+in batches (a crash loses at most one unflushed batch of
+non-critical findings); the scan row is only marked done by
+`FindingWriter.finish()`; a cancelled / failed scan's partial
+findings are deleted by `FindingWriter.discard()` (a cancelled
+scan is never a usable baseline). Concurrent readers/writers are
+verified under WAL (`tests/test_streaming.py` — writer + readers
++ job writes, no "database is locked", no lost rows). One WAL
+trap, found by the tests: WAL leaves `scan.db-wal` / `scan.db-shm`
+sidecars next to the DB, and when the DB lives inside the scanned
+project those sidecars polluted the whole-project fingerprint and
+broke warm reuse — the fingerprint now excludes them explicitly
+(`scanner.py`, 2026-12-02).
+
+**"Database is locked" fix (2026-12-02, after bench-v4).**
+Bench-v4 lost a whole tool's findings twice to
+`sqlite3.OperationalError: database is locked` (synth-big cold:
+Semgrep/Lizard/OSV at 0.0 s; synth-huge manifest: OSV's 451
+findings gone, scan still "done"). The tools share one Cache /
+one connection across the ThreadPoolExecutor threads, and the
+two per-file-cache readers (`_cached_file_set`,
+`_cached_file_payloads`) hit the connection directly, outside
+the Cache lock the other methods use — while the main track
+flushes R3's huge messages on its own connection. Three layers
+now: (1) the two readers run under the Cache lock, so the shared
+connection is never used concurrently; (2) `busy_timeout` 5000 →
+30000 ms — one R3 flush can hold the write lock for seconds on a
+multi-GB database; (3) a cache failure can never drop computed
+findings: an OSV lookup failure is a miss (run live), and a
+failed per-file/result store is a warning — the findings are
+returned anyway and the next scan simply re-runs those files.
+`tests/test_tools_phase7.py` pins (2) and (3) with a stub cache
+that raises on lookup/store; `tests/test_streaming.py` pins (1)
+with four threads hammering the shared Cache while the writer
+flushes 20 KB messages. A lost tool still cannot hide: the scan
+would report the tool as skipped with the reason, and the
+dedup-priority fix below keeps the finding itself identical
+across runs.
+
+## Non-blocking API + worker reliability (speed programme, Phase 13, 2026-12-02)
+
+This closes the original complaint (a GitHub scan ran >20 minutes
+and still showed "processing"). `codescope/server.py`:
+
+- **Persistent jobs.** Jobs live in the `jobs` table
+  (`store.save_job` / `load_job` / `list_jobs`) as well as in
+  memory, persisted on creation, every stage change, every tool
+  event, cancel and finish (best-effort — a persistence failure
+  is logged, never breaks the scan). `_get_job` falls back to the
+  DB, so a refresh re-attaches to the existing job instead of
+  404ing, and never starts a duplicate worker. The status shape
+  keeps every existing field and ADDS `tools` (per-tool list:
+  tool, status, elapsed seconds, cached findings, reason) and
+  `stage_elapsed_seconds`. `_finish_job` also sets `finished_at`
+  (needed by `save_job`).
+- **Crash recovery.** `_ensure_recovered` runs once per DATA_DIR
+  on the first request (lazy, so tests can point DATA_DIR at a
+  tmp dir first): `store.recover_crashed_jobs` marks jobs that
+  were queued / running / cancelling as failed with a clear
+  `server_restarted` error (and their scan rows failed the same
+  way) — never stuck "running" forever. Verified live: kill -9
+  the server mid-scan, restart, GET the job → failed /
+  `server_restarted`; a previously cancelled job stays cancelled.
+- **Real watchdog.** Every scan gets a `threading.Timer` at
+  `SCAN_TIMEOUT_SECONDS` (config, default 20 min) that fires even
+  in the middle of a long stage: it records the current stage and
+  calls `handle.cancel("timeout")`, killing the running tool
+  subprocesses. The stage-boundary check in the progress callback
+  is the second line of defence. The job fails with
+  `scan_timeout` naming the stage it died in. A slow `git clone`
+  is still bounded by its own 300 s timeout (not a tool
+  subprocess — the stage check catches it after).
+- **Real cancel.** `POST .../cancel` sets the flag AND calls
+  `handle.cancel("cancelled")` at once — the running tool
+  subprocesses die immediately instead of finishing their call.
+  The job goes cancelling → cancelled promptly (verified live:
+  cancel mid-Semgrep → cancelled in ~3 s, Semgrep process gone,
+  scan row cancelled). A cancelled tool emits its terminal event
+  before propagating (`tools._run_key`), so the tools list says
+  "cancelled" instead of showing the tool "running" forever.
+- **Health stays responsive** (scans run on worker threads; the
+  rescan endpoint runs via `asyncio.to_thread`, so it never
+  blocks the event loop). Verified live: health answered in
+  0.13 s during a running scan.
+- **Per-tool timeouts are warnings**, not silent gaps (see Phase
+  7). `MAX_CONCURRENT_SCANS` and `SCAN_TIMEOUT_SECONDS` now come
+  from `config.py` (env-overridable) instead of module constants.
+  `_mark_scan_status` uses `store.init_db` (pragmas) instead of a
+  raw `sqlite3.connect`.
+- **Frontend (minimal, Phase 13 only).** `Job` gains optional
+  `tools` / `stage_elapsed_seconds`; `App.tsx` persists the job
+  id in localStorage on submit and re-attaches on mount (running
+  → progress + polling; done → results; failed → error panel
+  once; cancelled → progress screen with "Start a new scan");
+  `ProgressScreen.tsx` renders the per-tool list and the cancel
+  note now says the scan stops right away (running tools are
+  killed). `frontend/dist/` is rebuilt (tsc + vite clean).
+  The progressive-results UI is the next worker's job, not this one.
 
 ## HTTP API (codescope/server.py, `python -m codescope serve`)
 
@@ -824,9 +1103,13 @@ shape `{"error": "<code>", "detail": "<plain words>",
   source_type, status (queued|running|done|failed|cancelled|
   cancelling), stage, stages (all 8 names, in order), stage_index,
   files_scanned, files_total, findings_so_far, elapsed_seconds,
-  warnings[], error (null or {error, detail, what_to_do}), cache
-  (null until the scan finishes, then the Phase 4 cache summary:
-  hits, misses, hit rate, analyzed, reused, warm_reuse)}`.
+  stage_elapsed_seconds (Phase 13: how long the current stage has
+  been running), tools (Phase 13: per-tool list — tool, status
+  [pending|running|done|cached|timeout|skipped|error|cancelled],
+  elapsed_seconds, cached_findings, reason), warnings[], error
+  (null or {error, detail, what_to_do}), cache (null until the scan
+  finishes, then the Phase 4 cache summary: hits, misses, hit rate,
+  analyzed, reused, warm_reuse)}`.
 - `GET /api/scans/{job_id}/results` — only when done (else 409).
   Full results loaded from the SQLite store (store.get_scan), so they
   survive a server restart: `{job_id, scan_id, source, source_type,
@@ -850,30 +1133,39 @@ shape `{"error": "<code>", "detail": "<plain words>",
   Returns `{before_scan_id, after_scan_id, resolved, remaining,
   resolved_findings, remaining_findings, cache}` and the job's
   scan_id moves to the re-scan, so a second apply/rescan still
-  works. No working copy -> 409.
-- `POST /api/scans/{job_id}/cancel` — sets the cancel flag; status
-  becomes "cancelling", then "cancelled" once the scan thread
-  notices. Done/failed/cancelled jobs -> 409.
+  works. No working copy -> 409. Runs in a worker thread
+  (`asyncio.to_thread`, Phase 13), so it never blocks the event
+  loop or the health check.
+- `POST /api/scans/{job_id}/cancel` — sets the cancel flag AND
+  kills the running tool subprocesses at once (Phase 13: the
+  job's `ToolRunHandle`); status becomes "cancelling", then
+  "cancelled" promptly (verified live: ~3 s mid-Semgrep, the
+  Semgrep process gone). Done/failed/cancelled jobs -> 409.
 - `GET /` — the built frontend (`frontend/dist/index.html`) when it
   exists, else JSON saying the frontend is not built and how to
   build it. Static files are mounted last, after all `/api` routes.
 
 Job model: each scan runs in a worker thread (ThreadPoolExecutor,
-max 2 concurrent; a third submit gets 429). The server keeps a
-jobs dict (job_id uuid -> status, stage, counts, started_at,
-scan_id, work_root, warnings, error, cancel_requested) with a
-dedicated work root per job under the server data dir
-(`.codescope-server/` in the repo root, or `CODESCOPE_DATA_DIR`;
-the SQLite store is `.codescope-server/codescope.db`, separate from
-the CLI's `codescope.db`). Jobs live in memory only: after a
-restart an old job id is unknown (404) even though its scan row is
-still listed; apply / re-scan need a live job. The scan thread
-checks the cancel flag and the 20-minute wall-clock cap between
-stages (see scanner.scan); a cancel inside one stage waits for
-that call to finish, bounded by its own timeout. Each external
-tool call is bounded by TOOL_TIMEOUT. A failure anywhere (clone
-fails, a tool crashes, a timeout) surfaces as a visible failed
-job with error + what_to_do, never a silent empty result.
+max 2 concurrent by default — config `MAX_CONCURRENT_SCANS`; a
+third submit gets 429). The server keeps a jobs dict (job_id uuid
+-> status, stage, counts, started_at, scan_id, work_root,
+warnings, error, cancel_requested, per-tool list, the live
+`ToolRunHandle`, the watchdog timer) with a dedicated work root
+per job under the server data dir (`.codescope-server/` in the
+repo root, or `CODESCOPE_DATA_DIR`; the SQLite store is
+`.codescope-server/codescope.db`, separate from the CLI's
+`codescope.db`). Jobs are PERSISTED in the `jobs` table as well as
+kept in memory (Phase 13): after a restart an old job id
+re-attaches to its stored state (running jobs come back failed
+with `server_restarted`, never stuck "running"); apply / re-scan
+need a live job. The scan thread checks the cancel flag and the
+20-minute wall-clock cap between stages (see scanner.scan), and a
+watchdog timer fires at the cap even mid-stage, killing the
+running tool subprocesses through the handle. Each external tool
+call is bounded by TOOL_TIMEOUT. A failure anywhere (clone fails,
+a tool crashes, a timeout) surfaces as a visible failed job with
+error + what_to_do, never a silent empty result. A tool that times
+out is a warning on the results, not a silent gap (Phase 7/13).
 - FastAPI 0.165.0 is pinned in requirements.txt. Note: it declares
   opentelemetry-api>=1.44.0 while semgrep needs ~=1.37.0; the venv
   keeps opentelemetry-api==1.37.0 (semgrep works, FastAPI imports
@@ -893,6 +1185,16 @@ REGISTRY_STAGE_BUDGET_SECONDS = 180 (overall registry stage budget),
 REGISTRY_CACHE_TTL_SECONDS = 86400 (24 h), REGISTRY_MAX_RETRIES = 3,
 REGISTRY_RETRY_BACKOFF_SECONDS = 1.0, FILE_CACHE_MAX_ENTRIES = 200000,
 REGISTRY_CACHE_MAX_ENTRIES = 10000.
+Speed programme Phase 7/9/10/13 (config.py, all env-overridable):
+TOOL_WORKERS = 4 (CODESCOPE_TOOL_WORKERS), SEMGREP_JOBS = 1,
+SEMGREP_MAX_MEMORY_MB = 0 (unset), SEMGREP_RULESET_MAX_AGE_DAYS = 7,
+OSV_CACHE_TTL_SECONDS = 86400, OSV_OFFLINE = off
+(CODESCOPE_OSV_OFFLINE=1), GITLEAKS_PER_FILE_MAX = 4 (measured
+breakeven, see Phase 7 above), SCAN_TIMEOUT_SECONDS = 1200
+(CODESCOPE_SCAN_TIMEOUT_SECONDS), MAX_CONCURRENT_SCANS = 2
+(CODESCOPE_MAX_CONCURRENT_SCANS), SQLITE_BUSY_TIMEOUT_MS = 30000
+(CODESCOPE_SQLITE_BUSY_TIMEOUT_MS; raised from 5000 after the
+bench-v4 "database is locked" losses, see Phase 10).
 Pinned tool versions (setup agent records actual installed versions in README):
 semgrep, ruff, biome, lizard, jscpd, osv-scanner, trivy, gitleaks — record in
 `codescope/config.py` TOOL_VERSIONS after install; if a tool cannot install,
