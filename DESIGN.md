@@ -1227,6 +1227,90 @@ existed; this phase surfaces it:
   in this environment) — the build passes and the new panels are
   present in the built output.
 
+## Benchmarks, accuracy & regression testing (speed programme, Phase 16, 2026-12-02)
+
+The final performance worker: repeatable fixtures, a 12-scenario
+matrix, and the ground-truth invariant stated as a test, not a hope.
+
+**Fixtures** (`~/workspace/repro/`, persistent — `/tmp` is wiped):
+`gen_synth.py` (seed 42) makes the Python fixtures — `synth-100`
+(113 files), `synth-500` (513), `synth-1000` (1,013), `synth-5000`
+(5,053); `synth-big` (3,033) and `synth-huge` (10,101) pre-date this
+phase. `gen_multilang.py` makes `synth-multi` (143 files: 50 Python +
+40 JS + 30 TS + 20 Go, with requirements.txt, package.json, go.mod).
+`accuracy-spot/` holds one crafted case per finding type (R1, R2, R3,
+R4, R6, R9, F1, OSV/Trivy vulns, a Gitleaks secret); `edge-cases/`
+holds invalid syntax, binary files, vendored files (path + header
+signal), UTF-8, and a missing dependency.
+
+**Driver** (`~/workspace/repro/bench-v6.py`): one scan per fresh worker
+subprocess (true peak RSS per run), Standard mode unless noted. The 12
+scenarios: cold, warm (= no-change incremental), 1-file, 1%, 10%,
+deleted, renamed, manifest change, tool-version change, ruleset
+change, offline, Quick cold. Ground truth for every mutated scenario
+is a clean full scan (`use_cache=False`, fresh DB) of the same mutated
+copy; parity is the SHA-256 of the sorted finding-key list
+`[tool, rule_id, file, line, sha256(message)]`. Finding keys are
+hashed, not persisted (v4/v5 persisted the full lists). Full matrix on
+100/500/1,000/multi; core scenarios (cold/warm/1-file/1%/10%) on
+5,000/10,101. Results: `~/workspace/repro/perf/v6/<fixture>/results.json`;
+evidence index: `~/workspace/repro/BENCH-INDEX.md`.
+
+**Simulations, recorded honestly:** tool-version change monkeypatches
+`TOOL_VERSIONS` (semgrep 1.187.0 → 9.9.9-simulated) in the worker
+before scanning — the same fingerprint inputs a real upgrade changes;
+ruleset change adds a fake banned function to `BANNED_FUNCTIONS`
+(config + cache + rules namespaces); offline runs the worker with a
+dead HTTP(S) proxy (127.0.0.1:9) plus `CODESCOPE_OSV_OFFLINE=1`.
+Each simulation's truth runs under the same simulation.
+
+**Ground-truth invariant — what the numbers actually showed.** On the
+105-dependency fixtures, several bench parity checks came back FALSE
+by 2–3 findings (incremental higher than truth). That is NOT a cache
+bug: the cold scan's warning says it ("registry checks incomplete for
+4 of 105 dependencies"), the incremental scans say it ("incomplete
+for 1 of 105"), and the truth scans miss a different set each time —
+a PyPI/npm lookup that times out in one run and succeeds in the next
+changes the F1 findings. Proved by forensics
+(`~/workspace/repro/parity-probe.py`): on synth-multi, incremental ==
+truth exactly (0 differing findings); on synth-100, a back-to-back
+incremental vs truth pair also matched exactly (0 differing, both
+4,135 findings) even though the earlier bench pair differed by 3.
+The invariant holds whenever the two scans see the same registry
+data; it cannot hold across two runs that see different live-registry
+answers, and the scan says so in its warnings. The one systematic
+parity FALSE is offline-by-design: an offline incremental scan hits
+the whole-scan cache and returns the previous (online) findings,
+while a fresh offline full scan loses exactly the registry-dependent
+findings (524 on the 105-dep fixtures: F1 + OSV + Trivy dependency
+findings; 18 on the 9-dep multi fixture). A fresh offline scan is
+bounded, not hung: it takes ~210 s on 105 deps because the registry
+stage budget (180 s) is what stops the failing lookups, and it ends
+with the "registry checks incomplete" warning.
+
+**Cache invalidation, measured:** a simulated tool-version bump and a
+simulated ruleset edit both force full re-analysis (analyzed = all
+files, reused = 0) on every fixture — the fingerprint inputs
+(`config_fp`, `versions_fp`) do their job. A manifest change
+re-analyses 1 file and re-runs the dependency checks (33–47 s on the
+1,000-file fixture, registry-bound).
+
+**Cold scans are network-bound, not CPU-bound.** On this VM the cold
+scan wall time is ~100–120 s at every size from 113 to 5,053 files
+because ~100 s of it is waiting on the 105 live PyPI/npm lookups
+(CPU time 3–9 s); only above ~5,000 files does local work start to
+show. Warm scans are 0.2–2.9 s. The remaining cost centre is peak
+memory on the biggest cold scans (parse context holds every AST +
+text): 1,196 MiB at 5,053 files, 2,893 MiB at 10,101 (v5).
+
+**Regression tests** (`tests/test_benchmarks.py`, 7 tests): the
+invariant pinned hermetically — registry mocked, so any mismatch is
+a real bug: 1-file / rename / delete incremental == full scan,
+no-change rescan reuses everything, tool-version and ruleset changes
+invalidate the cache (and the new rule fires), offline degrades
+gracefully with the incomplete-checks warning and intact own-rule
+findings.
+
 ## HTTP API (codescope/server.py, `python -m codescope serve`)
 
 Base: `http://127.0.0.1:8000`. Every error, every endpoint, has the

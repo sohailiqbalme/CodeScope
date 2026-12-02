@@ -3,7 +3,24 @@
 Verified on this Linux VM on 2026-12-01. Python 3.12.3, Node v24.22.1,
 npm 10.9.4. **No Docker on this machine** (`docker: command not found`) and
 **no Go toolchain** (`go: command not found`) — both confirmed by running the
-commands, not assumed. All 7 core tools are installed and verified working.
+commands, not assumed. All 8 core tools are installed and verified working.
+
+**Tools vanish on VM replacement.** Trivy, Gitleaks, OSV-Scanner live in
+`/usr/local/bin/`, Biome and jscpd are npm globals, and Semgrep/Ruff/Lizard
+live in the repo venv — the system ones disappear when the VM is replaced
+(it happened 2026-12-02 during the Phase 16 benchmarks: a huge cold scan
+suddenly reported 5 tools "not installed" and 17,000 fewer findings).
+Reinstall with the pinned script (it verifies every version at the end):
+
+```bash
+~/workspace/repro/install-tools.sh
+# expected: trivy 0.76.2, gitleaks 8.30.1, biome 2.6.9, jscpd 5.4.3,
+# osv-scanner 2.7.1 (plus semgrep 1.187.0 / ruff 0.17.6 / lizard 1.26.1
+# from the venv — check with .venv/bin/ruff --version)
+```
+
+A scan that reports a tool "not installed" in its warnings is not a
+complete scan — fix the install before trusting its totals.
 
 ## Activate the venv
 
@@ -145,3 +162,95 @@ All of these were re-verified by running the tools on real fixtures:
 ## Versions recorded in code
 
 `codescope/config.py` `TOOL_VERSIONS` filled with the exact strings above.
+
+## Startup, tests, configuration (speed programme)
+
+Exact commands, from the repo root:
+
+```bash
+# Full test suite (263 tests + 7 Phase 16 regression tests = 270)
+.venv/bin/python -m pytest tests/ -q
+
+# Web app (API + built frontend) on http://127.0.0.1:8000
+python -m codescope serve
+# Build the frontend first if it has never been built:
+cd frontend && npm install && npm run build
+
+# Scan from the CLI (Standard mode is the default)
+python -m codescope scan <github-url-or-zip> [--db PATH] [--work-dir PATH] \
+    [--mode quick|standard|deep]
+python -m codescope rescan --scan 1 --db /tmp/demo.db --work-dir /tmp/demo-work/work
+```
+
+Configuration is environment variables (all optional, all with defaults):
+
+| Variable | Default | What it does |
+|---|---|---|
+| `CODESCOPE_OSV_OFFLINE` | off (`0`) | `1` passes `--offline-vulnerabilities` to OSV-Scanner (falls back to online with a warning when no local OSV DB exists) |
+| `CODESCOPE_TOOL_TIMEOUT` | `300` s | Per-tool timeout: a tool running longer is killed and reported as a warning, never a hang |
+| `CODESCOPE_SQLITE_BUSY_TIMEOUT_MS` | `30000` | How long a connection waits on a locked SQLite DB (two scan tracks write concurrently) |
+| `CODESCOPE_DATA_DIR` | `.codescope-server/` | Where the API server keeps scan jobs (separate from the CLI's `codescope.db`) |
+
+Database schema: the scan SQLite DB migrates itself in place
+(`codescope/store.py`, `STORE_SCHEMA_VERSION = "3"`, `cache_schema_version = "1"`).
+v1: scans + findings tables. v2 (Phase 10): jobs table, tool caches,
+`scans.error`, findings indexes, WAL + `synchronous=NORMAL` pragmas.
+v3 (Phase 12): `scans.mode` / `scans.skipped_checks_json`,
+`project_cache` keyed by mode, `jobs.mode`. Old databases upgrade
+without losing scan history; the migration functions check actual
+columns/tables, so they are safe to run on any database.
+
+## Benchmark methodology (Phase 16)
+
+Fixtures are generated, never copied code: `~/workspace/repro/gen_synth.py`
+(Python, seed 42) and `gen_multilang.py` (Python + JS + TS + Go).
+Driver: `~/workspace/repro/bench-v6.py` — one scan per fresh worker
+subprocess (true peak RSS), Standard mode unless noted; ground truth is
+a clean full scan (`use_cache=False`, fresh DB) of the same mutated
+copy; parity is the SHA-256 of the sorted finding-key list
+`[tool, rule_id, file, line, sha256(message)]`. Results live under
+`~/workspace/repro/perf/v6/<fixture>/results.json`; the evidence index
+is `~/workspace/repro/BENCH-INDEX.md`.
+
+Two things every benchmark reader must know:
+
+- **Cold scans are network-bound.** On this VM a cold scan takes
+  ~100–120 s at every size from 113 to 5,053 files because ~100 s of
+  it is waiting on the 105 live PyPI/npm lookups (CPU time 3–9 s).
+  Compare cold numbers only on the same machine and network.
+- **Live-registry drift moves the totals by a few findings.** A PyPI/npm
+  lookup that times out in one run and succeeds in the next changes the
+  F1 findings, so two full scans of the same project can differ by 2–3
+  findings. The scan says so in its warnings ("registry checks
+  incomplete for N of 105 dependencies"). The ground-truth invariant
+  holds exactly whenever the two scans see the same registry data
+  (proved by `~/workspace/repro/parity-probe.py`: 0 differing findings
+  back-to-back). Never compare totals across days without noting the
+  registry state.
+
+## Troubleshooting
+
+- **"More than 20 minutes and nothing" (the original complaint).**
+  Fixed in the speed programme: the R3 quadratic rule and the R4
+  recursion are gone, the scan streams findings as they arrive
+  (`GET /api/scans/{job_id}/findings`), a 20-minute watchdog stops a
+  stuck scan and names the stage, and cancel kills running tools.
+  If a scan still looks stuck, check the job status — it shows the
+  current stage — and the `perf-scan-<id>.json` next to the database
+  for per-stage timings.
+- **A scan reports a tool "not installed".** See the VM-replacement
+  note at the top: run `~/workspace/repro/install-tools.sh`.
+- **Warm scan is slow / cache never hits.** The cache key includes the
+  content hash plus config and tool-version fingerprints: any code,
+  config, tool or vulnerability-DB change is a miss by design. Check
+  the scan output's "files reused / freshly analyzed" line.
+- **"database is locked".** Two scan tracks write the same DB; the
+  busy timeout is 30 s. If it still fails, no other process should
+  hold the DB open (a stale server, a second scan on the same DB).
+- **Registry warnings ("incomplete for N of 105").** The network or
+  the registry was slow; the scan completed without those checks
+  instead of failing. Re-run later for the full dependency verdict.
+- **Offline scan of a fresh project takes ~3.5 minutes.** The failing
+  registry lookups are bounded by the 180 s stage budget, then the
+  scan finishes with the incomplete-checks warning. A repeat scan of
+  an unchanged project reuses the cached results in under a second.

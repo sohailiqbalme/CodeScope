@@ -259,11 +259,49 @@ test in `tests/test_rules.py` the same way the existing rules are tested:
 build a tiny project in `tmp_path`, assert the finding fires on the bad
 file, and assert the clean file has none.
 
+## Benchmarks (speed programme, Phase 16)
+
+Every headline number is measured, not estimated, on this VM
+(1.5 shared CPUs, 6 GB RAM; cold scans are network-bound — see below).
+Full method, fixtures and per-scenario JSONs:
+`~/workspace/repro/BENCH-INDEX.md`; the plain-words report is
+`codescope-speed-optimisation-report-2026-12-02.md` in the goal files.
+
+| Dataset | Run | Wall | Peak RSS | Findings |
+|---|---|---|---|---:|
+| 1,013 files | cold Standard | 156.7 s | 338 MiB | 16,404 |
+| 1,013 files | warm Standard | 1.3 s | 29 MiB | 16,404 |
+| 5,053 files | cold Standard | 173.3 s | 1,225 MiB | 68,152 |
+| 5,053 files | 1-file change | 38.5 s | 847 MiB | 68,152 |
+| 10,101 files | cold Standard | 286.7 s | 2,861 MiB | 129,542 |
+| 10,101 files | warm Standard | 21.2 s | 45 MiB | 129,542 |
+| 10,101 files | 1-file change | 140.3 s | 2,499 MiB | 129,542 |
+
+The ground-truth rule: an incremental scan must return exactly the
+findings a clean full scan of the same project returns (same finding
+keys, SHA-256 compared). It holds exactly whenever the two scans see
+the same registry data — proved back-to-back with 0 differing findings.
+Two runs minutes apart can differ by 2–3 findings because a PyPI/npm
+lookup times out in one and succeeds in the other; the scan warns
+about it ("registry checks incomplete for N of 105 dependencies").
+A tool-version change or a ruleset edit forces full re-analysis
+(zero cache reuse). An offline scan of a fresh project is bounded by
+the 180 s registry budget and ends with the incomplete-checks warning;
+a repeat scan of an unchanged project reuses the cached results in
+under a second. One caution from the benchmark work: run the scanner
+with the venv activated. Rule B4 (missing import) resolves imports
+against the scanner's own environment, so running with the system
+python — which has no third-party packages — flags every import of a
+venv-only package as missing (+2,117 findings on 10,101 files in one
+run; all other tools and rules were identical). A cold scan takes ~115–175 s at every size up to
+5,000 files because ~100–160 s of it is waiting on the 105 live PyPI/npm
+lookups — cold numbers only compare on the same machine and network.
+
 ## Tests
 
 ```bash
 .venv/bin/python -m pytest tests/ -q
-# 263 passed
+# 270 passed
 ```
 
 ## Limits

@@ -3,6 +3,81 @@
 History of the build, the test rounds, and the fixes. The README describes
 the project as it is now; this file records how it got there.
 
+## 2026-12-02 — Speed programme Phases 16 + 17 (benchmarks, accuracy, final report)
+
+The last performance worker: repeatable multi-size fixtures, a
+12-scenario benchmark matrix, the ground-truth invariant proved (and
+its one real-world exception named), an accuracy matrix, and the final
+report. Full suite green (270 tests: 263 existing + 7 new in
+`tests/test_benchmarks.py`). No production code changed in this phase
+— only tests, docs, and the benchmark drivers in `~/workspace/repro/`.
+
+- **Fixtures** (`~/workspace/repro/`): `gen_synth.py` (seed 42) at 113 /
+  513 / 1,013 / 5,053 files; `gen_multilang.py` (Python + JS + TS + Go,
+  143 files, with requirements.txt, package.json, go.mod);
+  `accuracy-spot/` (one crafted case per finding type) and `edge-cases/`
+  (invalid syntax, binary files, vendored path + header, UTF-8, missing
+  dependency).
+- **12 scenarios** (`bench-v6.py`, Standard unless noted): cold, warm
+  (= no-change incremental), 1-file, 1%, 10%, deleted, renamed,
+  manifest, tool-version (simulated fingerprint bump), ruleset
+  (simulated banned-function addition), offline (dead proxy +
+  `CODESCOPE_OSV_OFFLINE=1`), Quick cold. Ground truth is a clean full
+  scan of the same mutated copy; parity is the SHA-256 of the sorted
+  finding-key list. Full matrix on 113/513/1,013/143 files; core on
+  5,053; full matrix on 10,101 (the driver ran the whole matrix there
+  despite `--scenarios core` — the flag was computed but never used to
+  gate the list; fixed the same day).
+- **Measured "after" numbers (venv python — see the interpreter note
+  below):** 1,013-file cold 156.7 s / 338 MiB / 16,404 findings, warm
+  1.3 s; 5,053-file cold 173.3 s / 1,225 MiB / 68,152, 1-file change
+  38.5 s; 10,101-file cold 286.7 s / 2,861 MiB / 129,542 findings
+  (identical finding-key SHA to Worker 5), warm 21.2 s, 1-file 140.3 s.
+  Cold times vary run to run (114–157 s at 1,013 files) because the
+  live PyPI/npm lookups dominate — CPU time is 3–9 s on a cold scan.
+- **Ground-truth invariant: holds, with one named exception.** On the
+  105-dependency fixtures several bench parity checks came back FALSE
+  by 2–3 findings — that is live-registry drift (a lookup timing out
+  in one run and succeeding in the next changes the F1 findings; the
+  scan warns about it), not a cache bug: back-to-back forensics
+  (`parity-probe.py`) matched exactly, 0 differing findings, on both
+  the multi-language fixture and the 113-file fixture. The one
+  systematic FALSE is offline-by-design (a cached online result vs a
+  fresh offline scan loses exactly the 524 registry-dependent
+  findings). A tool-version bump and a ruleset edit both force full
+  re-analysis (analyzed = all, reused = 0) on every fixture.
+- **The interpreter matters (found and fixed this phase).** The first
+  matrix was launched with the system `python3`, so B4 (missing
+  import) flagged every import of a venv-only package as missing:
+  +2,117 findings on 10,101 files (B4 18,136 vs 16,019; every other
+  tool/rule identical). The venv re-run reproduces Worker 5 exactly.
+  The bench driver now forces the venv python for workers, and the
+  finding is recorded as a limitation (B4 resolves imports against
+  the scanner's own environment).
+- **Accuracy matrix: 19/19 checks pass** (`accuracy-check.py`):
+  R1/R2/R3/R4/R6/R9/F1, OSV/Trivy vulns, Gitleaks secret firing with
+  the secret value never appearing in any finding message; edge cases
+  (SYNTAX, binary, vendored path + header, UTF-8, missing import/dep)
+  all behave. Two fixture bugs were caught and fixed along the way
+  (R3 needs a shared importer; R9 needs the package actually imported;
+  Gitleaks allowlists the AWS docs-example key).
+- **Samples re-verified end-to-end** (CLI + API, scan → apply →
+  rescan): Standard 13 / 8 / 59, Quick 12 / 7 / 5; CLI apply of the
+  Ruff unused-import fix in sample-python → 1 resolved / 12 remaining.
+- **Environment fights:** the VM was replaced twice during this phase,
+  wiping the system tools both times (a huge cold run reported 5 tools
+  "not installed" and 17,000 fewer findings — caught by the warnings,
+  tools reinstalled at the pinned versions, run discarded and
+  re-done); a service restart killed the benchmark chain mid-run.
+  The reinstall note is now in `SETUP.md`.
+- **Docs:** README gains a Benchmarks section (measured table + the
+  drift and interpreter warnings); SETUP.md gains startup/test
+  commands, configuration, the schema v1 → v3 migrations, benchmark
+  methodology and troubleshooting; DESIGN.md gains the Phase 16
+  section; the final report is
+  `codescope-speed-optimisation-report-2026-12-02.md` in the goal
+  files; the evidence index is `~/workspace/repro/BENCH-INDEX.md`.
+
 ## 2026-12-02 — Speed programme Phases 12 + 14 + progressive results (scan modes, performance panel, findings as they arrive)
 
 Three scan modes (Quick / Standard / Deep), a Performance panel on the
