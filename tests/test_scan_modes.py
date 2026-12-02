@@ -275,7 +275,7 @@ def test_project_cache_keyed_by_mode(tmp_path):
 
 # --------------------------------------- real scans: isolation + deep (slow)
 
-def test_quick_then_standard_cache_isolation(tmp_path):
+def test_quick_then_standard_cache_isolation(tmp_path, require_all_tools):
     """A Quick scan followed by a Standard scan yields the FULL
     Standard finding set — the Quick scan's missing tool findings
     never read as 'no findings', and its warm-reuse row never
@@ -332,7 +332,7 @@ def test_deep_never_reuses_and_matches_standard(tmp_path):
 
 # ------------------------------------------------------------- API: mode
 
-def test_mode_persisted_and_shown_in_api(client):
+def test_mode_persisted_and_shown_in_api(client, require_all_tools):
     """A Quick sample scan: the job status and the results both show
     the mode + the skipped checks, and the results carry the cache
     summary and the profiler report for the Performance panel."""
@@ -437,7 +437,7 @@ def test_partial_findings_endpoint_unknown_job_and_not_started(client):
     assert client.get(f"/api/scans/{job_id}/findings").status_code == 409
 
 
-def test_partial_findings_grow_during_real_scan(client):
+def test_partial_findings_grow_during_real_scan(client, require_all_tools):
     """End to end: polling the partial endpoint during a real
     sample-python scan sees findings appear before the job is done
     (own-rules findings stream while the tools are still running),

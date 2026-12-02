@@ -3,6 +3,33 @@
 History of the build, the test rounds, and the fixes. The README describes
 the project as it is now; this file records how it got there.
 
+## 2026-12-02 — Fixed the 4 failing backend tests (environment, not code)
+
+The full suite showed 4 failures (`test_scan_emits_performance_report`,
+`test_quick_then_standard_cache_isolation`,
+`test_mode_persisted_and_shown_in_api`,
+`test_partial_findings_grow_during_real_scan`). Diagnosis, one test at a
+time: all 4 were the same root cause — the 5 system-level tools (Trivy,
+Gitleaks, Biome, jscpd, OSV-Scanner) had been wiped from this VM by a VM
+replacement, so scans ran with those tools skipped and tests asserting
+absolute finding counts failed (e.g. sample-js Standard expected 8, got
+4 with Biome missing; sample-deps Standard expected 59 with OSV 42 +
+Trivy 7, and the profiler test missed its `normalize_trivy` stage).
+No code bug, no stale test: the expectations were right and the
+environment was broken. Fix: reinstalled the pinned versions with
+`~/workspace/repro/install-tools.sh` (Trivy 0.76.2, Gitleaks 8.30.1,
+Biome 2.6.9, jscpd 5.4.3, OSV-Scanner 2.7.1 — all version-verified
+after install). The venv tools (Semgrep, Ruff, Lizard) had survived.
+Prevention: new `require_all_tools` fixture in `tests/conftest.py`,
+applied to exactly those 4 tests — it checks the scanner's own binary
+resolution and fails fast naming the missing tools + the reinstall
+script, so the next VM wipe is a one-line diagnosis instead of a
+confusing count mismatch. The 4 tests pass together and each passes
+standalone. Sample counts unchanged (Standard 13/8/59,
+Quick 12/7/5); apply + rescan on sample-python still resolves 1
+finding (13 → 12). Full suite after the fix: 288 passed, 0 failed,
+1 warning in 609 s (was 279 passed / 4 failed / 5 skipped).
+
 ## 2026-12-02 — 3D frontend: React + Three.js live view (Worker B)
 
 React half of the 3D Live Analysis view, built on the Worker A backend

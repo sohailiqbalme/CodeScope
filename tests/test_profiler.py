@@ -75,7 +75,7 @@ def test_profiler_fingerprint_is_deterministic(tmp_path):
     assert profiler.report()["fingerprints"]["files"] == 2
 
 
-def test_scan_emits_performance_report(tmp_path):
+def test_scan_emits_performance_report(tmp_path, require_all_tools):
     db_path = tmp_path / "perf.db"
     result = scanner.scan(str(SAMPLES_DIR / "sample-python"),
                           db_path=db_path)
