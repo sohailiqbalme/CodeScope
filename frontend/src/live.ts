@@ -41,6 +41,9 @@ export interface LiveCounts {
 
 export interface LiveState {
   jobId: string;
+  /** The scan currently running on this job (a verification rescan is
+   *  a second scan_id on the same job — see the reset in the reducer). */
+  scanId: number | null;
   status: JobStatus;
   source: string;
   sourceType: string;
@@ -84,6 +87,7 @@ const TERMINAL: JobStatus[] = ['done', 'failed', 'cancelled'];
 function initialState(jobId: string): LiveState {
   return {
     jobId,
+    scanId: null,
     status: 'queued',
     source: '',
     sourceType: '',
@@ -296,6 +300,7 @@ function reducer(state: LiveState, action: Action): LiveState {
       const s = action.state;
       return {
         ...state,
+        scanId: s.scan_id,
         status: s.status,
         source: s.source,
         sourceType: s.source_type,
@@ -317,7 +322,56 @@ function reducer(state: LiveState, action: Action): LiveState {
     }
     case 'events': {
       let next = state;
-      for (const ev of action.events) next = applyEvent(next, ev);
+      for (const ev of action.events) {
+        // A new scan on this job (verification rescan = second pass)
+        // starts a fresh count: without this, the second pass's
+        // finding_detected events add to the first pass's totals and
+        // the header briefly shows e.g. 24 findings for a 12-finding
+        // scan. The 5 s snapshot reconcile would fix it, but the live
+        // numbers must be right between reconciliations too.
+        if (
+          ev.scan_id !== null &&
+          ev.scan_id !== undefined &&
+          next.scanId !== null &&
+          ev.scan_id !== next.scanId
+        ) {
+          // Only the finding-derived counters reset: files_total /
+          // files_completed describe the project (same working copy
+          // in both passes), and files_with_findings is recomputed
+          // from the files below. Blanket-zeroing the whole counts
+          // object made the header read "0 files" until the next
+          // 5 s snapshot reconcile.
+          next = {
+            ...next,
+            scanId: ev.scan_id,
+            counts: next.counts
+              ? { ...next.counts, total_findings: 0, by_severity: {}, by_category: {} }
+              : { ...EMPTY_COUNTS },
+            duplicatesRemoved: 0,
+            files: next.files.map((f) => ({ ...f, findings_count: 0 })),
+          };
+        } else if (
+          ev.scan_id !== null &&
+          ev.scan_id !== undefined &&
+          next.scanId === null
+        ) {
+          next = { ...next, scanId: ev.scan_id };
+        }
+        next = applyEvent(next, ev);
+      }
+      // files_with_findings follows the files' own counters, so it
+      // stays right across a pass boundary (see the reset above).
+      if (next.counts) {
+        const withFindings = next.files.filter((f) => f.findings_count > 0).length;
+        next = {
+          ...next,
+          counts: {
+            ...next.counts,
+            files_total: Math.max(next.counts.files_total, next.files.length),
+            files_with_findings: withFindings,
+          },
+        };
+      }
       // Feed: newest first, capped at 100. Only real events, in order.
       const feed = [...action.events].reverse().concat(next.feed).slice(0, 100);
       return { ...next, feed, lastEventId: Math.max(next.lastEventId, action.lastEventId) };

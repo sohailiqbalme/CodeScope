@@ -2325,3 +2325,16 @@ html[data-theme='dark'] .feed-cat-quality {
   font-size: 1rem;
   margin: 1.25rem 0 0.5rem;
 }
+
+/* ---------- Live 3D scan (Worker B fixes) ---------- */
+
+.live-progress-pct {
+  flex: none;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Keep short file names on one line in the Findings view table. */
+.findings-list-wrap .file-cell {
+  min-width: 6.5rem;
+}

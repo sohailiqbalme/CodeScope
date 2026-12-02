@@ -369,15 +369,21 @@ export default function LiveScanScreen({
               measure.
             </p>
           ) : (
-            <div
-              className="progress-bar"
-              role="progressbar"
-              aria-valuenow={Math.round(progress.overall_percent)}
-              aria-valuemin={0}
-              aria-valuemax={100}
-              aria-label="Scan progress"
-            >
-              <div className="progress-fill" style={{ width: `${progress.overall_percent}%` }} />
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
+              <div
+                className="progress-bar"
+                role="progressbar"
+                aria-valuenow={Math.round(progress.overall_percent)}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-label="Scan progress"
+                style={{ flex: 1, margin: 0 }}
+              >
+                <div className="progress-fill" style={{ width: `${progress.overall_percent}%` }} />
+              </div>
+              <span className="live-progress-pct">
+                {Math.round(progress.overall_percent)}%
+              </span>
             </div>
           )
         ) : (

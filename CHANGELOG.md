@@ -3,6 +3,77 @@
 History of the build, the test rounds, and the fixes. The README describes
 the project as it is now; this file records how it got there.
 
+## 2026-12-02 — 3D frontend: React + Three.js live view (Worker B)
+
+React half of the 3D Live Analysis view, built on the Worker A backend
+(commit `c61af66`). Local work only, no push. `app.py` untouched. New
+dependency: `three` 0.187.0. Commits: `0a6275a` (API client +
+`useLiveScan` hook) and `ecf1a58` (scene + deep views + navigation).
+
+- **Live 3D scan view** (`frontend/src/components/three/LiveScene.tsx`,
+  `frontend/src/components/LiveScanScreen.tsx`): six stations with live
+  status/counters, one InstancedMesh particle per file (queued blue,
+  discovered cyan, processing yellow, completed green, failed red,
+  finding-bearing purple, **cached teal**, partially-revalidated
+  amber), clustering past 400 files, orbit camera + six presets,
+  toggles, full-screen and low-power modes, station/file/cluster
+  detail panels, activity feed (latest 20 events, 7 filters),
+  weighted progress bar with a visible percent, verification
+  second-pass banner. Connection is cursor polling via
+  `frontend/src/live.ts` (`useLiveScan`: 750 ms events,
+  5 s state reconcile, refresh recovery from the persisted log).
+- **Deep views in the existing nav** (Scan | Live 3D | Findings | AST
+  Explorer | Semantic Network | Performance): AST Explorer (real
+  trees only), Semantic Network (real symbol graph + flags),
+  Findings view with Propose → Approve → Apply → Verify, Performance
+  Dashboard from the recorded profiler data. The old
+  `ProgressScreen.tsx` is deleted; the live 3D screen is the progress
+  screen now.
+- **Two bugs found by the live-browser verification and fixed**:
+  (1) the approve endpoint returns the fix record bare, not wrapped
+  in `{fix: ...}` — the UI stored `undefined` and every workflow
+  button stayed disabled after Approve (`api.approveFix` now
+  normalises both shapes); (2) a verification rescan's finding
+  events added to the first pass's totals (header briefly read 24
+  findings for a 12-finding scan) — the event reducer now resets
+  only the finding-derived counters at a scan boundary. Both
+  re-verified end-to-end in a real browser.
+- **Visual fixes from the screenshots**: station labels overlapped at
+  the Full view (sprites wider than the station spacing) — now
+  staggered at two heights and narrower; the overall percent is now
+  shown as text next to the bar; the Findings table file column no
+  longer wraps short names across lines.
+- **Live-browser verification (headed Chrome under Xvfb — headless
+  Chrome cannot screenshot a WebGL canvas)**: input, mid-scan 3D
+  (pallets/click, 103 files), refresh mid-scan (same job id, scene
+  recovered, no duplicate worker), cancel (API status `cancelled`),
+  sample-js full scan + results/Findings/AST/Semantic/Performance
+  views, 502-file ZIP (T9), syntax-error file + fake-secret file
+  (T3/T4: fake key/secret never appear in the UI), full fix workflow
+  (T8: Propose → Approve → Apply → Verify → `resolved`). Zero
+  console errors, zero page errors, zero failed requests across all
+  runs.
+- **Test suite**: 279 passed, 4 failed, 5 skipped (two runs, same 4).
+  The 4 failures are pre-existing backend tests, present before this
+  track and untouched by it (frontend-only changes):
+  `test_profiler.py::test_scan_emits_performance_report` and
+  `test_scan_modes.py::test_quick_then_standard_cache_isolation`,
+  `test_mode_persisted_and_shown_in_api`,
+  `test_partial_findings_grow_during_real_scan`. (Worker A's entry
+  below claims the suite was green — it was not on this machine; the
+  same 4 fail on a clean checkout of `c61af66`.)
+- **Known limitations / open items**: (a) a file with a syntax error
+  is reported by the backend as a Critical SYNTAX finding + AST
+  `has_error`, but its file stage stays "completed" — the UI shows
+  the finding and error text instead of a failed stage (backend gap,
+  Worker A); (b) on this VM, gitleaks/trivy/biome/jscpd/osv are not
+  installed, so those tools report "skipped" and secret scanning
+  could not be exercised end-to-end (T4 partial — no secret value
+  was exposed anywhere); (c) the built JS bundle is ~924 KB and Vite
+  warns about the chunk size (code-splitting the 3D view is open);
+  (d) `npx tsc --noEmit` is a no-op here — the real typecheck is
+  `tsc --noEmit -p tsconfig.app.json`.
+
 ## 2026-12-02 — 3D backend: events + lifecycle + weighted progress + API (Worker A)
 
 Backend half of the 3D Live Analysis view (Worker B builds the

@@ -197,6 +197,37 @@ in. A refresh re-attaches to the running scan instead of losing it.
 At most two scans run at once. The results screen has a Performance
 panel (mode and coverage, cache stats, peak memory, longest stages).
 
+### 3D Live Analysis view
+
+While a scan runs, the **Live 3D** tab shows the scan as a 3D scene
+(Three.js): six stations — Project Discovery, Lexical Analysis,
+Syntax & AST, Semantic & Symbol Table, Security & Code Quality, and
+Results Normalization — with live status and file counters, and one
+glowing particle per source file moving through the stations as its
+stages complete. Particle colours: queued blue, discovered cyan,
+processing yellow, completed green, failed red, finding-bearing
+purple, **reused from cache teal** (a file the cache already knew),
+partially revalidated amber. Past 400 files the particles cluster
+by folder (click a cluster to list its files). Click a station or a
+particle for its real details; orbit, zoom and pan with the mouse, or
+use the camera presets (Full, Discovery, Compiler, Semantic,
+Security, Results). An activity feed beside the scene shows the real
+backend events as they arrive (filterable by Discovery, Compiler,
+Security, Quality, Findings, Errors). A refresh mid-scan rebuilds
+the whole scene from the saved events — no scan is ever started twice.
+
+The other tabs are deep-inspection views over the same scan:
+**Findings** (searchable/filterable, with the fix workflow:
+Propose → Approve → Apply → Verify, each step needing a click, and a
+verification rescan shown as a second pass in the Live 3D view),
+**AST Explorer** (the real parsed tree for a Python or JS/TS file —
+node types, line numbers, search; files that fail to parse show the
+real syntax error and line), **Semantic Network** (the real symbol
+graph — modules, functions, classes, variables, imports — with
+undefined symbols, duplicates, wrong argument counts, circular
+imports and unused code highlighted), and **Performance** (per-stage
+timings, cache hit rate, mode coverage from the recorded scan).
+
 The same API the web app uses is open under `/api`:
 
 | Endpoint | What it does |
@@ -312,7 +343,8 @@ lookups — cold numbers only compare on the same machine and network.
 
 ```bash
 .venv/bin/python -m pytest tests/ -q
-# 270 passed
+# 279 passed, 4 failed, 5 skipped — the 4 failures are pre-existing
+# backend test failures (see CHANGELOG, 2026-12-02 3D frontend entry)
 ```
 
 ## Limits

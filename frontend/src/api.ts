@@ -656,10 +656,17 @@ export const api = {
     });
   },
 
-  approveFix(jobId: string, findingIndex: number): Promise<{ fix: FixRecord }> {
-    return request(`/api/scans/${encodeURIComponent(jobId)}/fixes/${findingIndex}/approve`, {
-      method: 'POST',
-    });
+  /** Approve returns the fix record directly (unlike apply/verify,
+   *  which wrap it in {fix: ...}); normalise both shapes here. */
+  async approveFix(jobId: string, findingIndex: number): Promise<{ fix: FixRecord }> {
+    const raw = await request<Record<string, unknown>>(
+      `/api/scans/${encodeURIComponent(jobId)}/fixes/${findingIndex}/approve`,
+      { method: 'POST' },
+    );
+    if (raw && typeof raw.finding_index === 'number') {
+      return { fix: raw as unknown as FixRecord };
+    }
+    return raw as unknown as { fix: FixRecord };
   },
 
   applyFixRecord(jobId: string, findingIndex: number): Promise<{ fix: FixRecord }> {

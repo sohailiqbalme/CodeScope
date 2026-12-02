@@ -291,7 +291,7 @@ function makeLabelTexture(
   const sprite = new THREE.Sprite(
     new THREE.SpriteMaterial({ map: texture, transparent: true, depthWrite: false }),
   );
-  sprite.scale.set(7.5, 2.14, 1);
+  sprite.scale.set(5.4, 1.54, 1);
   return { canvas, texture, sprite };
 }
 
@@ -664,7 +664,7 @@ export default function LiveScene(props: LiveSceneProps) {
     const stationHitMeshes: THREE.Mesh[] = [];
     let hubOrbiter: THREE.Mesh | null = null;
 
-    STATIONS.forEach((station) => {
+    STATIONS.forEach((station, stationIndex) => {
       const { group, hubOrbiter: orbiter } = buildStationGroup(station);
       if (orbiter) hubOrbiter = orbiter;
       scene.add(group);
@@ -683,9 +683,11 @@ export default function LiveScene(props: LiveSceneProps) {
       glowMats.push(glow.material as THREE.MeshBasicMaterial);
 
       const { canvas, texture, sprite } = makeLabelTexture(station.label, '0 files', station.color);
+      // Labels are wider than the station spacing, so alternate their
+      // height — otherwise neighbouring labels overlap at the Full view.
       sprite.position.set(
         STATION_POSITIONS[STATIONS.indexOf(station)].x,
-        4.7,
+        4.7 + (stationIndex % 2) * 1.35,
         STATION_POSITIONS[STATIONS.indexOf(station)].z,
       );
       scene.add(sprite);

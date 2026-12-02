@@ -1577,6 +1577,133 @@ any re-publish).
   the server. The pre-existing `/apply` preview is unchanged (its
   findings can never be Gitleaks findings — those have no safe fix).
 
+## 3D frontend — React + Three.js live view (2026-12-02)
+
+The React half of the 3D Live Analysis view, built on the backend
+above. `app.py` (Streamlit) is untouched. New dependency: `three`
+0.187.0 (plain Three.js + OrbitControls from `three/addons`; no
+second framework). The built bundle is ~924 KB JS (three.js is most
+of it) — Vite warns about the chunk size; code-splitting the 3D view
+is open work, not done.
+
+### Connection: `frontend/src/live.ts` (`useLiveScan`)
+
+Cursor polling, not SSE/WebSocket: events every 750 ms
+(`GET .../events?after=<last_event_id>`, `EVENTS_POLL_MS`), full
+state every 5 s as reconciler (`STATE_POLL_MS`). On mount the
+snapshot loads first, then the event log replays from `after=0`
+(catch-up loop while `has_more`) — that is the refresh recovery.
+On terminal status both loops stop after one final state fetch.
+When the server cannot be reached `connected` goes false and the
+last known state keeps showing with a "connection lost" note — never
+a frozen scene. The reducer applies events incrementally (file stage
+statuses, tool statuses, stage fractions, finding counts, fix /
+verification transitions); the snapshot is the truth it reconciles
+against.
+
+Two fixes the live-browser verification caught (both in `live.ts` /
+`api.ts`, both verified by re-running the flow in a real browser):
+- **Approve shape**: `POST .../fixes/{i}/approve` returns the fix
+  record directly, while apply/verify wrap it in `{fix: ...}`. The
+  frontend assumed the wrapped shape, so `setFix(res.fix)` stored
+  `undefined` and every workflow button stayed disabled after
+  Approve. `api.approveFix` now normalises both shapes.
+- **Second-pass double count**: a verification rescan is a second
+  `scan_id` on the same job, and its `finding_detected` events added
+  to the first pass's totals (the header briefly read 24 findings
+  for a 12-finding scan). The reducer now resets only the
+  finding-derived counters at a scan boundary (project-level counts
+  are preserved) and recomputes `files_with_findings` from the
+  files' own counters after each batch.
+
+### Files
+
+- `frontend/src/api.ts` — types + methods for events, state, AST,
+  file details, semantic, findings query, fixes (severities
+  normalised at this boundary, as before).
+- `frontend/src/live.ts` — `useLiveScan(jobId)` (above) + `LiveState`.
+- `frontend/src/components/three/LiveScene.tsx` — plain Three.js
+  scene: six stations in an arc (portal ring, tunnel arches, AST
+  tree, semantic node network, two tool blocks, hub rings), one
+  `InstancedMesh` (octahedron) particle per file, canvas-sprite
+  labels (staggered heights so neighbours never overlap), glowing
+  connecting tube, ground grid + starfield, dark navy `#07090d`.
+  Particles lerp toward targets (position = furthest completed
+  per-file stage; finding-bearing files drift toward the hub while
+  running; completed files sit at the hub) with a gentle bob (off in
+  low-power). Past 400 files, one sphere per top-level folder with a
+  count sprite. Raycast clicks select stations / files / clusters;
+  drag vs click distinguished by movement threshold. OrbitControls
+  with damping; six camera presets lerp camera + target (a user
+  grab cancels the move). RAF pauses when the tab is hidden; full
+  dispose on unmount. Particle colours: queued `#3b82f6`,
+  discovered `#22d3ee`, processing `#eab308`, completed `#22c55e`,
+  failed `#ef4444`, finding-bearing `#a855f7`, cached `#2dd4bf`,
+  partially revalidated `#f59e0b`.
+- `frontend/src/components/LiveScanScreen.tsx` — calls `useLiveScan`
+  itself: header (source, scan ID, status, start, elapsed, weighted
+  progress bar + visible percent, ETA only when the backend gives
+  one, Cancel while running, View results when done), stat cards,
+  camera preset chips + toggles (particles / paths / labels /
+  completed / failed / low-power / full-screen), station + file +
+  folder-cluster detail panels, activity feed (latest 20 events,
+  7 filters). No token counts anywhere (the backend does not
+  compute them); per-tool files-scanned is omitted (the backend
+  does not report it); the lexical station shows its
+  subsumed-by-parsing note.
+- `frontend/src/components/AstExplorer.tsx` — lazy AST per file,
+  expand/collapse, search by node type, line/col numbers, node path
+  on select. No source-text view (no such endpoint) — line number
+  + node path only. `has_error` shows the real error; 409 `no_ast`
+  says plainly the file type has no parser.
+- `frontend/src/components/SemanticNetwork.tsx` — deterministic
+  grid-by-file 2D SVG graph from `/semantic` (module square,
+  function circle, class diamond, variable dot, import triangle;
+  calls solid, imports dashed, references dotted); flags highlighted
+  (undefined red ring, duplicate orange ring, wrong arg counts,
+  unused muted, circular imports red edge); click a node for
+  definition file+line, references, related findings. Renders at
+  most 500 nodes with a plain note when truncated.
+- `frontend/src/components/FindingsView.tsx` — `findings/query`
+  with severity/category/tool/language/file/search filters +
+  pagination; detail panel + Propose → Approve → Apply → Verify
+  (each step an explicit click; fixes apply to the working copy
+  only); verification status from the fix record, resolved /
+  unresolved from the rescan comparison.
+- `frontend/src/components/PerformanceDashboard.tsx` — renders
+  only what the recorded scan carries (per-stage timings, cache
+  hit rate, mode coverage); "not recorded" for anything missing.
+- `frontend/src/App.tsx` — tabs Scan | Live 3D | Findings | AST
+  Explorer | Semantic Network | Performance. The old
+  `ProgressScreen.tsx` is deleted (the live 3D screen is the
+  progress screen now). Submit / re-attach go to Live 3D; a
+  finished job re-attaches to Results; on done the view stays
+  where it is (Live 3D shows "View results"). The 1 s job poll is
+  keyed on the job, not the screen.
+
+### Honesty rules (frontend)
+
+- A metric is shown only when the backend reports it (see the
+  omissions above); a running stage with no real fraction shows
+  the indeterminate spinner, never a faked percent.
+- All findings come from the redacted query endpoint; the fix
+  preview is the server-redacted text.
+- A file with a syntax error is NOT marked failed by the frontend:
+  the backend reports the error as a Critical SYNTAX finding (with
+  file/line) and the AST endpoint as `has_error`, but keeps the
+  file's stage status "completed" — the UI shows the finding and
+  the error text instead of inventing a failed stage. (Backend gap,
+  recorded for Worker A: a syntax-error file's AST stage never
+  reads "failed".)
+
+### Verification notes
+
+- Headless Chrome cannot screenshot a WebGL canvas (the screenshot
+  call hangs even via CDP); the live paint checks were done with
+  headed Chrome under Xvfb (`xvfb-run -a node verify.mjs`).
+- `npx tsc --noEmit` from `frontend/` is a no-op (solution-style
+  tsconfig) — the real check is `tsc --noEmit -p tsconfig.app.json`.
+
 ## Constants (config.py)
 EXCLUDE_DIRS = {"node_modules", ".git", "venv", ".venv", "__pycache__", "dist", "build", ".idea", ".vscode"}
 BANNED_FUNCTIONS = {"connect_db_v1": "connect_db_v2", "login_old": "login_new",
