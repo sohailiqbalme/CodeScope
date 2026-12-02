@@ -665,16 +665,37 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
     def _live_findings() -> int:
         return writer.stored if writer is not None else 0
 
+    def _syntax_error_for(rel: str, findings: list) -> str | None:
+        """The raw parse error for *rel* when it has a SYNTAX finding.
+
+        The SYNTAX finding message is ``"Syntax error in {rel}: {error}"``
+        — strip the prefix so the event carries the real error (with
+        its line number) and nothing else. Returns None when the file
+        parsed cleanly. Files with no SYNTAX finding are unaffected.
+        """
+        prefix = f"Syntax error in {rel}: "
+        for f in findings:
+            if f.rule_id == "SYNTAX" and f.message.startswith(prefix):
+                return f.message[len(prefix):]
+        return None
+
     def _publish_file_stages(rel_list, cache_state_for,
-                             failed_rels=frozenset()):
+                             failed_rels=frozenset(),
+                             syntax_failed=None):
         """Per-file lexical/AST/semantic completions (3D backend).
 
         ``cache_state_for`` is a cache state string or a rel -> state
         callable. Files in ``failed_rels`` (unreadable) get a
         file_stage_failed for the AST stage and no later stage events.
-        The lexical event carries a note: there is no separate lexical
-        stage — the work happens inside parsing (see progress.py).
+        Files in ``syntax_failed`` (rel -> real parse error, i.e. the
+        files carrying a SYNTAX finding) get the same treatment: the
+        AST stage is failed with the real error and line number, and
+        no later stage events — a file that does not parse has no AST
+        to run the semantic stage on. The lexical event carries a
+        note: there is no separate lexical stage — the work happens
+        inside parsing (see progress.py).
         """
+        syntax_failed = syntax_failed or {}
         for rel in rel_list:
             lang = _language_for_cache(rel)
             if rel in failed_rels:
@@ -682,6 +703,12 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
                     "file_id": rel, "file_path": rel, "language": lang,
                     "stage": "ast", "status": "failed",
                     "metadata": {"error": "unreadable file"}})
+                continue
+            if rel in syntax_failed:
+                _emit_event(on_event, "file_stage_failed", {
+                    "file_id": rel, "file_path": rel, "language": lang,
+                    "stage": "ast", "status": "failed",
+                    "metadata": {"error": syntax_failed[rel]}})
                 continue
             state = (cache_state_for(rel) if callable(cache_state_for)
                      else cache_state_for)
@@ -884,9 +911,21 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
                         # so every file's per-file stages complete as
                         # reused — the events still describe what
                         # happened (a reuse, not a re-analysis).
+                        # Except files that carry a SYNTAX finding in
+                        # the reused scan: they still do not parse, so
+                        # their AST stage reports failed with the real
+                        # error, exactly as on a fresh scan.
                         _publish_file_stages(
                             [Path(f).as_posix() for f in files],
-                            FILE_STATE_REUSED)
+                            FILE_STATE_REUSED,
+                            syntax_failed={
+                                rel: msg[len(prefix):]
+                                for rel, msg in conn.execute(
+                                    "SELECT file, message FROM findings"
+                                    " WHERE scan_id = ? AND rule_id ="
+                                    " 'SYNTAX'", (reused_scan_id,)).fetchall()
+                                for prefix in [f"Syntax error in {rel}: "]
+                                if msg.startswith(prefix)})
                         cache_summary.update({
                             "hits": len(files), "misses": 0,
                             "hit_rate": 1.0, "analyzed": 0,
@@ -1166,11 +1205,23 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
                 # 3D backend: per-file stage completions, with the
                 # cache state each file actually had; unreadable files
                 # fail the AST stage and get no later stage events.
+                # Files carrying a SYNTAX finding fail the AST stage
+                # the same way, with the real parse error and line
+                # number — a file that does not parse has no AST.
+                # (Derived from the findings themselves, so reused
+                # files with a cached SYNTAX finding report failed
+                # too, and a Tree-sitter tooling gap — which emits no
+                # SYNTAX finding — is never marked failed.)
                 _publish_file_stages(
                     rel_files, lambda rel: file_states.get(rel),
                     failed_rels={
                         rel for rel in rel_files
-                        if file_states.get(rel) == FILE_STATE_FAILED})
+                        if file_states.get(rel) == FILE_STATE_FAILED},
+                    syntax_failed={
+                        rel: err for rel in rel_files
+                        for err in [_syntax_error_for(
+                            rel, per_file_by_rel.get(rel, []))]
+                        if err is not None})
                 # The parse trees have served their purpose: drop
                 # them now, so the scan does not carry 10k ASTs in
                 # memory while the tools finish (the compact symbol

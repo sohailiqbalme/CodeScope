@@ -7,6 +7,7 @@ fresh CODESCOPE_DATA_DIR per test, real sample scans).
 """
 
 import time
+import zipfile
 
 import pytest
 from fastapi.testclient import TestClient
@@ -571,6 +572,149 @@ def test_state_snapshot_after_scan(client):
     assert status["files_scanned"] == 7
     assert status["progress"]["overall_percent"] == 100.0
     assert status["events_last_id"] > 0
+
+
+def _t3_zip(tmp_path):
+    """Two Python files: one healthy, one with a real syntax error."""
+    zip_path = tmp_path / "t3.zip"
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("good.py", 'def greet(name):\n    return f"hello {name}"\n')
+        zf.writestr(
+            "bad.py",
+            'def greet(name):\n    return f"hello {name}"\n\n\ndef broken(:\n    pass\n',
+        )
+    return zip_path
+
+
+def _start_zip_scan(client, zip_path):
+    with open(zip_path, "rb") as fh:
+        resp = client.post(
+            "/api/scans",
+            files={"file": ("t3.zip", fh.read(), "application/zip")},
+        )
+    assert resp.status_code == 202, resp.text
+    return resp.json()["job_id"]
+
+
+def _assert_t3_state(client, job_id):
+    """The T3 contract: bad file's AST stage failed with the real
+    error, healthy files completed, SYNTAX finding present."""
+    state = client.get(f"/api/scans/{job_id}/state")
+    assert state.status_code == 200, state.text
+    body = state.json()
+    assert body["status"] == "done"
+    files = {f["file_id"]: f for f in body["files"]}
+    bad = files["bad.py"]
+    assert bad["status"] == "failed", bad
+    assert bad["stage_status"].get("ast") == "failed", bad
+    assert "SyntaxError at line" in (bad["error"] or ""), bad
+    assert "semantic" not in bad["stage_status"], bad
+    good = files["good.py"]
+    assert good["status"] == "completed", good
+    assert good["stage_status"]["ast"] == "completed", good
+    findings = client.get(f"/api/scans/{job_id}/findings").json()["findings"]
+    syntax = [f for f in findings
+              if f["rule_id"] == "SYNTAX" and f["file"] == "bad.py"]
+    assert len(syntax) == 1, findings
+    assert syntax[0]["severity"] == "Critical"
+    assert "SyntaxError at line" in syntax[0]["message"]
+
+
+def test_syntax_error_file_fails_ast_stage(client, tmp_path):
+    """T3: a syntax-error file's AST stage is failed, not completed.
+
+    The bad file keeps its Critical SYNTAX finding with the real
+    error and line, the healthy file completes, and the scan
+    completes — the failed stage is not overwritten to completed
+    at scan end.
+    """
+    job_id = _start_zip_scan(client, _t3_zip(tmp_path))
+    body = _wait_terminal(client, job_id)
+    assert body["status"] == "done", body
+    _assert_t3_state(client, job_id)
+
+
+def test_syntax_error_file_still_fails_on_warm_rescan(client, tmp_path):
+    """T3 on the warm path: re-scanning the unchanged project reuses
+    the cached results, and the bad file's AST stage still reports
+    failed with the real error instead of completed-as-reused."""
+    zip_path = _t3_zip(tmp_path)
+    job_id = _start_zip_scan(client, zip_path)
+    body = _wait_terminal(client, job_id)
+    assert body["status"] == "done", body
+    job_id2 = _start_zip_scan(client, zip_path)
+    body2 = _wait_terminal(client, job_id2)
+    assert body2["status"] == "done", body2
+    _assert_t3_state(client, job_id2)
+
+
+# Fake example values, only so the redaction test has something to
+# redact — the AWS key is AWS's own documented example key, the
+# token is a made-up ghp_ string, the passwords are invented.
+_FAKE_AWS_KEY = "AKIAIOSFODNN7EXAMPLE"
+_FAKE_GH_TOKEN = "ghp_a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6"
+_FAKE_PASSWORD = "SuperSecret123!"
+_FAKE_SHORT_PASSWORD = "ShortPass99"
+
+
+def _ast_values(tree):
+    """Every Constant value (Python) / leaf text (JS) in a tree."""
+    out = []
+    stack = [tree]
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, dict):
+            continue
+        if "value" in node:
+            out.append(node["value"])
+        if "text" in node:
+            out.append(node["text"])
+        stack.extend(node.get("children") or [])
+    return out
+
+
+def test_ast_endpoint_redacts_secret_values(client, tmp_path):
+    """T4: the AST endpoint never serves a hardcoded secret value.
+
+    A token-shaped key, a GitHub PAT and a short password under a
+    secret-named variable all come back "[REDACTED]" (Python and
+    JS); ordinary strings are untouched.
+    """
+    zip_path = tmp_path / "t4.zip"
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "secrets.py",
+            f'AWS_KEY = "{_FAKE_AWS_KEY}"\n'
+            f'GITHUB_TOKEN = "{_FAKE_GH_TOKEN}"\n'
+            f'DB_PASSWORD = "{_FAKE_PASSWORD}"\n'
+            'GREETING = "hello world"\n'
+            'URL = "https://example.com"\n'
+            "COUNT = 42\n",
+        )
+        zf.writestr(
+            "secrets.js",
+            f'const apiKey = "{_FAKE_GH_TOKEN}";\n'
+            f'const password = "{_FAKE_SHORT_PASSWORD}";\n'
+            'const greeting = "hello world";\n',
+        )
+    job_id = _start_zip_scan(client, zip_path)
+    body = _wait_terminal(client, job_id)
+    assert body["status"] == "done", body
+    for rel in ("secrets.py", "secrets.js"):
+        resp = client.get(f"/api/scans/{job_id}/files/{rel}/ast")
+        assert resp.status_code == 200, resp.text
+        raw = resp.text
+        for secret in (_FAKE_AWS_KEY, _FAKE_GH_TOKEN, _FAKE_PASSWORD,
+                       _FAKE_SHORT_PASSWORD):
+            assert secret not in raw, rel
+        values = _ast_values(resp.json()["tree"])
+        assert "[REDACTED]" in values, (rel, values)
+        assert "hello world" in values, (rel, values)
+    py_values = _ast_values(
+        client.get(f"/api/scans/{job_id}/files/secrets.py/ast")
+        .json()["tree"])
+    assert "https://example.com" in py_values
+    assert 42 in py_values
 
 
 def test_state_snapshot_survives_restart(client, monkeypatch):

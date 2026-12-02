@@ -1548,7 +1548,10 @@ any re-publish).
   (Python `ast` / Tree-sitter); `{node_count, max_depth, truncated,
   has_error, error, tree}`; capped 5,000 nodes / depth 200; 409
   `no_ast` for files with no parser, 200 + `has_error` for syntax
-  errors (JS trees with errors are still returned).
+  errors (JS trees with errors are still returned). String literals
+  that look like secrets are masked to "[REDACTED]" (known secret
+  prefix, long mixed token, or assignment to a secret-named target);
+  ordinary strings pass through.
 - `GET /api/scans/{job_id}/semantic[?file=]` — nodes (module /
   function / class / variable / import) + edges (calls / imports /
   references) from a fresh symbol-table build (cached per job,
@@ -1576,6 +1579,13 @@ any re-publish).
   plants a fake secret in a finding row and asserts it never leaves
   the server. The pre-existing `/apply` preview is unchanged (its
   findings can never be Gitleaks findings — those have no safe fix).
+- Per-file stage status: a file that fails to parse (SYNTAX finding)
+  reports its AST stage as `failed` with the real parse error and
+  line number, and no semantic stage — on fresh scans, incremental
+  re-scans (cached SYNTAX finding) and warm whole-scan reuse alike.
+  Unreadable files behave the same way (error "unreadable file").
+  Healthy files are unaffected. The failed status is never
+  overwritten to `completed` at scan end.
 
 ## 3D frontend — React + Three.js live view (2026-12-02)
 
