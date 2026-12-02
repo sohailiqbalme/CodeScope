@@ -226,6 +226,214 @@ export interface RescanResponse {
   remaining_findings: Finding[];
 }
 
+/* ---------------- 3D live analysis (Worker B) ---------------- */
+
+/** One event from the persistent event log (codescope/events.py).
+ *  `seq` is the per-job monotonic cursor; poll with after=last seq. */
+export interface ScanEvent {
+  event_id: string;
+  job_id: string;
+  scan_id: number | null;
+  seq: number;
+  event_type: string;
+  file_id: string | null;
+  file_path: string | null;
+  language: string | null;
+  stage: string | null;
+  status: string | null;
+  timestamp: string;
+  metadata: Record<string, unknown>;
+}
+
+export interface EventsResponse {
+  job_id: string;
+  scan_id: number | null;
+  status: string;
+  events: ScanEvent[];
+  last_event_id: number;
+  has_more: boolean;
+}
+
+/** One 3D pipeline stage's weighted progress (codescope/progress.py).
+ *  fraction null = running with no real metric (indeterminate). */
+export interface ProgressStage {
+  key: string;
+  label: string;
+  weight: number;
+  status: 'waiting' | 'running' | 'completed' | 'failed';
+  fraction: number | null;
+  duration_seconds: number | null;
+  files_done: number;
+  files_total: number;
+  detail: Record<string, unknown>;
+}
+
+export interface ProgressSnapshot {
+  overall_percent: number;
+  indeterminate: boolean;
+  stages: ProgressStage[];
+  failed_stages: string[];
+  elapsed_seconds: number | null;
+  files_completed: number;
+  files_remaining: number;
+  files_total: number;
+  avg_file_duration_seconds: number | null;
+  eta_seconds: number | null;
+  weights: Record<string, number>;
+}
+
+export type CacheState =
+  | 'freshly_analyzed'
+  | 'reused_from_cache'
+  | 'partially_revalidated'
+  | 'skipped'
+  | 'failed'
+  | string;
+
+export interface LiveFile {
+  file_id: string;
+  file_path: string;
+  language: string | null;
+  size: number | null;
+  cache_state: CacheState | null;
+  status: string;
+  stage_status: Record<string, string>;
+  findings_count: number;
+  duration_seconds: number | null;
+  error: string | null;
+}
+
+export interface ScanState {
+  job_id: string;
+  scan_id: number | null;
+  source: string;
+  source_type: string;
+  mode: ScanMode;
+  status: JobStatus;
+  stage: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  duration_seconds: number | null;
+  elapsed_seconds: number | null;
+  progress: ProgressSnapshot;
+  files: LiveFile[];
+  tools: JobTool[];
+  counts: {
+    total_findings: number;
+    by_severity: Record<string, number>;
+    by_category: Record<string, number>;
+    files_with_findings: number;
+    files_total: number;
+    files_completed: number;
+  };
+  cache: CacheSummary | null;
+  warnings: string[];
+  error: ApiErrorBody | null;
+  fixes: FixRecord[];
+}
+
+export interface AstNode {
+  type: string;
+  line: number | null;
+  col: number | null;
+  end_line: number | null;
+  children?: AstNode[];
+}
+
+export interface AstResponse {
+  job_id: string;
+  file_path: string;
+  language: string | null;
+  has_error: boolean;
+  error: string | null;
+  node_count: number;
+  max_depth: number;
+  truncated: boolean;
+  tree: AstNode | null;
+}
+
+export interface FileDetails extends LiveFile {
+  name: string;
+  history: ScanEvent[];
+  findings_preview: Finding[];
+}
+
+export type SemanticKind = 'module' | 'function' | 'class' | 'variable' | 'import' | string;
+
+export interface SemanticNode {
+  id: string;
+  kind: SemanticKind;
+  name: string;
+  file: string;
+  line: number;
+}
+
+export interface SemanticEdge {
+  kind: 'calls' | 'imports' | 'references' | string;
+  from: string | null;
+  to: string | null;
+  to_name?: string | null;
+  file: string;
+  line: number;
+}
+
+export interface SemanticResponse {
+  job_id: string;
+  scan_id: number | null;
+  file?: string;
+  files?: string[];
+  nodes: SemanticNode[];
+  edges: SemanticEdge[];
+  flags: Record<string, Array<Record<string, unknown>>>;
+  counts: Record<string, number>;
+  truncated: boolean;
+}
+
+export interface FindingsQueryResponse {
+  job_id: string;
+  scan_id: number | null;
+  total: number;
+  limit: number;
+  offset: number;
+  findings: Finding[];
+}
+
+export type FixStatus =
+  | 'pending_approval'
+  | 'approved'
+  | 'applied'
+  | 'verified'
+  | 'resolved'
+  | 'unresolved'
+  | 'failed'
+  | string;
+
+export interface FixRecord {
+  id: number;
+  job_id: string;
+  finding_index: number;
+  finding_key: string;
+  status: FixStatus;
+  preview: string;
+  created_at: string | null;
+  approved_at: string | null;
+  applied_at: string | null;
+  verification_scan_id: number | null;
+  verification_status: string | null;
+  detail: Record<string, unknown>;
+}
+
+export interface FindingsQueryParams {
+  severity?: string;
+  category?: string;
+  tool?: string;
+  language?: string;
+  file?: string;
+  q?: string;
+  limit?: number;
+  offset?: number;
+}
+
 async function parseErrorBody(res: Response): Promise<ApiErrorBody> {
   try {
     const body = await res.json();
@@ -391,6 +599,79 @@ export const api = {
 
   cancel(jobId: string): Promise<{ status: string }> {
     return request(`/api/scans/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' });
+  },
+
+  /* ---- 3D live analysis (Worker B) ---- */
+
+  /** Cursor event stream: poll with after = last_event_id. */
+  getEvents(jobId: string, after = 0, limit = 200): Promise<EventsResponse> {
+    return request(
+      `/api/scans/${encodeURIComponent(jobId)}/events?after=${after}&limit=${limit}`,
+    );
+  },
+
+  /** Full state snapshot (refresh recovery). */
+  getState(jobId: string): Promise<ScanState> {
+    return request(`/api/scans/${encodeURIComponent(jobId)}/state`);
+  },
+
+  getFileAst(jobId: string, filePath: string): Promise<AstResponse> {
+    const encoded = filePath.split('/').map(encodeURIComponent).join('/');
+    return request(`/api/scans/${encodeURIComponent(jobId)}/files/${encoded}/ast`);
+  },
+
+  getFileDetails(jobId: string, filePath: string): Promise<FileDetails> {
+    const encoded = filePath.split('/').map(encodeURIComponent).join('/');
+    return request(`/api/scans/${encodeURIComponent(jobId)}/files/${encoded}`);
+  },
+
+  getSemantic(jobId: string, file?: string): Promise<SemanticResponse> {
+    const q = file ? `?file=${encodeURIComponent(file)}` : '';
+    return request(`/api/scans/${encodeURIComponent(jobId)}/semantic${q}`);
+  },
+
+  async queryFindings(
+    jobId: string,
+    params: FindingsQueryParams = {},
+  ): Promise<FindingsQueryResponse> {
+    const q = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== '') q.set(k, String(v));
+    }
+    const suffix = q.toString();
+    const raw = await request<Record<string, unknown>>(
+      `/api/scans/${encodeURIComponent(jobId)}/findings/query${suffix ? `?${suffix}` : ''}`,
+    );
+    const findings = ((raw.findings as Record<string, unknown>[]) ?? []).map(normalizeFinding);
+    return { ...(raw as unknown as FindingsQueryResponse), findings };
+  },
+
+  listFixes(jobId: string): Promise<{ job_id: string; fixes: FixRecord[] }> {
+    return request(`/api/scans/${encodeURIComponent(jobId)}/fixes`);
+  },
+
+  proposeFix(jobId: string, findingIndex: number): Promise<FixRecord> {
+    return request(`/api/scans/${encodeURIComponent(jobId)}/fixes/${findingIndex}/propose`, {
+      method: 'POST',
+    });
+  },
+
+  approveFix(jobId: string, findingIndex: number): Promise<{ fix: FixRecord }> {
+    return request(`/api/scans/${encodeURIComponent(jobId)}/fixes/${findingIndex}/approve`, {
+      method: 'POST',
+    });
+  },
+
+  applyFixRecord(jobId: string, findingIndex: number): Promise<{ fix: FixRecord }> {
+    return request(`/api/scans/${encodeURIComponent(jobId)}/fixes/${findingIndex}/apply`, {
+      method: 'POST',
+    });
+  },
+
+  verifyFix(jobId: string, findingIndex: number): Promise<{ fix: FixRecord }> {
+    return request(`/api/scans/${encodeURIComponent(jobId)}/fixes/${findingIndex}/verify`, {
+      method: 'POST',
+    });
   },
 };
 
