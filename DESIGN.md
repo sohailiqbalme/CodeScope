@@ -953,14 +953,15 @@ bottleneck.
 
 ## SQLite performance + streaming (speed programme, Phase 10, 2026-12-02)
 
-`codescope/store.py`, schema version 3 (`STORE_SCHEMA_VERSION =
-"3"`; migrations preserve ALL scan history — old databases gain
-the new tables/columns/indexes in `init_db`, never a drop; the
-Phase 4 cache tables keep working). New tables: `tool_file_cache`,
-`tool_result_cache`, `jobs`; new indexes on findings
-(scan+tool, scan+file, scan+severity+category), the tool caches
-and jobs. Per-connection pragmas (`apply_pragmas`, called by
-`init_db`): WAL, `synchronous=NORMAL`,
+`codescope/store.py`, schema version 4 (`STORE_SCHEMA_VERSION =
+"4"` since the 3D backend, 2026-12-02; migrations preserve ALL scan
+history — old databases gain the new tables/columns/indexes in
+`init_db`, never a drop; the Phase 4 cache tables keep working).
+Version 3 added the `tool_file_cache`, `tool_result_cache`, `jobs`
+tables and the findings indexes; version 4 adds the 3D event/state
+tables (see "3D backend" below). The version record in `cache_meta`
+is an UPSERT, not INSERT OR IGNORE — an old database recording '3'
+must move to '4' when it migrates.
 `busy_timeout=30000` (`SQLITE_BUSY_TIMEOUT_MS`, config — raised
 from 5000 on 2026-12-02, see the lock fix below),
 `temp_store=MEMORY`, `cache_size=-65536`, `foreign_keys=ON`.
@@ -1417,6 +1418,164 @@ out is a warning on the results, not a silent gap (Phase 7/13).
   fine — it does not use opentelemetry at runtime), so `pip check`
   reports that one metadata conflict. Do not "fix" it by upgrading:
   that would break semgrep.
+
+## 3D backend — events, weighted progress, deep-inspection API (2026-12-02)
+
+The backend half of the 3D Live Analysis view. The frontend (Worker B)
+is NOT part of this section — no frontend code changed here. `app.py`
+(Streamlit) is untouched. No new dependencies.
+
+### Connection: cursor-based polling, not SSE/WebSocket
+`GET /api/scans/{job_id}/events?after=<seq>` (alias param
+`last_event_id`). The API was already poll-based, the server runs scans
+in a `ThreadPoolExecutor` with no streaming plumbing, and a cursor
+replay gives refresh recovery for free (replay from `after=0`).
+`sse-starlette` is already in requirements.txt but is not used.
+
+### Event system (`codescope/events.py`)
+`EventManager(db_path, job_id)` — thread-safe, buffered (flush at
+≥100 events / 1 s / explicit `flush()`; read paths flush first).
+Event schema: `{scan_id, event_id, event_type, file_id, file_path,
+language, stage, status, timestamp (ISO-8601 UTC), metadata}` plus
+`seq` (per-job monotonic cursor) and `job_id`. Types: `scan_started /
+completed / failed / cancelled`; `stage_started / completed / failed`;
+`file_discovered / queued / file_stage_started / file_stage_completed /
+file_stage_failed`; `tool_started / completed / failed / cached /
+skipped / timeout`; `finding_detected / finding_normalized /
+duplicate_finding_removed`; `fix_approved / fix_applied / fix_failed /
+verification_started / verification_completed`.
+Idempotency: deterministic `event_id`
+(`{job_id}:{scan_id}:{type}:{sha16(type/file/stage/status/metadata)}`)
++ `INSERT OR IGNORE` on the `event_id` PRIMARY KEY. Finding-event
+metadata carries tool/rule/severity/category/line/finding-id only —
+never message/fix, so a secret can never leak through an event.
+Publishing points (as work happens, never synthesised at the end):
+server `_run_scan` (lifecycle + stage transitions from the existing
+progress callback + tool events from the existing `on_tool_event`);
+`scanner.scan(..., on_event=None)` — `file_discovered` per file after
+discovery, per-file lexical/AST/semantic completions (failed AST for
+unreadable files), and `finding_detected` / `duplicate_finding_removed`
+via a new optional `FindingWriter(..., on_finding=None)` hook fired on
+flush with real row ids. The hook fires INSIDE the writer's flush
+transaction (before its commit), so finding events publish buffered
+only (`auto_flush=False`, carried in the hook payload): a finding
+event that flushed there would block on the writer's own database
+lock and the writer could never commit — a self-deadlock that stalled
+verification rescans indefinitely until it was fixed. The buffered
+events flush with the next publish from a safe context or at scan end.
+A warm-reuse scan emits per-file stage completions as reused and
+reports its later stages through the progress callback (they complete
+instantly via cache); it emits NO finding events (the findings are a
+previous scan's rows) — per-file finding counts are reconciled from
+the store after every finished scan.
+Flushing an event also upserts the materialised state it describes
+(`scan_stages` / `scan_files` / `scan_tools`), so the snapshot is a
+plain SQLite read. A file is only "completed" when the whole scan
+finishes (tools run project-wide after the per-file stages).
+
+### Weighted progress (`codescope/progress.py`)
+Seven 3D stages, weights summing to 100 (validated, `ValueError`
+otherwise): Discovery 10, Lexical 10, AST 15, Semantic 20, Security 20,
+Quality 15, Normalization 10. Scanner-stage mapping: Fetching /
+Discovering → Discovery; Parsing → AST; Own rules → Semantic; Dependency
+checks → Security; external tools → Security (semgrep/trivy/gitleaks/osv)
++ Quality (ruff/biome/lizard/jscpd) in parallel; Saving results →
+Normalization; Done → all complete. Security and quality are open at
+the same time during the tools track (the server tracks a set of open
+stages, not one current stage). Lexical has NO real stage (the profiler
+records `lexical_analysis` as `not_used` — `tokenize_python` is never
+called); the Lexical station mirrors the AST stage's status (with a note)
+and earns its weight with AST. Waiting = 0%, Completed = 100%, Failed =
+0% and listed in `failed_stages`. Running = a real fraction only when a
+real metric exists (tool stages: resolved-tools / enabled-tools;
+discovery: files done / total); otherwise `fraction: null` and
+`indeterminate: true`. ETA only when ≥5 files completed with a measured
+average file duration from a completed per-file stage and files remain;
+otherwise `eta_seconds` is null — never faked.
+
+### Worker lifecycle
+Phase 13 unchanged, plus: the EventManager lives on the job dict
+(runtime-only); `_finish_job` flushes events; cancel/timeout/failure
+publish the terminal scan event and mark every OPEN 3D stage failed
+(later stages stay "waiting"); crash recovery marks open stages failed
+with `server_restarted` (best effort, via the existing recovery path).
+Cancel keeps the event log + stage/file state; partial *finding rows*
+are still discarded by `FindingWriter.discard` (pre-existing, pinned by
+`test_writer_discard_deletes_partial_findings`) — the
+`finding_detected` events are the preserved record of completed work.
+
+### SQLite schema v4 (additive; see store.py SCHEMA)
+`scan_events(event_id PK, job_id, scan_id, seq, event_type, file_id,
+file_path, language, stage, status, timestamp, metadata_json)` +
+indexes on (job_id, seq), scan_id, file_id, timestamp;
+`scan_stages(job_id, stage, status, started_at, finished_at,
+duration_seconds, files_done, files_total, detail_json)` PK (job_id,
+stage); `scan_files(job_id, file_id, language, size, cache_state,
+status, stage_status_json, findings_count, duration_seconds, error)`
+PK (job_id, file_id); `scan_tools(job_id, tool, status,
+elapsed_seconds, detail_json)` PK (job_id, tool);
+`fix_records(id PK, job_id, finding_index, finding_key, status,
+preview, created_at, approved_at, applied_at, verification_scan_id,
+verification_status, detail_json)` + index on job_id. Fix statuses:
+pending_approval / approved / applied / verification_running / resolved
+/ unresolved / failed. No AST blobs, no source text in any v4 table.
+Schema-open fast path: `init_db` / `ensure_jobs_table` /
+`ensure_cache_tables` run the full SCHEMA script only on a fresh or
+pre-v4 database; on a current database `_schema_current` (version
+record + v4 tables present) returns after one indexed read, so every
+server request and event flush no longer takes a write lock for DDL.
+The version upsert is last, so a crash mid-migration leaves the old
+version and the full script runs again — never a half-migrated fast
+path. `ensure_cache_tables` has the same treatment for cache.db
+(`_cache_schema_current`: cache version '1' + the five cache tables
++ the migrated scans columns), since `Cache` is constructed on
+every scan and tool run. A failed event flush re-queues its batch
+for the next flush (capped at 5,000 buffered events) instead of
+dropping it — the transaction rolls back as a whole, so the retry
+never double-writes (and `INSERT OR IGNORE` on `event_id` dedups
+any re-publish).
+
+### New API (all additive; existing shapes untouched)
+- `GET /api/scans/{job_id}/events?after=&limit=` — cursor stream
+  `{job_id, scan_id, status, events, last_event_id, has_more}`.
+- `GET /api/scans/{job_id}/state` — refresh-recovery snapshot: job,
+  weighted `progress`, file inventory (per-stage statuses + cache
+  states), tool statuses, counts, fixes. Pre-v4 jobs get synthesised
+  stages (from the job's scanner stage) + a working-copy inventory.
+- `GET /api/scans/{job_id}/files/{file_path}` — file details +
+  processing history (its events) + up to 5 findings (redacted).
+- `GET /api/scans/{job_id}/files/{file_path}/ast` — real AST only
+  (Python `ast` / Tree-sitter); `{node_count, max_depth, truncated,
+  has_error, error, tree}`; capped 5,000 nodes / depth 200; 409
+  `no_ast` for files with no parser, 200 + `has_error` for syntax
+  errors (JS trees with errors are still returned).
+- `GET /api/scans/{job_id}/semantic[?file=]` — nodes (module /
+  function / class / variable / import) + edges (calls / imports /
+  references) from a fresh symbol-table build (cached per job,
+  invalidated on rescan); classes from a light AST pass over Python
+  files (the table records class names only as defined names); flags:
+  undefined (R1/B1), duplicates (R3/B2), wrong arg counts (R2/B3),
+  circular imports (R4), unused functions (R5), unused imports
+  (computed from the table). Capped 20,000 nodes / 50,000 edges.
+- `GET /api/scans/{job_id}/findings/query?severity=&category=&tool=&
+  language=&file=&q=&limit=&offset=` — filtered findings with stable
+  store-order `index`; every message/fix is redaction-scrubbed.
+- Fix workflow (reuses `fixer` + `scanner.rescan`; working copy ONLY):
+  `GET .../fixes`; `POST .../fixes/{i}/propose` (201, Pending Approval
+  + redacted preview); `POST .../fixes/{i}/approve` (safe_fix only,
+  else 409); `POST .../fixes/{i}/apply` (Approved -> Applied/Failed);
+  `POST .../fixes/{i}/verify` (202, rescan in a worker thread,
+  Applied -> Verification Running -> Resolved/Unresolved/Failed).
+- `GET /api/scans/{job_id}` gains additive fields only: `progress`
+  (weighted snapshot) and `events_last_id`.
+- Secrets: the normalizer already strips Gitleaks values at parse
+  time; the new findings-returning endpoints additionally scrub
+  secret-shaped values (`key=value` patterns, `Bearer ...`) from
+  message/fix, and fix previews additionally mask long bare tokens
+  (a hardcoded key in a ruff diff line). Verified by a test that
+  plants a fake secret in a finding row and asserts it never leaves
+  the server. The pre-existing `/apply` preview is unchanged (its
+  findings can never be Gitleaks findings — those have no safe fix).
 
 ## Constants (config.py)
 EXCLUDE_DIRS = {"node_modules", ".git", "venv", ".venv", "__pycache__", "dist", "build", ".idea", ".vscode"}

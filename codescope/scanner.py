@@ -233,6 +233,30 @@ def _language_for_cache(rel: str) -> str | None:
     return SOURCE_EXTENSIONS.get(Path(rel).suffix.lower())
 
 
+def _emit_event(on_event, event_type: str, payload: dict,
+                auto_flush: bool = True) -> None:
+    """Call the scan's event hook (3D backend), never fatally.
+
+    ``on_event(event_type, payload)`` — payload keys: file_id,
+    file_path, language, stage, status, metadata. A failing hook is
+    logged, never allowed to break the scan.
+
+    ``auto_flush=False`` marks the payload (``payload["auto_flush"]
+    = False``, popped by the server before publishing) so the event
+    is buffered only: the finding hook fires inside the
+    FindingWriter's flush transaction, where a database write would
+    block on the writer's own lock (see events.EventManager.publish).
+    """
+    if on_event is None:
+        return
+    if not auto_flush:
+        payload["auto_flush"] = False
+    try:
+        on_event(event_type, payload)
+    except Exception as exc:  # noqa: BLE001 - the scan must not fail here
+        logger.warning("on_event %s failed: %s", event_type, exc)
+
+
 def _fingerprint_files(root: Path, files, profiler=None) -> dict[str, tuple[str, int] | None]:
     """SHA-256 + size for each file (one read each, 1 MiB chunks).
 
@@ -361,7 +385,8 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
          should_cancel=None, profiler=None, use_cache=True,
          project_id=None, previous_scan_id=None,
          on_tool_event=None, tool_handle=None,
-         mode: str = "standard", on_scan_id=None) -> dict:
+         mode: str = "standard", on_scan_id=None,
+         on_event=None) -> dict:
     """Run a full scan and persist it. Returns the summary dict:
 
     {scan_id, source, files_scanned, files_total,
@@ -459,7 +484,19 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
     tool-level result caches bypassed. An unknown mode raises
     ValueError. ``on_scan_id`` (optional) is called with the new
     scan id as soon as the scan row exists, so the server can
-    expose partial results for the running scan. The result
+    expose partial results for the running scan. ``on_event``
+    (optional, 3D backend) is called as
+    ``on_event(event_type, payload)`` as work actually happens — one
+    ``file_discovered`` per file after discovery, per-file
+    ``file_stage_completed`` / ``file_stage_failed`` for the lexical /
+    AST / semantic stages, and (via the FindingWriter hook)
+    ``finding_detected`` / ``duplicate_finding_removed`` as findings
+    are stored. Payload keys: file_id, file_path, language, stage,
+    status, metadata. A failing hook is logged, never fatal; with
+    ``on_event=None`` (the CLI default) the scan behaves exactly as
+    before. Stage lifecycle events (stage_started/completed) are NOT
+    emitted here — the caller derives them from ``progress_callback``,
+    which already reports every stage transition. The result
     carries ``mode``, ``skipped_checks`` ([{check, label, reason}]
     — empty for standard / deep) and ``full_audit`` (False for
     quick) alongside the usual keys.
@@ -628,6 +665,76 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
     def _live_findings() -> int:
         return writer.stored if writer is not None else 0
 
+    def _publish_file_stages(rel_list, cache_state_for,
+                             failed_rels=frozenset()):
+        """Per-file lexical/AST/semantic completions (3D backend).
+
+        ``cache_state_for`` is a cache state string or a rel -> state
+        callable. Files in ``failed_rels`` (unreadable) get a
+        file_stage_failed for the AST stage and no later stage events.
+        The lexical event carries a note: there is no separate lexical
+        stage — the work happens inside parsing (see progress.py).
+        """
+        for rel in rel_list:
+            lang = _language_for_cache(rel)
+            if rel in failed_rels:
+                _emit_event(on_event, "file_stage_failed", {
+                    "file_id": rel, "file_path": rel, "language": lang,
+                    "stage": "ast", "status": "failed",
+                    "metadata": {"error": "unreadable file"}})
+                continue
+            state = (cache_state_for(rel) if callable(cache_state_for)
+                     else cache_state_for)
+            _emit_event(on_event, "file_stage_completed", {
+                "file_id": rel, "file_path": rel, "language": lang,
+                "stage": "lexical", "status": "completed",
+                "metadata": {"cache_state": state,
+                             "note": "lexical subsumed by parsing"}})
+            _emit_event(on_event, "file_stage_completed", {
+                "file_id": rel, "file_path": rel, "language": lang,
+                "stage": "ast", "status": "completed",
+                "metadata": {"cache_state": state}})
+            _emit_event(on_event, "file_stage_completed", {
+                "file_id": rel, "file_path": rel, "language": lang,
+                "stage": "semantic", "status": "completed",
+                "metadata": {"cache_state": state}})
+
+    def _on_finding(kind: str, payload, row_id) -> None:
+        """FindingWriter hook -> finding events (3D backend).
+
+        Metadata carries tool / rule / severity / category / line /
+        finding id only — never the message or fix, so a secret value
+        can never leak through an event even if a message contained
+        one.
+
+        Buffered only (``auto_flush=False``): this hook fires INSIDE
+        the writer's flush transaction, before its commit — a
+        database write here would block on the writer's own lock
+        and the writer could never commit (a self-deadlock that
+        stalled verification rescans). The events flush with the
+        next publish from a safe context, or at scan end.
+        """
+        if kind == "detected":
+            f = payload
+            _emit_event(on_event, "finding_detected", {
+                "file_id": f.file, "file_path": f.file,
+                "language": _language_for_cache(f.file),
+                "stage": None, "status": "detected",
+                "metadata": {"tool": f.tool, "rule_id": f.rule_id,
+                             "severity": f.severity,
+                             "category": f.category, "line": int(f.line),
+                             "finding_id": row_id}}, auto_flush=False)
+        elif kind == "duplicate_removed":
+            _emit_event(on_event, "duplicate_finding_removed", {
+                "file_id": payload["file"], "file_path": payload["file"],
+                "language": _language_for_cache(payload["file"]),
+                "stage": None, "status": "removed",
+                "metadata": {"rule_id": payload["rule_id"],
+                             "line": payload["line"],
+                             "replaced_tool": payload["replaced_tool"],
+                             "winning_tool": payload["winning_tool"],
+                             "finding_id": row_id}}, auto_flush=False)
+
     try:
         _report(progress_callback, should_cancel,
                 "Fetching project", 0, 0, 0)
@@ -704,6 +811,20 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
                         status="ok",
                         note="folded into the single-pass discovery stage")
         store.set_files_scanned(conn, scan_id, len(files), files_total)
+        # 3D backend: one file_discovered event per file, as the
+        # discovery actually happens — the 3D inventory is built from
+        # these, not from a post-hoc list.
+        for rel_path in files:
+            rel_posix = Path(rel_path).as_posix()
+            try:
+                size = (root / rel_posix).stat().st_size
+            except OSError:
+                size = None
+            _emit_event(on_event, "file_discovered", {
+                "file_id": rel_posix, "file_path": rel_posix,
+                "language": _language_for_cache(rel_posix),
+                "stage": "discovery", "status": "completed",
+                "metadata": {"size": size}})
 
         # ---- Cache: project identity + whole-project fingerprint ----
         # The fingerprint covers EVERY file in the working copy (not
@@ -759,6 +880,13 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
                             Path(f).as_posix(): FILE_STATE_REUSED
                             for f in files
                         }
+                        # 3D backend: the warm scan reuses everything,
+                        # so every file's per-file stages complete as
+                        # reused — the events still describe what
+                        # happened (a reuse, not a re-analysis).
+                        _publish_file_stages(
+                            [Path(f).as_posix() for f in files],
+                            FILE_STATE_REUSED)
                         cache_summary.update({
                             "hits": len(files), "misses": 0,
                             "hit_rate": 1.0, "analyzed": 0,
@@ -778,6 +906,27 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
                             "SELECT COUNT(DISTINCT file) FROM findings"
                             " WHERE scan_id = ?", (reused_scan_id,),
                         ).fetchone()[0]
+                        # 3D backend: a warm scan reuses everything, so
+                        # the later stages complete instantly via the
+                        # cache — report them (no cancel check: the
+                        # scan is already done) so the caller's stage
+                        # machine sees the full sequence and no stage
+                        # is left "running" forever.
+                        _report(progress_callback, None,
+                                "Parsing code", 2, len(files), total_reused)
+                        _report(progress_callback, None,
+                                "Running own rules", 3, len(files),
+                                total_reused)
+                        _report(progress_callback, None,
+                                "Checking dependencies", 4, len(files),
+                                total_reused)
+                        _report(progress_callback, None,
+                                "Running external tools", 5, len(files),
+                                total_reused)
+                        _report(progress_callback, None,
+                                "Saving results", 6, len(files), total_reused)
+                        _report(progress_callback, None,
+                                "Done", 7, len(files), total_reused)
                         stored = store.StoredFindings(
                             db_path, scan_id, total=total_reused,
                             reused_from=reused_scan_id)
@@ -813,7 +962,8 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
         # serialise on the one shared connection instead of racing it.
         writer = store.FindingWriter(
             conn, scan_id,
-            lock=(cache_obj._lock if cache_obj is not None else None))
+            lock=(cache_obj._lock if cache_obj is not None else None),
+            on_finding=_on_finding)
 
         # ---- Track B launch (Phase 9) ----
         # The external tools start NOW, in parallel with Track A
@@ -1013,6 +1163,14 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
                             if entry is not None)
                 cache_summary["analyzed"] = len(changed)
                 cache_summary["reused"] = len(reused_entries)
+                # 3D backend: per-file stage completions, with the
+                # cache state each file actually had; unreadable files
+                # fail the AST stage and get no later stage events.
+                _publish_file_stages(
+                    rel_files, lambda rel: file_states.get(rel),
+                    failed_rels={
+                        rel for rel in rel_files
+                        if file_states.get(rel) == FILE_STATE_FAILED})
                 # The parse trees have served their purpose: drop
                 # them now, so the scan does not carry 10k ASTs in
                 # memory while the tools finish (the compact symbol
@@ -1209,7 +1367,8 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
 def rescan(db_path, previous_scan_id: int, work_dir,
            use_cache: bool = True, progress_callback=None,
            should_cancel=None, profiler=None,
-           mode: str | None = None) -> dict:
+           mode: str | None = None, on_event=None,
+           on_scan_id=None) -> dict:
     """Incrementally re-scan a working copy and diff against a previous scan.
 
     This is the Phase 11 verification path behind ``codescope rescan``
@@ -1227,7 +1386,9 @@ def rescan(db_path, previous_scan_id: int, work_dir,
 
     ``mode`` (Phase 12) defaults to the previous scan's mode, so a
     re-scan re-checks with the same coverage the first scan had; an
-    explicit mode re-scans in that mode instead. Returns the
+    explicit mode re-scans in that mode instead. ``on_event`` (3D
+    backend) is forwarded to :func:`scan`, so a verification rescan
+    publishes its own events under the same job. Returns the
     :func:`scan` result dict plus ``comparison``, ``resolved`` and
     ``remaining``. ``use_cache=False`` forces a full re-analysis
     (the fallback when incremental validation is not sound, or when
@@ -1269,7 +1430,8 @@ def rescan(db_path, previous_scan_id: int, work_dir,
                   progress_callback=progress_callback,
                   should_cancel=should_cancel, profiler=profiler,
                   use_cache=use_cache, project_id=inherited_project_id,
-                  previous_scan_id=previous_scan_id, mode=mode)
+                  previous_scan_id=previous_scan_id, mode=mode,
+                  on_event=on_event, on_scan_id=on_scan_id)
     comparison = fixer.rescan_compare(
         db_path, previous_scan_id, result["scan_id"])
     result["comparison"] = comparison

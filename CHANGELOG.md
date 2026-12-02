@@ -3,6 +3,113 @@
 History of the build, the test rounds, and the fixes. The README describes
 the project as it is now; this file records how it got there.
 
+## 2026-12-02 — 3D backend: events + lifecycle + weighted progress + API (Worker A)
+
+Backend half of the 3D Live Analysis view (Worker B builds the
+React/Three.js frontend on top of this API). Local work only, no push.
+Full suite green (270 existing + 18 new in `tests/test_3d_backend.py`).
+`app.py` untouched, no frontend changes, no new dependencies, profiler
+JSON schema untouched, all existing endpoint shapes unchanged (the status
+endpoint gains two additive fields: `progress`, `events_last_id`).
+
+- **Event system** (`codescope/events.py`, new): `EventManager` — thread-safe,
+  buffered, persistent event log in SQLite (`scan_events`, keyed by
+  `job_id` + `scan_id`, cursor `seq`). Schema
+  `{scan_id, event_id, event_type, file_id, file_path, language, stage,
+  status, timestamp, metadata}`; deterministic `event_id` + `INSERT OR
+  IGNORE` = idempotent re-publish. Events are published as work actually
+  happens: scan lifecycle + stage transitions from the server's progress
+  callback, tool events from `on_tool_event`, per-file discoveries and
+  lexical/AST/semantic completions from a new optional
+  `scanner.scan(..., on_event=None)` hook, and `finding_detected` /
+  `duplicate_finding_removed` from a new optional `FindingWriter(...,
+  on_finding=None)` hook fired on flush with real row ids. Finding-event
+  metadata never carries message/fix. Flushing an event also upserts the
+  materialised `scan_stages` / `scan_files` / `scan_tools` rows.
+- **Connection choice: cursor-based polling, not SSE/WebSocket** — the API
+  was already poll-based, the server has no streaming plumbing, and a
+  cursor replay (`GET .../events?after=0`) gives refresh recovery for
+  free. Documented in DESIGN.md.
+- **Schema fast path** (`codescope/store.py`): `init_db` /
+  `ensure_jobs_table` / `ensure_cache_tables` used to run the full
+  SCHEMA script + migrations on *every* database open — every server
+  request, every event flush — taking a write lock each time and
+  starving the scan writer under polling load. They now check
+  `_schema_current` / `_cache_schema_current` first (version record +
+  tables present) and return after cheap reads; the full script runs
+  only on a fresh or pre-v4 database. A v3 database still migrates
+  to v4 with all history preserved (covered by the migration test).
+- **Self-deadlock fix in the finding hook** (found by the
+  fix-workflow test, diagnosed with a faulthandler thread dump):
+  the `FindingWriter.on_finding` hook fires *inside* the writer's
+  flush transaction, before its commit — and the hook published a
+  finding event whose flush needed the same database's write lock,
+  so each finding blocked up to the 30 s busy timeout and the
+  writer could never commit; verification rescans stalled forever
+  (`verification_running` past 180 s). Finding events now publish
+  buffered-only (`auto_flush=False`, carried through the scanner
+  hook payload) and flush with the next publish from a safe context
+  or at scan end; event connections also use a short 5 s busy
+  timeout so a flush fails fast and retries instead of stalling.
+  The fix-workflow test went from failing at 180 s+ to passing in
+  ~20 s.
+- **Event flush retries instead of dropping** (`codescope/events.py`):
+  a flush that fails (e.g. transient "database is locked") re-queues
+  its batch for the next flush (capped at 5,000 buffered events) —
+  the rollback undoes the whole batch, so nothing is double-written
+  and the refresh-recovery log gets no holes. Covered by a unit test
+  that fails the first insert and checks both events land on retry.
+- **Status endpoint gains `scan_id`** (additive, `None` while
+  queued): the findings query and event stream correlate with the
+  stored scan without a second lookup. The `test_server.py` module
+  fixture's exact-shape assertion now includes the three additive
+  3D keys (`progress`, `events_last_id`, `scan_id`).
+- **Weighted progress** (`codescope/progress.py`, new): Discovery 10,
+  Lexical 10, AST 15, Semantic 20, Security 20, Quality 15,
+  Normalization 10 (configurable, must sum to 100). Security and quality
+  run in parallel during the tools track (the server tracks a set of open
+  stages). Lexical has no real stage in the pipeline — it mirrors the AST
+  stage with a note. Running = a real fraction only when a real metric
+  exists, else `indeterminate: true`; failed stages contribute 0 and are
+  listed; ETA only with ≥5 completed files and a measured average file
+  duration, else null. Two bugs found by the tests and fixed in this
+  round: no scanner stage ever opened the quality stage (progress stuck
+  at 85% on a finished scan), and warm-reuse scans never reported their
+  later stages (the scanner now reports the reused stages through the
+  progress callback).
+- **SQLite schema v3 → v4** (`codescope/store.py`): new tables
+  `scan_events`, `scan_stages`, `scan_files`, `scan_tools`,
+  `fix_records` (+ indexes on scan_id, event_id/file_id, timestamp,
+  finding/job lookups); migration preserves ALL history (version record
+  is now an UPSERT, so a v3 database moves to '4' in place); crash
+  recovery marks open stages failed with `server_restarted`.
+- **New API** (all additive): `GET .../events` (cursor stream),
+  `GET .../state` (refresh-recovery snapshot: job + weighted progress +
+  file inventory with per-stage statuses and cache states + tool
+  statuses + counts + fixes; synthesised for pre-v4 jobs),
+  `GET .../files/{path}` (details + processing history),
+  `GET .../files/{path}/ast` (real Python `ast` / Tree-sitter, capped
+  5,000 nodes / depth 200), `GET .../semantic[?file=]` (nodes/edges/flags
+  from a fresh symbol-table build; classes from a light AST pass),
+  `GET .../findings/query` (severity/category/tool/language/file/q
+  filters, redacted), and the fix workflow `GET .../fixes`,
+  `POST .../fixes/{i}/propose|approve|apply|verify` (Pending Approval →
+  Approved → Applied → Verification Running → Resolved/Unresolved/Failed,
+  reusing `fixer` + `scanner.rescan` on the working copy only).
+- **Secrets**: Gitleaks values are already stripped by the normalizer;
+  the new endpoints additionally scrub secret-shaped values from
+  message/fix and mask long bare tokens in fix previews. A test plants a
+  fake secret in a finding row and proves it never leaves the server.
+- **Known limits (honest)**: cancel still discards partial *finding rows*
+  by pre-existing tested design (`FindingWriter.discard`) — the event log
+  (incl. `finding_detected` summaries) and stage/file state are what is
+  preserved. Warm-reuse scans emit no finding events (counts are
+  reconciled from the store). The AST endpoint re-parses on demand; the
+  semantic graph rebuilds the table per job (cached in memory only).
+  Worker B still needs: the React/Three.js scene, navigation, activity
+  feed, AST Explorer / Semantic Network / findings views, and the
+  fix-and-verify UI on top of these endpoints.
+
 ## 2026-12-02 — Speed programme Phases 16 + 17 (benchmarks, accuracy, final report)
 
 The last performance worker: repeatable multi-size fixtures, a

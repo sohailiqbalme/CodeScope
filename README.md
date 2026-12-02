@@ -210,6 +210,17 @@ The same API the web app uses is open under `/api`:
 | `POST /api/scans/{job_id}/apply` | Apply one safe fix (`{"finding": N}`) |
 | `POST /api/scans/{job_id}/rescan` | Re-scan the working copy and compare |
 | `POST /api/scans/{job_id}/cancel` | Cancel a running scan |
+| `GET /api/scans/{job_id}/events?after=&limit=` | 3D event stream (cursor polling by `last_event_id`; replay with `after=0`) |
+| `GET /api/scans/{job_id}/state` | 3D refresh-recovery snapshot: weighted progress, file inventory, tools, counts |
+| `GET /api/scans/{job_id}/files/{path}` | One file's details + processing history |
+| `GET /api/scans/{job_id}/files/{path}/ast` | The file's real AST (Python `ast` / Tree-sitter) |
+| `GET /api/scans/{job_id}/semantic[?file=]` | Semantic network: nodes, edges, flags (undefined / duplicates / wrong arg counts / circular imports / unused) |
+| `GET /api/scans/{job_id}/findings/query?...` | Filtered findings (`severity`, `category`, `tool`, `language`, `file`, `q`); secret values redacted |
+| `GET /api/scans/{job_id}/fixes` | Fix records for a job |
+| `POST /api/scans/{job_id}/fixes/{i}/propose` | Propose a fix (Pending Approval + preview) |
+| `POST /api/scans/{job_id}/fixes/{i}/approve` | Approve a proposed safe fix |
+| `POST /api/scans/{job_id}/fixes/{i}/apply` | Apply an approved fix to the working copy only |
+| `POST /api/scans/{job_id}/fixes/{i}/verify` | Verification rescan as a second pass (202; Resolved / Unresolved / Failed) |
 
 Every error answers `{"error", "detail", "what_to_do"}` in plain words.
 Scans and scan jobs are stored in SQLite under `.codescope-server/`

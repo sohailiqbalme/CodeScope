@@ -205,6 +205,9 @@ def done_job(tmp_path_factory):
                 "warnings", "error", "cache",
                 # Phase 12: the scan mode + the checks it skips.
                 "mode", "skipped_checks",
+                # 3D backend (additive): the weighted progress, the
+                # latest event cursor, and the SQLite scan id.
+                "progress", "events_last_id", "scan_id",
             }, body
             # Phase 4: the job status carries the cache summary (hit
             # rate, analyzed vs reused) — None until the scan finishes.

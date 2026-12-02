@@ -17,6 +17,7 @@ All queries are parameterised. Timestamps are ISO-8601 UTC.
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 import time
@@ -26,6 +27,8 @@ from pathlib import Path
 
 from .config import SQLITE_BUSY_TIMEOUT_MS
 from .models import Finding, tool_priority
+
+logger = logging.getLogger(__name__)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS scans (
@@ -172,13 +175,98 @@ CREATE TABLE IF NOT EXISTS jobs (
     skipped_checks_json TEXT NOT NULL DEFAULT '[]'
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
+-- Schema v4 (3D backend, 2026-12-02): the event log + derived
+-- per-scan state the 3D view rebuilds from after a browser refresh.
+-- Events are the source of truth; scan_stages / scan_files /
+-- scan_tools are materialised views over them (upserted as events
+-- arrive) so the snapshot endpoint is a plain SQLite read. No AST
+-- blobs and no source text are stored here — ASTs are re-parsed on
+-- demand from the working copy, symbols come from the file cache /
+-- a fresh symbol-table build.
+CREATE TABLE IF NOT EXISTS scan_events (
+    event_id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL,
+    scan_id INTEGER,
+    seq INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    file_id TEXT,
+    file_path TEXT,
+    language TEXT,
+    stage TEXT,
+    status TEXT,
+    timestamp TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_scan_events_job_seq
+    ON scan_events(job_id, seq);
+CREATE INDEX IF NOT EXISTS idx_scan_events_scan
+    ON scan_events(scan_id);
+CREATE INDEX IF NOT EXISTS idx_scan_events_file
+    ON scan_events(job_id, file_id);
+CREATE INDEX IF NOT EXISTS idx_scan_events_time
+    ON scan_events(timestamp);
+CREATE TABLE IF NOT EXISTS scan_stages (
+    job_id TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'waiting',
+    started_at TEXT,
+    finished_at TEXT,
+    duration_seconds REAL,
+    files_done INTEGER NOT NULL DEFAULT 0,
+    files_total INTEGER NOT NULL DEFAULT 0,
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    PRIMARY KEY (job_id, stage)
+);
+CREATE TABLE IF NOT EXISTS scan_files (
+    job_id TEXT NOT NULL,
+    file_id TEXT NOT NULL,
+    language TEXT,
+    size INTEGER,
+    cache_state TEXT,
+    status TEXT NOT NULL DEFAULT 'queued',
+    stage_status_json TEXT NOT NULL DEFAULT '{}',
+    findings_count INTEGER NOT NULL DEFAULT 0,
+    duration_seconds REAL,
+    error TEXT,
+    PRIMARY KEY (job_id, file_id)
+);
+CREATE INDEX IF NOT EXISTS idx_scan_files_job ON scan_files(job_id);
+CREATE TABLE IF NOT EXISTS scan_tools (
+    job_id TEXT NOT NULL,
+    tool TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    elapsed_seconds REAL,
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    PRIMARY KEY (job_id, tool)
+);
+-- Fix workflow state (3D backend): one row per approved/applied fix
+-- attempt, keyed by the finding's store-order index in its scan.
+-- Statuses: pending_approval / approved / applied /
+-- verification_running / resolved / unresolved / failed.
+CREATE TABLE IF NOT EXISTS fix_records (
+    id INTEGER PRIMARY KEY,
+    job_id TEXT NOT NULL,
+    finding_index INTEGER NOT NULL,
+    finding_key TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending_approval',
+    preview TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    approved_at TEXT,
+    applied_at TEXT,
+    verification_scan_id INTEGER,
+    verification_status TEXT,
+    detail_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_fix_records_job ON fix_records(job_id);
 """
 
 # Store schema version (Phase 10): 2 = jobs table + tool caches +
 # scans.error + findings indexes. Recorded in cache_meta; the
 # migration functions below check the actual columns/tables, so an
 # old database upgrades in place without losing scan history.
-STORE_SCHEMA_VERSION = "3"
+# 4 (3D backend, 2026-12-02): scan_events / scan_stages / scan_files /
+# scan_tools / fix_records tables (see SCHEMA above).
+STORE_SCHEMA_VERSION = "4"
 
 
 def apply_pragmas(conn: sqlite3.Connection) -> None:
@@ -202,6 +290,38 @@ def apply_pragmas(conn: sqlite3.Connection) -> None:
     # the writer inserts 130k rows. Negative = KiB.
     conn.execute("PRAGMA cache_size = -65536")
     conn.execute("PRAGMA foreign_keys = ON")
+
+
+def _schema_current(conn: sqlite3.Connection) -> bool:
+    """True when this database is already at the current schema.
+
+    init_db / ensure_* run on EVERY database open (each server
+    request, each event flush, each cache creation), and the full
+    SCHEMA script + column migrations take a write lock every
+    time — under polling load that starves the scan writer and
+    makes scans crawl. When the version record says the current
+    version and the v4 tables exist, the schema is complete and
+    the script can be skipped: a cheap indexed read replaces
+    dozens of DDL statements. A crash mid-migration leaves the
+    version at the old value, so the fast path never claims a
+    half-migrated database is done (the version upsert is last).
+    """
+    try:
+        row = conn.execute(
+            "SELECT value FROM cache_meta"
+            " WHERE key = 'store_schema_version'"
+        ).fetchone()
+        if row is None or row[0] != STORE_SCHEMA_VERSION:
+            return False
+        row = conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master"
+            " WHERE type = 'table' AND name IN"
+            " ('scan_events', 'scan_stages', 'scan_files',"
+            "  'scan_tools', 'fix_records', 'jobs')"
+        ).fetchone()
+        return row is not None and row[0] == 6
+    except sqlite3.Error:
+        return False
 
 
 def _ensure_scans_error(conn: sqlite3.Connection) -> None:
@@ -300,8 +420,12 @@ def ensure_jobs_table(conn: sqlite3.Connection) -> None:
     """Create the Phase 13 jobs table (+ the scans.error column).
 
     Safe on any database (CREATE TABLE IF NOT EXISTS / guarded
-    ALTER); never drops data.
+    ALTER); never drops data. Fast path: a database already at
+    the current schema returns after one indexed read (see
+    :func:`_schema_current`).
     """
+    if _schema_current(conn):
+        return
     conn.executescript(SCHEMA)
     _ensure_files_total(conn)
     _ensure_reused_from(conn)
@@ -309,9 +433,12 @@ def ensure_jobs_table(conn: sqlite3.Connection) -> None:
     _ensure_scans_mode(conn)
     _ensure_project_cache_mode(conn)
     _ensure_jobs_mode(conn)
+    # Upsert (not INSERT OR IGNORE): an old database records '3'
+    # and must move to the current version when it migrates to v4.
     conn.execute(
-        "INSERT OR IGNORE INTO cache_meta (key, value)"
-        " VALUES ('store_schema_version', ?)",
+        "INSERT INTO cache_meta (key, value)"
+        " VALUES ('store_schema_version', ?)"
+        " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         (STORE_SCHEMA_VERSION,),
     )
     conn.commit()
@@ -352,6 +479,38 @@ def _ensure_reused_from(conn: sqlite3.Connection) -> None:
         conn.commit()
 
 
+def _cache_schema_current(conn: sqlite3.Connection) -> bool:
+    """True when the cache tables are already at the current schema.
+
+    Same idea as :func:`_schema_current`, for cache.db files (which
+    carry ``cache_schema_version``, not ``store_schema_version``):
+    ``Cache`` is constructed on every scan and tool run, and the
+    full SCHEMA script on each open takes a write lock that starves
+    the tool file-cache stores ("database is locked").
+    """
+    try:
+        row = conn.execute(
+            "SELECT value FROM cache_meta"
+            " WHERE key = 'cache_schema_version'"
+        ).fetchone()
+        if row is None or row[0] != "1":
+            return False
+        row = conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master"
+            " WHERE type = 'table' AND name IN"
+            " ('file_cache', 'project_cache', 'registry_cache',"
+            "  'tool_file_cache', 'tool_result_cache')"
+        ).fetchone()
+        if row is None or row[0] != 5:
+            return False
+        # The slow path also migrates the scans table; an old
+        # cache.db can record version '1' yet predate those columns.
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(scans)")}
+        return {"files_total", "reused_from", "error", "mode"} <= cols
+    except sqlite3.Error:
+        return False
+
+
 def ensure_cache_tables(conn: sqlite3.Connection) -> None:
     """Create the Phase 4 cache tables + schema-version record.
 
@@ -359,7 +518,11 @@ def ensure_cache_tables(conn: sqlite3.Connection) -> None:
     runs the scans-table migrations so a cache opened on an old
     database still works. ``cache_meta`` records the schema version
     (``cache_schema_version`` = 1) so a future phase can migrate.
+    Fast path: a database already at the current schema returns
+    after one indexed read (see :func:`_schema_current`).
     """
+    if _cache_schema_current(conn):
+        return
     conn.executescript(SCHEMA)
     _ensure_files_total(conn)
     _ensure_reused_from(conn)
@@ -405,6 +568,9 @@ def init_db(path) -> sqlite3.Connection:
     # the second track's connection from hitting "database is locked".
     conn = sqlite3.connect(str(path), check_same_thread=False)
     apply_pragmas(conn)
+    if _schema_current(conn):
+        # Already migrated: nothing to do (see _schema_current).
+        return conn
     conn.executescript(SCHEMA)
     # Migration for databases created before files_total existed
     # (fix round 3, 2026-12-01): add the column if it is missing.
@@ -421,9 +587,12 @@ def init_db(path) -> sqlite3.Connection:
         "INSERT OR IGNORE INTO cache_meta (key, value)"
         " VALUES ('cache_schema_version', '1')"
     )
+    # Upsert (not INSERT OR IGNORE): an old database records '3'
+    # and must move to the current version when it migrates to v4.
     conn.execute(
-        "INSERT OR IGNORE INTO cache_meta (key, value)"
-        " VALUES ('store_schema_version', ?)",
+        "INSERT INTO cache_meta (key, value)"
+        " VALUES ('store_schema_version', ?)"
+        " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         (STORE_SCHEMA_VERSION,),
     )
     conn.commit()
@@ -514,7 +683,8 @@ class FindingWriter:
 
     def __init__(self, conn: sqlite3.Connection, scan_id: int,
                  batch_size: int = 500, flush_interval_s: float = 0.25,
-                 lock: threading.RLock | None = None):
+                 lock: threading.RLock | None = None,
+                 on_finding=None):
         self.conn = conn
         self.scan_id = scan_id
         self.batch_size = batch_size
@@ -532,6 +702,18 @@ class FindingWriter:
         self._seen: dict = {}
         self._stored = 0
         self._last_flush = time.monotonic()
+        # *on_finding* (3D backend): optional callback
+        # ``on_finding(kind, payload, row_id)`` fired on flush for
+        # every newly stored finding (kind ``"detected"``, payload
+        # the Finding, row_id its findings-table id) and for every
+        # flushed row a higher-priority duplicate replaces (kind
+        # ``"duplicate_removed"``, payload a small dict with the
+        # dedup key + both tools, row_id the deleted row). The
+        # scanner passes the event publisher here, so findings are
+        # published as they are actually stored — never synthesised
+        # at the end. A failing callback is logged, never fatal.
+        self.on_finding = on_finding
+        self._pending_dup_events: list[dict] = []
 
     @property
     def stored(self) -> int:
@@ -569,6 +751,17 @@ class FindingWriter:
                             self._pending.append(f)
                             self._seen[key] = (
                                 None, f.tool, len(self._pending) - 1)
+                            # A flushed row is being replaced: record
+                            # the removal for the event callback (the
+                            # old finding object is not retained — the
+                            # dedup key + both tools identify it).
+                            self._pending_dup_events.append({
+                                "file": f.file, "line": int(f.line),
+                                "rule_id": f.rule_id,
+                                "replaced_tool": tool,
+                                "winning_tool": f.tool,
+                                "row_id": rowid,
+                            })
                         kept += 1
             self._maybe_flush_locked()
         return kept
@@ -616,6 +809,30 @@ class FindingWriter:
                 self._seen[f.dedup_key()] = (
                     first_id + offset, f.tool, None)
             self._stored += len(self._pending)
+            # 3D backend: publish the newly stored findings (and any
+            # duplicate removals) now that their row ids exist.
+            # The callback runs after the rows are in (but the
+            # commit below is what makes them visible); a failing
+            # callback must never break the scan.
+            if self.on_finding is not None:
+                inserted = list(self._pending)
+                for offset, f in enumerate(inserted):
+                    try:
+                        self.on_finding("detected", f, first_id + offset)
+                    except Exception as exc:  # noqa: BLE001 - never fatal
+                        logger.warning("on_finding callback failed: %s", exc)
+            # Duplicate-removal events are consumed on every flush
+            # whether or not a callback is set, so the list cannot
+            # grow without bound on a scan with no listener.
+            dup_events = list(self._pending_dup_events)
+            self._pending_dup_events = []
+            if self.on_finding is not None:
+                for info in dup_events:
+                    try:
+                        self.on_finding("duplicate_removed", info,
+                                        info["row_id"])
+                    except Exception as exc:  # noqa: BLE001 - never fatal
+                        logger.warning("on_finding callback failed: %s", exc)
             self._pending = []
         self.conn.commit()
         self._last_flush = time.monotonic()
@@ -631,6 +848,7 @@ class FindingWriter:
         with self._lock:
             self._pending = []
             self._pending_deletes = []
+            self._pending_dup_events = []
             self.conn.execute(
                 "DELETE FROM findings WHERE scan_id = ?", (self.scan_id,))
             if error is not None:
@@ -956,6 +1174,20 @@ def recover_crashed_jobs(conn: sqlite3.Connection) -> list[str]:
                 (_now(), "server restarted while the scan was running",
                  scan_id),
             )
+        # 3D backend (v4): any 3D stage left "running" by the crash
+        # is marked failed — a recovered job must never show a stage
+        # as running forever. (No-op on databases without the v4
+        # tables; the table is created by ensure_jobs_table above.)
+        # Best-effort: a failure here must not block crash recovery.
+        try:
+            conn.execute(
+                "UPDATE scan_stages SET status = 'failed',"
+                " finished_at = ? WHERE job_id = ? AND status = 'running'",
+                (_now(), job_id),
+            )
+        except Exception as exc:  # noqa: BLE001 - best-effort recovery
+            logger.debug("could not fail open 3D stages for %s: %s",
+                         job_id, exc)
         recovered.append(job_id)
     if recovered:
         conn.commit()
@@ -1081,6 +1313,366 @@ def list_scans(conn: sqlite3.Connection) -> list[dict]:
     ]
 
 
+# ------------------------------------------------------- 3D backend (v4)
+
+def _decode_json(raw, default):
+    try:
+        value = json.loads(raw or "")
+    except (ValueError, TypeError):
+        return default
+    return value if value is not None else default
+
+
+def _event_to_dict(row) -> dict:
+    (event_id, job_id, scan_id, seq, event_type, file_id, file_path,
+     language, stage, status, timestamp, metadata_json) = row
+    return {
+        "event_id": event_id, "job_id": job_id, "scan_id": scan_id,
+        "seq": seq, "event_type": event_type, "file_id": file_id,
+        "file_path": file_path, "language": language, "stage": stage,
+        "status": status, "timestamp": timestamp,
+        "metadata": _decode_json(metadata_json, {}),
+    }
+
+
+def insert_event(conn: sqlite3.Connection, event: dict) -> bool:
+    """Insert one event; False when the event_id already exists.
+
+    Idempotency is the PRIMARY KEY on event_id + INSERT OR IGNORE:
+    re-publishing the same event (a retry, a replayed callback) never
+    duplicates it. The caller owns the transaction/commit.
+    """
+    cur = conn.execute(
+        "INSERT OR IGNORE INTO scan_events"
+        " (event_id, job_id, scan_id, seq, event_type, file_id,"
+        "  file_path, language, stage, status, timestamp, metadata_json)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            event["event_id"], event["job_id"], event.get("scan_id"),
+            event["seq"], event["event_type"], event.get("file_id"),
+            event.get("file_path"), event.get("language"),
+            event.get("stage"), event.get("status"),
+            event["timestamp"],
+            json.dumps(event.get("metadata") or {}, separators=(",", ":")),
+        ),
+    )
+    return cur.rowcount == 1
+
+
+def max_event_seq(conn: sqlite3.Connection, job_id: str) -> int:
+    """The highest seq stored for a job (0 when it has no events)."""
+    row = conn.execute(
+        "SELECT MAX(seq) FROM scan_events WHERE job_id = ?",
+        (job_id,)).fetchone()
+    return int(row[0] or 0)
+
+
+def list_events(conn: sqlite3.Connection, job_id: str, after_seq: int = 0,
+                limit: int = 200) -> list[dict]:
+    """Events for a job after a cursor seq, in seq order (replay)."""
+    rows = conn.execute(
+        "SELECT event_id, job_id, scan_id, seq, event_type, file_id,"
+        " file_path, language, stage, status, timestamp, metadata_json"
+        " FROM scan_events WHERE job_id = ? AND seq > ?"
+        " ORDER BY seq LIMIT ?",
+        (job_id, after_seq, limit),
+    ).fetchall()
+    return [_event_to_dict(r) for r in rows]
+
+
+def list_file_events(conn: sqlite3.Connection, job_id: str, file_id: str,
+                     limit: int = 50) -> list[dict]:
+    """A file's events, newest first (its processing history)."""
+    rows = conn.execute(
+        "SELECT event_id, job_id, scan_id, seq, event_type, file_id,"
+        " file_path, language, stage, status, timestamp, metadata_json"
+        " FROM scan_events WHERE job_id = ? AND file_id = ?"
+        " ORDER BY seq DESC LIMIT ?",
+        (job_id, file_id, limit),
+    ).fetchall()
+    return [_event_to_dict(r) for r in rows]
+
+
+def upsert_stage(conn: sqlite3.Connection, job_id: str, stage: str,
+                 status: str | None = None, started_at: str | None = None,
+                 finished_at: str | None = None,
+                 duration_seconds: float | None = None,
+                 files_done: int | None = None,
+                 files_total: int | None = None,
+                 detail: dict | None = None) -> None:
+    """Insert or update one (job, stage) row; only given fields change."""
+    row = conn.execute(
+        "SELECT status, started_at, finished_at, duration_seconds,"
+        " files_done, files_total, detail_json FROM scan_stages"
+        " WHERE job_id = ? AND stage = ?",
+        (job_id, stage)).fetchone()
+    if row is None:
+        conn.execute(
+            "INSERT INTO scan_stages (job_id, stage, status, started_at,"
+            " finished_at, duration_seconds, files_done, files_total,"
+            " detail_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (job_id, stage, status or "waiting", started_at, finished_at,
+             duration_seconds, files_done or 0, files_total or 0,
+             json.dumps(detail or {}, separators=(",", ":"))),
+        )
+        return
+    cur_status, cur_started, cur_finished, cur_dur, cur_done, cur_total, \
+        cur_detail = row
+    merged = _decode_json(cur_detail, {})
+    merged.update(detail or {})
+    conn.execute(
+        "UPDATE scan_stages SET status = ?, started_at = ?,"
+        " finished_at = ?, duration_seconds = ?, files_done = ?,"
+        " files_total = ?, detail_json = ? WHERE job_id = ? AND stage = ?",
+        (
+            status if status is not None else cur_status,
+            started_at if started_at is not None else cur_started,
+            finished_at if finished_at is not None else cur_finished,
+            duration_seconds if duration_seconds is not None else cur_dur,
+            files_done if files_done is not None else cur_done,
+            files_total if files_total is not None else cur_total,
+            json.dumps(merged, separators=(",", ":")),
+            job_id, stage,
+        ),
+    )
+
+
+def get_stages(conn: sqlite3.Connection, job_id: str) -> list[dict]:
+    """All stored stage rows for a job, in insertion order."""
+    rows = conn.execute(
+        "SELECT stage, status, started_at, finished_at,"
+        " duration_seconds, files_done, files_total, detail_json"
+        " FROM scan_stages WHERE job_id = ? ORDER BY rowid",
+        (job_id,)).fetchall()
+    return [
+        {
+            "stage": r[0], "status": r[1], "started_at": r[2],
+            "finished_at": r[3], "duration_seconds": r[4],
+            "files_done": r[5], "files_total": r[6],
+            "detail": _decode_json(r[7], {}),
+        }
+        for r in rows
+    ]
+
+
+def upsert_file(conn: sqlite3.Connection, job_id: str, file_id: str,
+                language: str | None = None, size: int | None = None,
+                cache_state: str | None = None, status: str | None = None,
+                stage_status: dict | None = None,
+                findings_count: int | None = None,
+                duration_seconds: float | None = None,
+                error: str | None = None) -> None:
+    """Insert or update one (job, file) inventory row."""
+    row = conn.execute(
+        "SELECT language, size, cache_state, status, stage_status_json,"
+        " findings_count, duration_seconds, error FROM scan_files"
+        " WHERE job_id = ? AND file_id = ?",
+        (job_id, file_id)).fetchone()
+    if row is None:
+        conn.execute(
+            "INSERT INTO scan_files (job_id, file_id, language, size,"
+            " cache_state, status, stage_status_json, findings_count,"
+            " duration_seconds, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (job_id, file_id, language, size, cache_state,
+             status or "queued",
+             json.dumps(stage_status or {}, separators=(",", ":")),
+             findings_count or 0, duration_seconds, error),
+        )
+        return
+    cur_lang, cur_size, cur_cache, cur_status, cur_stages, cur_count, \
+        cur_dur, cur_err = row
+    merged = _decode_json(cur_stages, {})
+    merged.update(stage_status or {})
+    conn.execute(
+        "UPDATE scan_files SET language = ?, size = ?, cache_state = ?,"
+        " status = ?, stage_status_json = ?, findings_count = ?,"
+        " duration_seconds = ?, error = ? WHERE job_id = ? AND file_id = ?",
+        (
+            language if language is not None else cur_lang,
+            size if size is not None else cur_size,
+            cache_state if cache_state is not None else cur_cache,
+            status if status is not None else cur_status,
+            json.dumps(merged, separators=(",", ":")),
+            findings_count if findings_count is not None else cur_count,
+            duration_seconds if duration_seconds is not None else cur_dur,
+            error if error is not None else cur_err,
+            job_id, file_id,
+        ),
+    )
+
+
+def get_files(conn: sqlite3.Connection, job_id: str) -> list[dict]:
+    """The file inventory for a job, in discovery order."""
+    rows = conn.execute(
+        "SELECT file_id, language, size, cache_state, status,"
+        " stage_status_json, findings_count, duration_seconds, error"
+        " FROM scan_files WHERE job_id = ? ORDER BY rowid",
+        (job_id,)).fetchall()
+    return [
+        {
+            "file_id": r[0], "file_path": r[0], "language": r[1],
+            "size": r[2], "cache_state": r[3], "status": r[4],
+            "stage_status": _decode_json(r[5], {}),
+            "findings_count": r[6], "duration_seconds": r[7],
+            "error": r[8],
+        }
+        for r in rows
+    ]
+
+
+def get_file(conn: sqlite3.Connection, job_id: str,
+             file_id: str) -> dict | None:
+    """One file inventory row, or None."""
+    rows = get_files(conn, job_id)
+    for row in rows:
+        if row["file_id"] == file_id:
+            return row
+    return None
+
+
+def upsert_tool(conn: sqlite3.Connection, job_id: str, tool: str,
+                status: str | None = None,
+                elapsed_seconds: float | None = None,
+                detail: dict | None = None) -> None:
+    """Insert or update one (job, tool) status row."""
+    row = conn.execute(
+        "SELECT status, elapsed_seconds, detail_json FROM scan_tools"
+        " WHERE job_id = ? AND tool = ?",
+        (job_id, tool)).fetchone()
+    if row is None:
+        conn.execute(
+            "INSERT INTO scan_tools (job_id, tool, status,"
+            " elapsed_seconds, detail_json) VALUES (?, ?, ?, ?, ?)",
+            (job_id, tool, status or "pending", elapsed_seconds,
+             json.dumps(detail or {}, separators=(",", ":"))),
+        )
+        return
+    cur_status, cur_elapsed, cur_detail = row
+    merged = _decode_json(cur_detail, {})
+    merged.update(detail or {})
+    conn.execute(
+        "UPDATE scan_tools SET status = ?, elapsed_seconds = ?,"
+        " detail_json = ? WHERE job_id = ? AND tool = ?",
+        (
+            status if status is not None else cur_status,
+            elapsed_seconds if elapsed_seconds is not None else cur_elapsed,
+            json.dumps(merged, separators=(",", ":")),
+            job_id, tool,
+        ),
+    )
+
+
+def get_tools(conn: sqlite3.Connection, job_id: str) -> list[dict]:
+    """All stored tool rows for a job."""
+    rows = conn.execute(
+        "SELECT tool, status, elapsed_seconds, detail_json"
+        " FROM scan_tools WHERE job_id = ? ORDER BY rowid",
+        (job_id,)).fetchall()
+    return [
+        {
+            "tool": r[0], "status": r[1], "elapsed_seconds": r[2],
+            "detail": _decode_json(r[3], {}),
+        }
+        for r in rows
+    ]
+
+
+def create_fix_record(conn: sqlite3.Connection, job_id: str,
+                      finding_index: int, finding_key: str,
+                      preview: str = "") -> dict:
+    """Insert a fix record in pending_approval; return it as a dict."""
+    cur = conn.execute(
+        "INSERT INTO fix_records (job_id, finding_index, finding_key,"
+        " status, preview, created_at) VALUES (?, ?, ?,"
+        " 'pending_approval', ?, ?)",
+        (job_id, finding_index, finding_key, preview, _now()),
+    )
+    conn.commit()
+    return get_fix_record(conn, int(cur.lastrowid))
+
+
+def get_fix_record(conn: sqlite3.Connection, record_id: int) -> dict | None:
+    """One fix record by id, or None."""
+    row = conn.execute(
+        "SELECT id, job_id, finding_index, finding_key, status, preview,"
+        " created_at, approved_at, applied_at, verification_scan_id,"
+        " verification_status, detail_json FROM fix_records WHERE id = ?",
+        (record_id,)).fetchone()
+    return _fix_to_dict(row) if row is not None else None
+
+
+def get_fix_for_finding(conn: sqlite3.Connection, job_id: str,
+                        finding_index: int) -> dict | None:
+    """The newest fix record for one (job, finding), or None."""
+    row = conn.execute(
+        "SELECT id, job_id, finding_index, finding_key, status, preview,"
+        " created_at, approved_at, applied_at, verification_scan_id,"
+        " verification_status, detail_json FROM fix_records"
+        " WHERE job_id = ? AND finding_index = ?"
+        " ORDER BY id DESC LIMIT 1",
+        (job_id, finding_index)).fetchone()
+    return _fix_to_dict(row) if row is not None else None
+
+
+def list_fix_records(conn: sqlite3.Connection, job_id: str) -> list[dict]:
+    """All fix records for a job, oldest first."""
+    rows = conn.execute(
+        "SELECT id, job_id, finding_index, finding_key, status, preview,"
+        " created_at, approved_at, applied_at, verification_scan_id,"
+        " verification_status, detail_json FROM fix_records"
+        " WHERE job_id = ? ORDER BY id",
+        (job_id,)).fetchall()
+    return [_fix_to_dict(r) for r in rows]
+
+
+def _fix_to_dict(row) -> dict:
+    (rid, job_id, finding_index, finding_key, status, preview,
+     created_at, approved_at, applied_at, verification_scan_id,
+     verification_status, detail_json) = row
+    return {
+        "id": rid, "job_id": job_id, "finding_index": finding_index,
+        "finding_key": finding_key, "status": status, "preview": preview,
+        "created_at": created_at, "approved_at": approved_at,
+        "applied_at": applied_at,
+        "verification_scan_id": verification_scan_id,
+        "verification_status": verification_status,
+        "detail": _decode_json(detail_json, {}),
+    }
+
+
+def update_fix_record(conn: sqlite3.Connection, record_id: int,
+                      status: str | None = None,
+                      approved_at: str | None = None,
+                      applied_at: str | None = None,
+                      verification_scan_id: int | None = None,
+                      verification_status: str | None = None,
+                      detail: dict | None = None) -> dict | None:
+    """Update a fix record's status/timestamps; return the new dict."""
+    record = get_fix_record(conn, record_id)
+    if record is None:
+        return None
+    merged = dict(record["detail"] or {})
+    merged.update(detail or {})
+    conn.execute(
+        "UPDATE fix_records SET status = ?, approved_at = ?,"
+        " applied_at = ?, verification_scan_id = ?,"
+        " verification_status = ?, detail_json = ? WHERE id = ?",
+        (
+            status if status is not None else record["status"],
+            approved_at if approved_at is not None else record["approved_at"],
+            applied_at if applied_at is not None else record["applied_at"],
+            (verification_scan_id if verification_scan_id is not None
+             else record["verification_scan_id"]),
+            (verification_status if verification_status is not None
+             else record["verification_status"]),
+            json.dumps(merged, separators=(",", ":")),
+            record_id,
+        ),
+    )
+    conn.commit()
+    return get_fix_record(conn, record_id)
+
+
 __all__ = ["init_db", "apply_pragmas", "create_scan", "save_findings",
            "set_files_scanned", "get_scan", "get_scan_summary",
            "list_scans", "ensure_cache_tables", "mark_scan_reused",
@@ -1088,4 +1680,10 @@ __all__ = ["init_db", "apply_pragmas", "create_scan", "save_findings",
            "count_scan_findings_by_severity", "load_findings_page",
            "save_job", "load_job", "list_jobs",
            "recover_crashed_jobs", "ensure_jobs_table",
-           "STORE_SCHEMA_VERSION"]
+           "STORE_SCHEMA_VERSION",
+           "insert_event", "max_event_seq", "list_events",
+           "list_file_events", "upsert_stage", "get_stages",
+           "upsert_file", "get_files", "get_file", "upsert_tool",
+           "get_tools", "create_fix_record", "get_fix_record",
+           "get_fix_for_finding", "list_fix_records",
+           "update_fix_record"]
