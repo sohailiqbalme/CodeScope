@@ -75,7 +75,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -631,6 +631,45 @@ _SEMANTIC_MAX_NODES = 20000
 _SEMANTIC_MAX_EDGES = 50000
 
 
+# AST literal redaction (T4, 2026-12-02): the AST Explorer serves
+# literal values, so a hardcoded secret would leave the server
+# verbatim through this endpoint even though findings are redacted
+# — the endpoint re-parses the working copy and returns Constants /
+# leaf text raw. A string value is masked when it looks like a secret
+# by shape (a known secret prefix, or a long mixed token) or when it
+# is assigned to a secret-named target (password / token / secret /
+# key / ...). Ordinary strings (URLs, short labels, numbers) pass
+# through untouched. Residual gap, recorded honestly: a short secret
+# inside a dict literal under a secret-named key is only caught when
+# its shape matches — the Assign/AnnAssign name rule does not reach
+# into dict values.
+_SECRET_NAME_RE = re.compile(
+    r"(?i)(secret|token|password|passwd|pwd|api[-_]?key|"
+    r"access[-_]?key|private[-_]?key|auth|credential|bearer)")
+_SECRET_PREFIX_RE = re.compile(
+    r"^(AKIA|ASIA|ABIA|ACCA|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|"
+    r"sk-|sk-proj-|xox[baprs]-|-----BEGIN )")
+_SECRET_TOKEN_RE = re.compile(r"^[A-Za-z0-9_\-+/=]{20,}$")
+
+
+def _looks_like_secret_value(value: str) -> bool:
+    """True when a bare string value looks like a hardcoded secret."""
+    if _SECRET_PREFIX_RE.match(value):
+        return True
+    return (len(value) >= 20
+            and _SECRET_TOKEN_RE.match(value) is not None
+            and re.search(r"[A-Za-z]", value) is not None
+            and re.search(r"[0-9]", value) is not None)
+
+
+def _redact_ast_value(value: str, secret_target: bool = False) -> str:
+    """An AST string literal safe to return: secret-shaped values and
+    values assigned to secret-named targets become "[REDACTED]"."""
+    if secret_target or _looks_like_secret_value(value):
+        return "[REDACTED]"
+    return value
+
+
 def _ast_python_to_dict(tree, max_nodes: int = _AST_MAX_NODES,
                         max_depth: int = _AST_MAX_DEPTH) -> dict:
     """A Python ast tree as nested dicts (real parse only).
@@ -647,12 +686,30 @@ def _ast_python_to_dict(tree, max_nodes: int = _AST_MAX_NODES,
     built = [0]
     truncated = [False]
 
-    def build(node, depth: int):
+    def build(node, depth: int, secret_target: bool = False):
         max_seen[0] = max(max_seen[0], depth)
         if built[0] >= max_nodes or depth > max_depth:
             truncated[0] = True
             return None
         built[0] += 1
+        # A value assigned to a secret-named target (x = PASSWORD /
+        # x.password = ...) is secret whatever its shape — the flag
+        # rides down to the value subtree.
+        if isinstance(node, _ast.Assign):
+            targets = node.targets
+        elif isinstance(node, _ast.AnnAssign):
+            targets = [node.target]
+        else:
+            targets = []
+        for target in targets:
+            name = None
+            if isinstance(target, _ast.Name):
+                name = target.id
+            elif isinstance(target, _ast.Attribute):
+                name = target.attr
+            if name is not None and _SECRET_NAME_RE.search(name):
+                secret_target = True
+                break
         item: dict = {
             "type": type(node).__name__,
             "line": getattr(node, "lineno", None),
@@ -670,12 +727,15 @@ def _ast_python_to_dict(tree, max_nodes: int = _AST_MAX_NODES,
             item["name"] = node.arg
         elif isinstance(node, _ast.Constant):
             value = node.value
-            if isinstance(value, (str, int, float, bool)) or value is None:
-                item["value"] = value if not isinstance(value, str) \
-                    or len(value) <= 80 else value[:80] + "…"
+            if isinstance(value, str):
+                value = _redact_ast_value(value, secret_target)
+                item["value"] = value if len(value) <= 80 \
+                    else value[:80] + "…"
+            elif isinstance(value, (int, float, bool)) or value is None:
+                item["value"] = value
         children = []
         for child in _ast.iter_child_nodes(node):
-            built_child = build(child, depth + 1)
+            built_child = build(child, depth + 1, secret_target)
             if built_child is not None:
                 children.append(built_child)
         if children:
@@ -702,12 +762,26 @@ def _ast_js_to_dict(tree, max_nodes: int = _AST_MAX_NODES,
     built = [0]
     truncated = [False]
 
-    def build(node, depth: int):
+    def build(node, depth: int, secret_target: bool = False):
         max_seen[0] = max(max_seen[0], depth)
         if built[0] >= max_nodes or depth > max_depth:
             truncated[0] = True
             return None
         built[0] += 1
+        # As in the Python builder: a value assigned to a
+        # secret-named target (const password = ... / x.token = ...)
+        # is secret whatever its shape.
+        if node.type in ("variable_declarator", "assignment_expression"):
+            for child in node.children:
+                if child.type == "identifier":
+                    try:
+                        name = child.text.decode("utf-8",
+                                                 errors="replace")
+                    except Exception:
+                        continue
+                    if _SECRET_NAME_RE.search(name):
+                        secret_target = True
+                        break
         start = node.start_point
         end = node.end_point
         item: dict = {
@@ -719,12 +793,33 @@ def _ast_js_to_dict(tree, max_nodes: int = _AST_MAX_NODES,
         }
         if not node.children and node.end_byte - node.start_byte <= 80:
             try:
-                item["text"] = node.text.decode("utf-8", errors="replace")
+                text = node.text.decode("utf-8", errors="replace")
             except Exception:
                 pass
+            else:
+                # A leaf carrying a secret value must never leave the
+                # server (same rule as Python). Tree-sitter splits
+                # "..." into a string node + a string_fragment leaf
+                # (string_content in other grammars — no quotes on
+                # the leaf), so that case is handled first; other
+                # quoted leaves second; comments and remaining leaf
+                # text go through the preview scrubber
+                # (assignment-shaped / long-token masking).
+                if node.type in ("string_content", "string_fragment"):
+                    if _redact_ast_value(
+                            text, secret_target) == "[REDACTED]":
+                        text = "[REDACTED]"
+                elif (len(text) >= 2 and text[0] in "\"'`"
+                        and text[-1] == text[0]
+                        and _redact_ast_value(
+                            text[1:-1], secret_target) == "[REDACTED]"):
+                    text = text[0] + "[REDACTED]" + text[0]
+                else:
+                    text = _redact_preview(text)
+                item["text"] = text
         children = []
         for child in node.children:
-            built_child = build(child, depth + 1)
+            built_child = build(child, depth + 1, secret_target)
             if built_child is not None:
                 children.append(built_child)
         if children:
@@ -1716,18 +1811,12 @@ def _load_performance(scan_id: int) -> dict | None:
         return None
 
 
-@app.get("/api/scans/{job_id}/results")
-async def get_job_results(job_id: str):
-    job = _get_job(job_id)
-    if isinstance(job, JSONResponse):
-        return job
-    if job["status"] != "done":
-        return _err(
-            "job_not_finished",
-            f"This scan is {job['status']}, so it has no results yet.",
-            "Wait until the scan finishes, then ask for the results again.",
-            409,
-        )
+def _build_results(job: dict, job_id: str) -> dict | JSONResponse:
+    """The results dict for a finished job, or a structured error.
+
+    Shared by the results endpoint and the export endpoint, so an
+    exported file always agrees with what the Results screen shows.
+    """
     scan_id = job["scan_id"]
     conn = _open_conn()
     try:
@@ -1788,6 +1877,79 @@ async def get_job_results(job_id: str):
             {"index": i, **f} for i, f in enumerate(findings)
         ],
     }
+
+
+@app.get("/api/scans/{job_id}/results")
+async def get_job_results(job_id: str):
+    job = _get_job(job_id)
+    if isinstance(job, JSONResponse):
+        return job
+    if job["status"] != "done":
+        return _err(
+            "job_not_finished",
+            f"This scan is {job['status']}, so it has no results yet.",
+            "Wait until the scan finishes, then ask for the results again.",
+            409,
+        )
+    return _build_results(job, job_id)
+
+
+@app.get("/api/scans/{job_id}/export")
+async def export_job_results(job_id: str, format: str = "pdf",
+                             severity: str | None = None,
+                             tool: str | None = None,
+                             rule: str | None = None,
+                             search: str | None = None):
+    """Download a finished scan's results as a file.
+
+    ``format`` is json | csv | markdown | pdf (default pdf — the
+    printable report). The optional severity/tool/rule/search
+    parameters are the Results screen's filters: when any is given,
+    the export holds only the matching findings and says so in the
+    file (and in the filename for CSV, which has no header section).
+    Only finished scans can be exported; anything else gets the same
+    structured error the results endpoint returns.
+    """
+    from . import exporter as exporter_mod
+
+    job = _get_job(job_id)
+    if isinstance(job, JSONResponse):
+        return job
+    if job["status"] != "done":
+        return _err(
+            "job_not_finished",
+            f"This scan is {job['status']}, so it has no results to "
+            "export yet.",
+            "Wait until the scan finishes, then export again.",
+            409,
+        )
+    fmt = (format or "").lower()
+    if fmt not in exporter_mod.EXPORT_FORMATS:
+        return _err(
+            "invalid_format",
+            f"Unknown export format {format!r}.",
+            "Use one of: " + ", ".join(exporter_mod.EXPORT_FORMATS) + ".",
+            400,
+        )
+    try:
+        severities = exporter_mod.parse_severity_filter(severity)
+    except ValueError as exc:
+        return _err("invalid_filter", str(exc),
+                    "Use one of: " + ", ".join(_SEVERITIES) + ".", 400)
+    results = _build_results(job, job_id)
+    if isinstance(results, JSONResponse):
+        return results
+    try:
+        content, media_type, filename = exporter_mod.build_export(
+            results, fmt, severities, tool, rule, search)
+    except ImportError as exc:
+        return _err("export_unavailable", str(exc),
+                    "Install the missing library and try again.", 500)
+    return Response(
+        content=content, media_type=media_type,
+        headers={"Content-Disposition":
+                 f'attachment; filename="{filename}"'},
+    )
 
 
 def _apply_finding_to_work(job: dict, index: int):

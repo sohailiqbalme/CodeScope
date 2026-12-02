@@ -43,6 +43,18 @@ export interface JobTool {
 /** Scan modes (Phase 12): quick / standard / deep. */
 export type ScanMode = 'quick' | 'standard' | 'deep';
 
+/** The four result-export formats (codescope/exporter.py). */
+export type ExportFormat = 'json' | 'csv' | 'markdown' | 'pdf';
+
+/** The Results screen's current filters, passed to the export
+ *  endpoint so the file holds exactly the findings on screen. */
+export interface ExportFilters {
+  severity?: string[];
+  tool?: string;
+  rule?: string;
+  search?: string;
+}
+
 export const SCAN_MODES: ScanMode[] = ['quick', 'standard', 'deep'];
 
 /** Plain-words description of each mode for the selector (mirrors
@@ -579,6 +591,61 @@ export const api = {
       `/api/scans/${encodeURIComponent(jobId)}/results`,
     );
     return normalizeResults(raw);
+  },
+
+  /** Download a finished scan's results as a file (PDF / JSON / CSV /
+   *  Markdown). The filters are the Results screen's current filters:
+   *  when any is set, the server exports only the matching findings.
+   *  Unlike `request`, this returns a file, not JSON — so the error
+   *  body is parsed by hand and the download is triggered with a
+   *  real anchor click (a blob URL that never lands is not a
+   *  download). The filename comes from the server's
+   *  Content-Disposition header. */
+  async exportScan(
+    jobId: string,
+    format: ExportFormat,
+    filters: ExportFilters = {},
+  ): Promise<void> {
+    const params = new URLSearchParams({ format });
+    if (filters.severity?.length) params.set('severity', filters.severity.join(','));
+    if (filters.tool && filters.tool !== 'all') params.set('tool', filters.tool);
+    if (filters.rule && filters.rule !== 'all') params.set('rule', filters.rule);
+    if (filters.search?.trim()) params.set('search', filters.search.trim());
+    let res: Response;
+    try {
+      res = await fetch(
+        `/api/scans/${encodeURIComponent(jobId)}/export?${params.toString()}`,
+      );
+    } catch (err) {
+      throw new ApiError('Could not reach the CodeScope server', {
+        status: null,
+        detail: err instanceof Error ? err.message : String(err),
+        whatToDo:
+          'Check that the server is running (python -m codescope serve) and try the export again.',
+        raw: err instanceof Error ? err.message : String(err),
+      });
+    }
+    if (!res.ok) {
+      const body = await parseErrorBody(res);
+      throw new ApiError(body.error, {
+        status: res.status,
+        detail: body.detail ?? '',
+        whatToDo: body.what_to_do ?? 'Try again, or start a new scan.',
+        raw: JSON.stringify(body),
+      });
+    }
+    const blob = await res.blob();
+    const header = res.headers.get('content-disposition') ?? '';
+    const match = /filename="([^"]+)"/.exec(header);
+    const filename = match?.[1] ?? `codescope-${jobId}.${format === 'markdown' ? 'md' : format}`;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
   },
 
   applyFix(jobId: string, findingIndex: number): Promise<ApplyResponse> {

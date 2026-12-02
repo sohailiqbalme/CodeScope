@@ -15,7 +15,7 @@ if str(REPO_ROOT) not in sys.path:
 SAMPLES_DIR = REPO_ROOT / "samples"
 
 
-@pytest.fixture()
+@pytest.fixture(scope="module")
 def require_all_tools():
     """Fail fast with a clear message when an external tool is missing.
 

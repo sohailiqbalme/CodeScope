@@ -3,6 +3,101 @@
 History of the build, the test rounds, and the fixes. The README describes
 the project as it is now; this file records how it got there.
 
+## 2026-12-02 — Result export: PDF / JSON / CSV / Markdown
+
+Sohail: "no option to export result in proper format". There was none —
+no export anywhere in the backend or the frontend. Now the Results
+screen has an **Export** button with all four formats, backed by
+`GET /api/scans/{job_id}/export?format=...` (`codescope/exporter.py`,
+new; `codescope/server.py` — the results builder was factored out of
+the results endpoint so export and screen can never disagree).
+
+- **PDF** (ReportLab, pure Python — `reportlab==5.1.3` added to
+  requirements.txt): printable landscape-A4 report — title, project,
+  scan ID, date, mode, files, summary, breakdowns by severity /
+  category / tool / rule, then the full findings table with wrapped
+  text and repeating headers, so long tables paginate instead of
+  clipping. Severity words are coloured.
+- **JSON**: complete machine-readable result (metadata, summary,
+  breakdowns, every finding with all fields).
+- **CSV**: one row per finding, UTF-8 BOM so Excel opens it with the
+  right encoding.
+- **Markdown**: same sections as the PDF, readable on GitHub or pasted
+  into a document.
+- The export respects the Results screen's filters (`severity`, `tool`,
+  `rule`, `search` parameters): a filtered export holds only the
+  findings shown and says so in the file (and in the filename for CSV,
+  which has no header section). Filenames are
+  `codescope-<project>-<scan-id>[-filtered].<ext>`. Only finished
+  scans export; unknown jobs (404), unfinished/failed jobs (409) and
+  unknown formats (400) get the structured `{error, detail,
+  what_to_do}` error. The 3D view and legacy Streamlit app are
+  untouched — the 3D completion screen links to the Results screen,
+  where the button lives.
+- Verification (all by running): every format downloaded through the
+  real API for sample-python (13 findings — JSON/CSV/Markdown/PDF all
+  match the results endpoint) and for a real GitHub project
+  (sindresorhus/is, 72 findings — same match); the PDF was opened and
+  its text checked (title, a real finding message, 3 pages for the
+  sample, 6 for the GitHub project). The Export button was driven in
+  a live browser (Playwright): menu lists all four formats, PDF and
+  JSON actually download with the right filenames, zero console/page
+  errors. Two things the browser check caught: the app stays on Live
+  3D after a scan (results need the "View results" click — the check
+  script, not the app, was wrong) and the first server died mid-scan
+  because another agent had started its own server on the same port —
+  the re-run used port 8124. New tests: `tests/test_export.py` (16
+  tests — one per format, filtered export, the three error cases,
+  plus exporter unit tests).
+
+## 2026-12-02 — T3 gap closed (syntax-error file's AST stage) + AST secret redaction (T4)
+
+Two gaps from the 3D integration test matrix, both verified end-to-end
+through the live API before and after.
+
+**T3 — a syntax-error file's AST stage now reports failed.** A file
+with a syntax error already got its Critical SYNTAX finding with the
+real error and line, but its per-file stage status stayed
+"completed" for every stage — the 3D view could not show it failed.
+Root cause: `scanner._publish_file_stages` only failed the AST stage
+for unreadable files; syntax-error files were not in that set. Fix
+(`codescope/scanner.py`): the stage publisher takes the files
+carrying a SYNTAX finding and fails their AST stage with the real
+parse error and line number, no later stage events — derived from
+the findings themselves, so reused files with a cached SYNTAX
+finding report failed too, a Tree-sitter tooling gap (which emits no
+SYNTAX finding) is never marked failed, and the warm whole-scan
+reuse path reads the reused scan's SYNTAX findings for the same
+result. Finding counts, severities and the SYNTAX finding itself are
+untouched (T3 project still 6 findings, 1 SYNTAX). New tests:
+`test_syntax_error_file_fails_ast_stage` and
+`test_syntax_error_file_still_fails_on_warm_rescan`.
+
+**T4 — the AST endpoint leaked raw secret values; now redacted.**
+Re-running T4 with the tools reinstalled (Gitleaks fires the
+GitHub PAT, Trivy 5 CVEs on requests 2.19.1, Semgrep eval +
+shell=True, F1 outdated — 10 findings) showed the security station
+working, but the AST Explorer endpoint served every string constant
+verbatim: the AWS key, the GitHub PAT and a short hardcoded password
+all came back in the AST JSON. The findings were redacted; the AST
+was not — `_ast_python_to_dict` returned Constant values raw and
+`_ast_js_to_dict` returned leaf text raw. Fix
+(`codescope/server.py`): string literals are masked to "[REDACTED]"
+when the value looks like a secret by shape (known secret prefix
+such as AKIA/ghp_/sk-, or a long mixed token) or is assigned to a
+secret-named target (password / token / secret / key / ...), in both
+the Python and JS builders (Tree-sitter splits "..." into a
+`string_fragment` leaf — that was a real miss found by the first
+failing test run). Ordinary strings (URLs, labels, numbers) pass
+through untouched. Verified live: the three planted secrets are
+absent from the AST JSON and from every other API output (findings,
+state, events, file details, semantic, findings/query); the AST
+serves "[REDACTED]" x3 plus the ordinary strings. Residual gap,
+recorded honestly: a short secret inside a dict literal under a
+secret-named key is only caught when its shape matches — the
+name rule covers Assign/AnnAssign, not dict values. New test:
+`test_ast_endpoint_redacts_secret_values` (Python + JS).
+
 ## 2026-12-02 — Fixed the 4 failing backend tests (environment, not code)
 
 The full suite showed 4 failures (`test_scan_emits_performance_report`,

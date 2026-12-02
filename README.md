@@ -196,6 +196,12 @@ tool is killed, not left to finish) — and a scan that runs past the
 in. A refresh re-attaches to the running scan instead of losing it.
 At most two scans run at once. The results screen has a Performance
 panel (mode and coverage, cache stats, peak memory, longest stages).
+Its **Export** button downloads the result in one of four formats —
+**PDF report** (printable, to hand in), **JSON** (the complete
+machine-readable result), **CSV** (one row per finding, opens in
+Excel), or **Markdown** (readable report for documents). When filters
+are set on the results screen, the export holds only the findings
+shown and says so in the file.
 
 ### 3D Live Analysis view
 
@@ -238,6 +244,7 @@ The same API the web app uses is open under `/api`:
 | `GET /api/scans/{job_id}` | Live status and progress of one scan (includes `mode` and `skipped_checks`) |
 | `GET /api/scans/{job_id}/findings?limit=&offset=` | Findings so far — also while the scan is still running (`total_so_far`, `by_severity`, `complete`) |
 | `GET /api/scans/{job_id}/results` | Full findings once the scan is done (includes `mode`, `skipped_checks`, `cache`, `performance`) |
+| `GET /api/scans/{job_id}/export?format=json\|csv\|markdown\|pdf` | Download the finished scan's results as a file (`codescope-<project>-<scan-id>.<ext>`); the Results screen's filters can be passed as `severity`, `tool`, `rule`, `search` to export only the findings shown |
 | `POST /api/scans/{job_id}/apply` | Apply one safe fix (`{"finding": N}`) |
 | `POST /api/scans/{job_id}/rescan` | Re-scan the working copy and compare |
 | `POST /api/scans/{job_id}/cancel` | Cancel a running scan |
@@ -343,8 +350,7 @@ lookups — cold numbers only compare on the same machine and network.
 
 ```bash
 .venv/bin/python -m pytest tests/ -q
-# 279 passed, 4 failed, 5 skipped — the 4 failures are pre-existing
-# backend test failures (see CHANGELOG, 2026-12-02 3D frontend entry)
+# 307 passed, 0 failed (16 of them are the export tests)
 ```
 
 ## Limits

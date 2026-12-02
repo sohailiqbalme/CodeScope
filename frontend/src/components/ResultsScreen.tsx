@@ -1,6 +1,6 @@
 import { Fragment, useMemo, useState } from 'react';
 import { api, formatDuration } from '../api';
-import type { Finding, PerformanceStage, RescanResponse, ScanResults, Severity } from '../api';
+import type { ExportFormat, Finding, PerformanceStage, RescanResponse, ScanResults, Severity } from '../api';
 import ErrorPanel from './ErrorPanel';
 
 const SEVERITIES: Severity[] = ['critical', 'high', 'medium', 'low'];
@@ -17,6 +17,14 @@ const MODE_LABEL: Record<string, string> = {
   standard: 'Standard',
   deep: 'Deep',
 };
+
+/** The four export formats, in the order the menu shows them. */
+const EXPORT_OPTIONS: { format: ExportFormat; label: string; note: string }[] = [
+  { format: 'pdf', label: 'PDF report', note: 'Printable report to hand in' },
+  { format: 'json', label: 'JSON', note: 'Complete machine-readable result' },
+  { format: 'csv', label: 'CSV', note: 'One row per finding, opens in Excel' },
+  { format: 'markdown', label: 'Markdown', note: 'Readable report for documents' },
+];
 
 function formatMib(kib: number): string {
   return `${(kib / 1024).toFixed(0)} MiB`;
@@ -153,6 +161,10 @@ export default function ResultsScreen({ results, onNewScan }: ResultsScreenProps
   const [rescanning, setRescanning] = useState(false);
   const [rescanResult, setRescanResult] = useState<RescanResponse | null>(null);
   const [rescanError, setRescanError] = useState<Error | null>(null);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [exporting, setExporting] = useState<ExportFormat | null>(null);
+  const [exportError, setExportError] = useState<Error | null>(null);
+  const [exportErrorFormat, setExportErrorFormat] = useState<ExportFormat>('pdf');
 
   const counts = useMemo(() => {
     const bySev: Record<string, number> = {};
@@ -242,6 +254,31 @@ export default function ResultsScreen({ results, onNewScan }: ResultsScreenProps
     }
   }
 
+  /** Download the results in one of the four formats. The server
+   *  gets the screen's current filters, so the file holds exactly
+   *  the findings shown — and says so when filters are active. */
+  async function doExport(format: ExportFormat) {
+    setExportMenuOpen(false);
+    setExporting(format);
+    setExportError(null);
+    setExportErrorFormat(format);
+    try {
+      await api.exportScan(results.job_id, format, {
+        severity: [...sevFilter],
+        tool: toolFilter,
+        rule: ruleFilter,
+        search,
+      });
+    } catch (err) {
+      setExportError(err instanceof Error ? err : new Error(String(err)));
+    } finally {
+      setExporting(null);
+    }
+  }
+
+  const filtersActive =
+    sevFilter.size > 0 || toolFilter !== 'all' || ruleFilter !== 'all' || search.trim() !== '';
+
   function barWidth(value: number, max: number): string {
     return max > 0 ? `${Math.round((value / max) * 100)}%` : '0%';
   }
@@ -290,8 +327,59 @@ export default function ResultsScreen({ results, onNewScan }: ResultsScreenProps
           <button type="button" className="btn" onClick={onNewScan}>
             Start a new scan
           </button>
+          <div className="export-menu">
+            <button
+              type="button"
+              className="btn"
+              disabled={exporting !== null}
+              aria-expanded={exportMenuOpen}
+              aria-haspopup="menu"
+              onClick={() => setExportMenuOpen((v) => !v)}
+            >
+              {exporting !== null ? (
+                <>
+                  <span className="spinner" aria-hidden="true" /> Exporting…
+                </>
+              ) : (
+                'Export ▾'
+              )}
+            </button>
+            {exportMenuOpen ? (
+              <div className="export-menu-list" role="menu" aria-label="Export formats">
+                {EXPORT_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.format}
+                    type="button"
+                    role="menuitem"
+                    className="export-menu-item"
+                    onClick={() => void doExport(opt.format)}
+                  >
+                    <span className="export-menu-label">{opt.label}</span>
+                    <span className="export-menu-note">{opt.note}</span>
+                  </button>
+                ))}
+                {filtersActive ? (
+                  <p className="export-menu-foot">
+                    Exports the {filtered.length} findings currently shown.
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
         </div>
       </section>
+
+      {exportError ? (
+        <ErrorPanel
+          title="Export failed"
+          whatHappened="The results file could not be downloaded, so nothing was saved. The results on this page are unchanged."
+          why={exportError.message}
+          whatToDo="Check the server is still running and try the export again."
+          error={exportError}
+          retryLabel="Retry export"
+          onRetry={() => void doExport(exportErrorFormat)}
+        />
+      ) : null}
 
       {results.warnings.length > 0 ? (
         <div className="warnings-box" role="note">

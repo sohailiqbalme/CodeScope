@@ -234,6 +234,60 @@ code {
   margin-top: 0.75rem;
 }
 
+/* ---------- Export menu (Results screen) ---------- */
+
+.export-menu {
+  position: relative;
+}
+
+.export-menu-list {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 0.4rem);
+  z-index: 20;
+  min-width: 17rem;
+  padding: 0.35rem;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+}
+
+.export-menu-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.1rem;
+  width: 100%;
+  padding: 0.5rem 0.65rem;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.export-menu-item:hover {
+  background: var(--surface-muted);
+}
+
+.export-menu-label {
+  font-weight: 600;
+}
+
+.export-menu-note {
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.export-menu-foot {
+  margin: 0.35rem 0.65rem 0.3rem;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
 .link-button {
   background: none;
   border: none;
