@@ -1,12 +1,25 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, ApiError } from './api';
-import type { Job, PartialFindings, ScanMode, ScanResults } from './api';
+import type { Job, LiveFile, PartialFindings, ScanMode, ScanResults } from './api';
 import ErrorPanel from './components/ErrorPanel';
 import InputScreen from './components/InputScreen';
-import ProgressScreen from './components/ProgressScreen';
+import LiveScanScreen from './components/LiveScanScreen';
 import ResultsScreen from './components/ResultsScreen';
+import AstExplorer from './components/AstExplorer';
+import SemanticNetwork from './components/SemanticNetwork';
+import FindingsView from './components/FindingsView';
+import PerformanceDashboard from './components/PerformanceDashboard';
 
-type Screen = 'input' | 'progress' | 'results';
+type View = 'scan' | 'live' | 'results' | 'findings' | 'ast' | 'semantic' | 'performance';
+
+const VIEWS: { key: View; label: string; needsJob: boolean }[] = [
+  { key: 'scan', label: 'Scan', needsJob: false },
+  { key: 'live', label: 'Live 3D', needsJob: true },
+  { key: 'findings', label: 'Findings', needsJob: true },
+  { key: 'ast', label: 'AST Explorer', needsJob: true },
+  { key: 'semantic', label: 'Semantic Network', needsJob: true },
+  { key: 'performance', label: 'Performance', needsJob: false },
+];
 
 interface AppError {
   title: string;
@@ -49,21 +62,29 @@ function initialTheme(): Theme {
 }
 
 export default function App() {
-  const [screen, setScreen] = useState<Screen>('input');
+  const [view, setView] = useState<View>('scan');
   const [theme, setTheme] = useState<Theme>(initialTheme);
   const [job, setJob] = useState<Job | null>(null);
   const [results, setResults] = useState<ScanResults | null>(null);
   /** The selected scan mode (Phase 12), kept on the input screen. */
   const [mode, setMode] = useState<ScanMode>('standard');
   /** Findings so far for the running scan (Phase 12 progressive
-   *  results) — polled alongside the job status, cleared on done. */
-  const [partial, setPartial] = useState<PartialFindings | null>(null);
+   *  results) — polled alongside the job status, cleared on done.
+   *  The live screen polls its own events; this value is kept only
+   *  as the polling side effect, so only the setter is read here. */
+  const [, setPartial] = useState<PartialFindings | null>(null);
   const [appError, setAppError] = useState<AppError | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [submittingSample, setSubmittingSample] = useState<string | null>(null);
   const [cancelling, setCancelling] = useState(false);
   const [serverDown, setServerDown] = useState(false);
   const [serverDownDismissed, setServerDownDismissed] = useState(false);
+  /** File preselected in the AST explorer / Findings view when opened
+   *  from the Live 3D screen. */
+  const [astFile, setAstFile] = useState<string | null>(null);
+  const [findingsFile, setFindingsFile] = useState<string | null>(null);
+  /** File list for the AST explorer, from the job state snapshot. */
+  const [liveFiles, setLiveFiles] = useState<LiveFile[]>([]);
   const lastSubmitRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
@@ -115,7 +136,7 @@ export default function App() {
           return api.getResults(next.job_id).then((res) => {
             if (!alive) return;
             setResults(res);
-            setScreen('results');
+            setView('results');
           });
         }
         if (next.status === 'failed') {
@@ -134,12 +155,12 @@ export default function App() {
             }),
             retryLabel: 'Try again',
           });
-          setScreen('input');
+          setView('scan');
           return;
         }
         // queued / running / cancelling / cancelled: resume watching.
         setJob(next);
-        setScreen('progress');
+        setView('live');
       })
       .catch(() => {
         // Unknown job (or the server forgot it): drop the stale id and
@@ -154,9 +175,12 @@ export default function App() {
   /** Poll the job every second while it runs; ends in results, a failure
    *  panel, or a cancelled state — never a stuck spinner. The partial
    *  findings are polled in the same tick, so findings appear as they
-   *  arrive instead of only when the scan finishes (Phase 12). */
+   *  arrive instead of only when the scan finishes (Phase 12).
+   *  When a job finishes the view stays where it is (Live 3D keeps
+   *  showing, with a link to the results) — the screen is never
+   *  force-switched. */
   useEffect(() => {
-    if (screen !== 'progress' || !job) return;
+    if (!job) return;
     if (job.status !== 'queued' && job.status !== 'running' && job.status !== 'cancelling') return;
 
     const timer = setInterval(() => {
@@ -170,7 +194,6 @@ export default function App() {
               .getResults(next.job_id)
               .then((res) => {
                 setResults(res);
-                setScreen('results');
               })
               .catch((err) => {
                 setAppError({
@@ -183,7 +206,7 @@ export default function App() {
                   error: err instanceof Error ? err : null,
                   retryLabel: 'Retry loading results',
                 });
-                setScreen('input');
+                setView('scan');
               });
           } else if (next.status === 'failed') {
             const e = next.error;
@@ -202,7 +225,7 @@ export default function App() {
               }),
               retryLabel: 'Try again',
             });
-            setScreen('input');
+            setView('scan');
           }
         })
         .catch((err) => {
@@ -216,7 +239,7 @@ export default function App() {
             error: err instanceof Error ? err : null,
             retryLabel: 'Retry',
           });
-          setScreen('input');
+          setView('scan');
         });
       // Progressive results: findings so far, in the same tick as the
       // status poll. A 409 here just means the scan row does not
@@ -225,7 +248,26 @@ export default function App() {
     }, 1000);
 
     return () => clearInterval(timer);
-  }, [screen, job]);
+  }, [job]);
+
+  // File list for the AST explorer: fetched from the job state snapshot
+  // when the AST view opens (the job record itself carries no files).
+  useEffect(() => {
+    if (view !== 'ast' || !job) return;
+    let alive = true;
+    api
+      .getState(job.job_id)
+      .then((state) => {
+        if (alive) setLiveFiles(state.files);
+      })
+      .catch(() => {
+        // The explorer shows its own empty state; a failed fetch here
+        // just leaves the file list empty.
+      });
+    return () => {
+      alive = false;
+    };
+  }, [view, job]);
 
   async function submit(start: () => Promise<{ job_id: string; status: string; source: string }>) {
     setSubmitting(true);
@@ -252,7 +294,11 @@ export default function App() {
         skipped_checks: [],
       });
       setPartial(null);
-      setScreen('progress');
+      setResults(null);
+      setLiveFiles([]);
+      setAstFile(null);
+      setFindingsFile(null);
+      setView('live');
       // Fetch the real job record immediately so stages appear at once.
       api.getJob(res.job_id).then(setJob).catch(() => undefined);
     } catch (err) {
@@ -320,10 +366,26 @@ export default function App() {
     setPartial(null);
     setAppError(null);
     setCancelling(false);
-    setScreen('input');
+    setAstFile(null);
+    setFindingsFile(null);
+    setLiveFiles([]);
+    setView('scan');
   }
 
   const jobCancelled = job && (job.status === 'cancelled' || job.status === 'cancelling');
+  const jobDone = job?.status === 'done' && results !== null;
+
+  function renderNeedsJob(note: string) {
+    return (
+      <section className="card empty-state" aria-live="polite">
+        <h3>Start a scan first</h3>
+        <p>{note}</p>
+        <button type="button" className="btn btn-primary" onClick={() => setView('scan')}>
+          Back to Scan
+        </button>
+      </section>
+    );
+  }
 
   return (
     <div className="app">
@@ -361,6 +423,20 @@ export default function App() {
         </div>
       ) : null}
 
+      <nav className="app-nav" aria-label="Views">
+        {VIEWS.map((v) => (
+          <button
+            key={v.key}
+            type="button"
+            className={view === v.key ? 'nav-tab nav-tab-active' : 'nav-tab'}
+            aria-current={view === v.key ? 'page' : undefined}
+            onClick={() => setView(v.key)}
+          >
+            {v.label}
+          </button>
+        ))}
+      </nav>
+
       <main className="app-main">
         {appError ? (
           <ErrorPanel
@@ -378,7 +454,7 @@ export default function App() {
           />
         ) : null}
 
-        {screen === 'input' && !appError ? (
+        {view === 'scan' && !appError ? (
           <InputScreen
             onGithub={handleGithub}
             onZip={handleZip}
@@ -390,22 +466,77 @@ export default function App() {
           />
         ) : null}
 
-        {screen === 'progress' && job ? (
-          <>
-            <ProgressScreen job={job} partial={partial} cancelling={cancelling} onCancel={() => void handleCancel()} />
-            {jobCancelled ? (
-              <div className="cancel-actions">
-                <button type="button" className="btn btn-primary" onClick={resetToInput}>
-                  Start a new scan
-                </button>
-              </div>
-            ) : null}
-          </>
+        {view === 'live' ? (
+          job ? (
+            <>
+              <LiveScanScreen
+                job={job}
+                cancelling={cancelling}
+                onCancel={() => void handleCancel()}
+                onNewScan={resetToInput}
+                onShowResults={() => setView('results')}
+                onShowAst={(filePath: string) => {
+                  setAstFile(filePath);
+                  setView('ast');
+                }}
+                onShowFindings={(filePath: string) => {
+                  setFindingsFile(filePath);
+                  setView('findings');
+                }}
+              />
+              {jobDone ? (
+                <div className="cancel-actions" role="status">
+                  <button type="button" className="btn btn-primary" onClick={() => setView('results')}>
+                    View results
+                  </button>
+                </div>
+              ) : null}
+              {jobCancelled ? (
+                <div className="cancel-actions">
+                  <button type="button" className="btn btn-primary" onClick={resetToInput}>
+                    Start a new scan
+                  </button>
+                </div>
+              ) : null}
+            </>
+          ) : (
+            renderNeedsJob('The live 3D view follows a scan while it runs. Start a scan to see it here.')
+          )
         ) : null}
 
-        {screen === 'results' && results ? (
-          <ResultsScreen results={results} onNewScan={resetToInput} />
+        {view === 'results' ? (
+          results ? (
+            <ResultsScreen results={results} onNewScan={resetToInput} />
+          ) : (
+            renderNeedsJob('There are no scan results to show yet. Start a scan to see results here.')
+          )
         ) : null}
+
+        {view === 'findings' ? (
+          job ? (
+            <FindingsView jobId={job.job_id} initialFile={findingsFile} />
+          ) : (
+            renderNeedsJob('Findings appear once a scan has started. Start a scan to browse them here.')
+          )
+        ) : null}
+
+        {view === 'ast' ? (
+          job ? (
+            <AstExplorer jobId={job.job_id} files={liveFiles} initialFile={astFile} />
+          ) : (
+            renderNeedsJob('The syntax tree explorer needs a scan. Start a scan to explore its files here.')
+          )
+        ) : null}
+
+        {view === 'semantic' ? (
+          job ? (
+            <SemanticNetwork jobId={job.job_id} />
+          ) : (
+            renderNeedsJob('The semantic network is built from a scan. Start a scan to see it here.')
+          )
+        ) : null}
+
+        {view === 'performance' ? <PerformanceDashboard results={results} /> : null}
       </main>
 
       <footer className="app-footer">
