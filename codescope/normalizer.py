@@ -4086,7 +4086,7 @@ _DECLARATION_RE = re.compile(
 # Signature parameters (with defaults), call kwargs and object
 # properties: API-shape lines, not executable logic.
 _SIGNATURE_PARAM_RE = re.compile(
-    r"^[A-Za-z_][\w]*\s*(?::\s*[^()]+|=[^=].*)?,\s*$"
+    r"^[A-Za-z_][\w]*\s*(?::\s*.+|=[^=].*)?,\s*$"
     r"|^[A-Za-z_][\w]*\s*=\s*[\w.]*"
     r"(?:TypeVar|NewType|TypeAliasType)\s*\(")
 # Typed parameter lines (C#/Java/PHP/C++ signatures split over
@@ -4129,6 +4129,84 @@ _FIELD_DECLARATION_RE = re.compile(
     r"protected|internal|static|final|readonly|const|"
     r"volatile|transient|sealed|override|virtual|abstract))*"
     r"\s+[\w<>\[\]?., ]+?\s+\$?[A-Za-z_]\w*\s*=[^=].*;$")
+
+# Round 4 scaffold lines. Declaration/config/signature/JSX-frame
+# lines are not substantive logic however identical they are:
+# counting them as code kept 32 false clones alive (type and
+# dataclass/pydantic fields, ORM columns, Alembic headers,
+# router response dicts, signature-only wrappers, JSX closing
+# tags, import-block continuations). Each pattern below is a
+# line whose shape alone proves it carries no executable logic;
+# a line that computes, calls, or branches stays code.
+#
+# Annotated field declaration: ``name: Type`` / ``name?: Type;``
+# (TS interface/type fields, dataclass/pydantic fields), with an
+# optional declaration-shaped default (None/literal/empty
+# collection/Field()/mapped_column()/Column()/field()/constant).
+# An annotated assignment computing a value (``x: int = f()``)
+# is logic and does not match.
+_ANNOTATED_FIELD_RE = re.compile(
+    r"^(?:readonly\s+|public\s+|private\s+|protected\s+)?"
+    r"[A-Za-z_]\w*\??\s*:\s*"
+    r"(?:[A-Za-z_][\w.\[\], |<>()?'\"-]*?)"
+    r"(?:\s*=\s*(?:None|True|False|null|undefined|-?\d[\d_.]*"
+    r"|\"[^\"]*\"|'[^']*'|\[\]|\{\}|set\(\)|list\(\)|dict\(\)"
+    r"|[A-Z][A-Z0-9_]*"
+    r"|(?:Field|mapped_column|Column|relationship|field"
+    r"|dataclasses\.field|ConfigDict)\s*\(.*))?\s*;?\s*$")
+# Continuation of a field-declaration call split over lines:
+# ``DateTime(timezone=True), nullable=False)``.
+_FIELD_CONTINUATION_RE = re.compile(
+    r"^(?:[A-Za-z_]\w*(?:\([^)]*\))?,\s*)+"
+    r"(?:[A-Za-z_]\w*=[^,()]+,?\s*)?\)\s*$")
+# ORM / model column declaration without annotation.
+_ORM_COLUMN_RE = re.compile(
+    r"^[A-Za-z_]\w*\s*=\s*(?:mapped_column|Column|relationship"
+    r"|ForeignKey)\s*\(.*\)\s*,?\s*$")
+# model_config / *_config declaration assignment.
+_CONFIG_ASSIGN_RE = re.compile(
+    r"^[A-Za-z_]\w*_config\s*=\s*(?:[A-Z][A-Z0-9_]*"
+    r"|ConfigDict\s*\(.*\)|\{.*\})\s*$")
+# Signature continuation/closing lines: ``*,``, ``/,``, ``)``,
+# ``) -> Type:``, ``): ReturnType {``, a function-typed
+# parameter, a kwargs/config opener (``responses={``).
+_SIGNATURE_LINE_RE = re.compile(
+    r"^(?:\*|/)\s*,?\s*$"
+    r"|^\)\s*(?:->\s*[^:{]+)?\s*[:{]?\s*$"
+    r"|^\)\s*:\s*[\w<>\[\]| ]+\s*\{\s*$"
+    r"|^[A-Za-z_]\w*\??\s*:\s*\(.*\)\s*=>\s*[\w<>\[\]]+\s*[,;]?\s*$"
+    r"|^[A-Za-z_]\w*\s*=\s*[\[{(]\s*$")
+# Config/dict entry: quoted or numeric key, or one identifier
+# property with a literal/identifier/member value. A one-line
+# object literal carrying several data properties is duplicated
+# DATA (a nav/config table) and stays code; a call or operator
+# value is logic and stays code.
+_CONFIG_ENTRY_RE = re.compile(
+    r"^(?:\"[^\"]*\"|'[^']*'|\d+)\s*:\s*[^,]+,\s*$"
+    r"|^[A-Za-z_]\w*\s*:\s*(?:\"[^\"]*\"|'[^']*'|-?\d[\d_.]*"
+    r"|true|false|null|undefined|None|True|False"
+    r"|[A-Za-z_][\w]*(?:\.[A-Za-z_]\w*)*)\s*,\s*$")
+# JSX closing-frame lines: closing tag alone, fragment close,
+# conditional-render closing. Pure frame, like a brace.
+_JSX_CLOSING_RE = re.compile(
+    r"^</[A-Za-z][\w.]*\s*>$"
+    r"|^/>$|^>$|^</>$"
+    r"|^\)\s*:\s*null\}\s*;?$")
+# JSX opening/attribute lines: an opening tag whose attributes
+# are all literal/expression props with no children on the
+# line, a lone opening-tag start, a fragment open, and a lone
+# attribute line inside a tag. Declaration-shaped (a duplicated
+# form field is a real unit, but its props are not logic).
+_JSX_OPENING_RE = re.compile(
+    r"^<>$"
+    r"|^<[A-Za-z][\w.]*$"
+    r"|^<[A-Za-z][\w.]*"
+    r"(?:\s+[\w-]+(?:\s*=\s*(?:\"[^\"]*\"|'[^']*'|\{[^{}]*\}))?)*"
+    r"\s*/?>$"
+    # Lone attribute line: JSX attributes carry no spaces
+    # around ``=``; a spaced assignment is code, not a prop.
+    r"|^[A-Za-z_][\w-]*=(?:\"[^\"]*\"|'[^']*'"
+    r"|\{[^{}]*\})\s*$")
 
 
 _PYTHON_STRING_LINES_CACHE: dict[tuple, frozenset] = {}
@@ -4211,10 +4289,22 @@ def _clone_line_kinds(root: Path, rel_path: str,
     kinds: list[tuple[str, str]] = []
     in_block = False       # /* ... */
     in_docstring = None    # python triple-quote delimiter
+    in_import = False      # multi-line import block continuation
     for index, raw in enumerate(lines, start=1):
         stripped = raw.strip()
         kind = "code"
-        if index in string_lines:
+        if in_import and stripped:
+            # Continuation of a ``from x import (`` / ``import {``
+            # block: imported names are import scaffold, not
+            # logic (round 4: an imports-only clone reported as
+            # duplicated code). Tracked from the top of the file
+            # like block comments, so a clone starting inside the
+            # block is classified correctly.
+            kind = "import"
+            if stripped.startswith((")", "}")) \
+                    or stripped.endswith((")", "}", ");", "};")):
+                in_import = False
+        elif index in string_lines:
             kind = "comment"  # docstring / multiline string text
         elif in_docstring:
             kind = "comment"
@@ -4242,15 +4332,32 @@ def _clone_line_kinds(root: Path, rel_path: str,
                 or stripped in ("'use strict';", '"use strict";',
                                 "'use strict'", '"use strict"'):
             kind = "import"
-        elif _BRACE_ONLY_RE.match(stripped):
-            kind = "brace"
-        elif re.match(r"^@[\w.]+(\(.*\))?$", stripped):
+            if re.match(r"(?:from\s+[\w.]+\s+import|import|export)"
+                        r"\b.*[({]\s*$", stripped) \
+                    or (stripped.startswith(("import ", "from "))
+                        and stripped.count("(")
+                        > stripped.count(")")) \
+                    or (stripped.startswith("import ")
+                        and "{" in stripped and "}" not in stripped):
+                in_import = True
+        elif _BRACE_ONLY_RE.match(stripped) \
+                or _JSX_CLOSING_RE.match(stripped):
+            kind = "brace"  # brace / JSX closing frame: no logic
+        elif re.match(r"^@[\w.]+(\(.*\))?$", stripped) \
+                or re.match(r"^@[\w.]+\(\s*$", stripped):
             kind = "declaration"  # annotation / decorator
         elif _DECLARATION_RE.match(stripped) \
                 or _FIELD_DECLARATION_RE.match(stripped) \
                 or _SIGNATURE_PARAM_RE.match(stripped) \
                 or _TYPED_PARAM_RE.match(stripped) \
-                or _BARE_SIGNATURE_RE.match(stripped):
+                or _BARE_SIGNATURE_RE.match(stripped) \
+                or _ANNOTATED_FIELD_RE.match(stripped) \
+                or _FIELD_CONTINUATION_RE.match(stripped) \
+                or _ORM_COLUMN_RE.match(stripped) \
+                or _CONFIG_ASSIGN_RE.match(stripped) \
+                or _SIGNATURE_LINE_RE.match(stripped) \
+                or _CONFIG_ENTRY_RE.match(stripped) \
+                or _JSX_OPENING_RE.match(stripped):
             kind = "declaration"
         if start <= index <= end:
             kinds.append((kind, re.sub(r"\s+", " ", stripped)))
@@ -4286,7 +4393,24 @@ _IDIOM_LINE_RE = re.compile(
     r"virtual|final|abstract|async|sealed)"
     r"(?:\s+(?:public|private|protected|internal|static|"
     r"override|virtual|final|abstract|async|sealed))*"
-    r"\s+[\w<>\[\]?]+\s+\w+\s*\([^)]*\)\s*=>[^;]+;$)")
+    r"\s+[\w<>\[\]?]+\s+\w+\s*\([^)]*\)\s*=>[^;]+;$"
+    # Round 4 generic-fragment idiom: the React effect
+    # active/mounted flag and its cleanup, an empty-collection
+    # initialisation, and a ternary continuation line. Every
+    # screen/rule carries the same few; a span made of them is
+    # scaffold, not a copied logic unit. The bodies they frame
+    # (fetches, checks, handlers) stay substantive.
+    r"|(?:let|var|const)\s+(?:active|mounted|cancelled|canceled"
+    r"|isMounted|isActive)\s*=\s*(?:true|false)\s*;?$"
+    r"|(?:active|mounted|cancelled|canceled|isMounted|isActive)"
+    r"\s*=\s*(?:true|false)\s*;?$"
+    r"|return\s*\(\s*\)\s*=>\s*\{\s*$"
+    r"|use(?:Effect|LayoutEffect|Memo|Callback)\s*\(\s*"
+    r"\(\s*\)\s*=>\s*\{\s*$"
+    r"|\}\s*,\s*\[[^\]]*\]\s*\)\s*;?$"
+    r"|[A-Za-z_]\w*\s*=\s*(?:\[\]|\{\}|set\(\)|list\(\)"
+    r"|dict\(\))\s*;?$"
+    r"|[?:]\s+[^;]+;?$)")
 
 # Constructor field assignment from the same-named parameter:
 # `this.mask = mask;`, `_defaultState = defaultState;`,
@@ -4676,7 +4800,26 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
                         or (stats["nonblank"] >= 6
                             and stats["code_all"] <= 4
                             and stats["total"] * 2 < stats["nonblank"]
-                            and stats["ratio"] < 0.85)):
+                            and stats["ratio"] < 0.85)
+                        # Round 4 imports+config scaffold: an
+                        # entrypoint/init block (imports plus a
+                        # config object, <=2 logic lines) is
+                        # per-app setup, not duplicated logic.
+                        or (stats["code"] <= 2
+                            and stats["import"] >= 2
+                            and stats["declaration"] <= 6
+                            and span <= 14)
+                        # Round 4 inflated token-shape match: a
+                        # long claimed span whose exact common
+                        # substance is a few generic lines at
+                        # low similarity is not a copied block
+                        # (claimed 58 lines, exact ratio 0.23).
+                        # A long span with substantial exact
+                        # overlap stays, at honest severity.
+                        or (span >= 20
+                            and stats["ratio"] < 0.35
+                            and stats["code"] <= 6
+                            and stats["total"] <= 16)):
                     continue
         clones.append((regions[0], regions[1], span))
 
@@ -4772,6 +4915,38 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
                 parent[find(i)] = find(j)
                 continue
             if not same_pair:
+                # Boilerplate-shape duplicate (round 4): a small
+                # clone whose region overlaps half of itself with
+                # a region of another clone in a shared file, and
+                # whose overlapping text is the same boilerplate
+                # (>=3 identical lines — an error-class __init__,
+                # an ApiError shape, an email input already
+                # clustered with a third copy), joins that cluster
+                # instead of pairwise re-reporting it. Distinct
+                # neighbouring clones overlap without sharing the
+                # identical text and stay separate; a large clone
+                # is never absorbed this way.
+                smaller = i if clones[i][2] <= clones[j][2] else j
+                if ratio >= 0.5 and clones[smaller][2] <= 16:
+                    shared_identical = 0
+                    for a in clones[i][:2]:
+                        for b in clones[j][:2]:
+                            if a[0] != b[0] \
+                                    or overlap_lines(a, b) == 0:
+                                continue
+                            kinds_a = _clone_line_kinds(
+                                root, a[0], a[1], a[2]) or []
+                            kinds_b = _clone_line_kinds(
+                                root, b[0], b[1], b[2]) or []
+                            remaining = [text for _k, text in kinds_b
+                                         if text]
+                            for _k, text in kinds_a:
+                                if text and text in remaining:
+                                    remaining.remove(text)
+                                    shared_identical += 1
+                    if shared_identical >= 3:
+                        parent[find(i)] = find(j)
+                        absorbed.add(smaller)
                 continue
             # Align regions by file: (region in pair[0], pair[1]).
             aligned = []
@@ -5105,10 +5280,12 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
         # line must not anchor a Medium finding whose real
         # duplication is between implementations.
         region_score: dict[tuple, int] = {}
+        all_stats: list[dict] = []
         for regions_pair in stat_regions:
             stats = _identical_clone_stats(root, regions_pair)
             if stats is None:
                 continue
+            all_stats.append(stats)
             score = _stats_rank(stats)[0]
             for rel, start, _end in regions_pair:
                 key = (rel, start)
@@ -5127,33 +5304,87 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
         # code in its union stats and stays; a fuller mirrored
         # declaration block (identical declaration >= 2) with a
         # near-identical body stays Low.
+        #
+        # Round 4: declaration lines no longer count as code, so
+        # this drop now also removes type/dataclass/ORM/router
+        # declaration scaffold and signature-only clusters. The
+        # one exception is a LARGE identical declaration/config
+        # surface (>=16 identical declaration lines inside >=20
+        # identical lines at high similarity — a duplicated
+        # theme-token/payload type file): that is a real
+        # duplicated surface that drifts, kept at Medium below.
+        def _large_declaration(stats: dict) -> bool:
+            return (stats["declaration"] >= 16
+                    and stats["total"] >= 20
+                    and stats["ratio"] >= 0.75)
+
         if readable_any and best_stats is not None and (
                 best_stats["code_present"] == 0
                 or (best_stats["code_all"] == 0
                     and best_stats["norm_code"] == 0
-                    and best_stats["declaration"] <= 1)):
+                    and best_stats["declaration"] <= 1)
+                # Round 4 small scaffold cluster: no identical
+                # logic at all and only a few identical
+                # declaration/frame lines (modal backdrop
+                # opening, choice-pills opening, effect frame).
+                # A cluster with even one identical logic line
+                # (delegate parity, a form field) stays Low.
+                or (best_stats["code_all"] == 0
+                    and best_stats["norm_code"] == 0
+                    and best_stats["declaration"] <= 3
+                    and best_stats["total"] <= 6
+                    and best_stats["ratio"] < 0.85)) \
+                and not any(_large_declaration(s) for s in all_stats):
             continue
         if readable_any and best_stats is not None:
             display_lines = max(union_lines, max_lines)
-            severity = "Medium" if (
-                best_stats["code"] >= _JSCPD_MEDIUM_SUBSTANTIVE
-                or (best_stats["norm_code"]
-                    >= _JSCPD_MEDIUM_SUBSTANTIVE
-                    and best_stats["ratio"] >= 0.8)
-                or (best_stats["code"]
-                    >= _JSCPD_MEDIUM_LINES_SUBSTANTIVE
-                    and best_stats["total"] >= _JSCPD_MEDIUM_LINES - 1
-                    and best_stats["ratio"] >= 0.75
-                    # Code density: a small helper loop padded
-                    # with braces (5 code lines in a 14-line span)
-                    # is Low; 5 logic lines in a 9-line span is
-                    # Medium. Brace lines must not inflate total.
-                    and best_stats["code"] * 2
-                    >= best_stats["nonblank"]
-                    and best_stats["code"]
-                    >= best_stats["declaration"]
-                    + best_stats["comment"] + 3)
-            ) else "Low"
+            # Exact-common display (round 4): the claimed span
+            # of a token-shape match can be several times the
+            # lines actually identical (claimed 124, exact 35);
+            # never claim more duplicated lines than the exact
+            # common substance (identifier-normalised lines
+            # count for renamed-variable mirrored logic).
+            exact_lines = max(
+                (s["total"] + (s["norm_code"] - s["code"]
+                               if s["ratio"] >= 0.8 else 0)
+                 for s in all_stats), default=0)
+            if exact_lines >= 3:
+                display_lines = min(display_lines, exact_lines)
+            # Severity scales by exact-common substantive lines
+            # with a minimum exact-overlap ratio for Medium
+            # (round 4): a claimed span whose token similarity
+            # is generic-syntax shape (ratio 0.23-0.28) is Low
+            # however long jscpd claims it is. Any stat region
+            # (single clone or tiling union) may earn Medium;
+            # the inflated union alone cannot.
+            def _medium(stats: dict) -> bool:
+                if _large_declaration(stats):
+                    return True
+                if stats["ratio"] < 0.4:
+                    return False
+                return (
+                    stats["code"] >= _JSCPD_MEDIUM_SUBSTANTIVE
+                    or (stats["norm_code"]
+                        >= _JSCPD_MEDIUM_SUBSTANTIVE
+                        and stats["ratio"] >= 0.8)
+                    or (stats["code"]
+                        >= _JSCPD_MEDIUM_LINES_SUBSTANTIVE
+                        and stats["total"]
+                        >= _JSCPD_MEDIUM_LINES - 1
+                        and stats["ratio"] >= 0.75
+                        # Code density: a small helper loop
+                        # padded with braces (5 code lines in a
+                        # 14-line span) is Low; 5 logic lines in
+                        # a 9-line span is Medium. Brace lines
+                        # must not inflate total.
+                        and stats["code"] * 2
+                        >= stats["nonblank"]
+                        and stats["code"]
+                        >= stats["declaration"]
+                        + stats["comment"] + 3))
+
+            severity = "Medium" if any(
+                _medium(s) for s in all_stats) else "Low"
         elif readable_any:
             display_lines = max(union_lines, max_lines)
             severity = "Medium" if (
