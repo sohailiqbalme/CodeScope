@@ -536,7 +536,8 @@ def trivy_db_update(timeout: int = 600) -> dict:
 # ------------------------------------------------------------ run core
 
 def _run_one(binary: str, args: list[str], root: Path, timeout: int,
-             handle: ToolRunHandle | None = None) -> dict:
+             handle: ToolRunHandle | None = None,
+             usable_stdout: str = "json") -> dict:
     """Run one command; return the standard result dict.
 
     Popen in its own process group (start_new_session=True) so a
@@ -601,16 +602,34 @@ def _run_one(binary: str, args: list[str], root: Path, timeout: int,
             "stdout": stdout or "", "stderr": stderr or "",
             "elapsed": round(elapsed, 2), "skipped_reason": reason,
         }
-    # Non-zero exit with usable JSON on stdout counts as success:
-    # linters/scanners exit 1 when they find issues.
-    ok = proc.returncode == 0 or _looks_like_json(stdout)
+    # Non-zero exit with usable output counts as success:
+    # linters/scanners exit 1 when they find issues. Usable means
+    # JSON for most tools, non-empty CSV for Lizard, and for the
+    # report-file tools (gitleaks/jscpd) an exit code of 0/1 —
+    # the caller then confirms the report itself. Anything else
+    # is a tool FAILURE and must surface as a skipped reason,
+    # never silently as "done with 0 findings" (round 3: Biome
+    # OOM-killed at exit 137, scan reported done, no warning,
+    # skipped_checks empty).
+    if usable_stdout == "text":
+        usable = bool((stdout or "").strip())
+    elif usable_stdout == "report":
+        usable = proc.returncode in (0, 1)
+    else:
+        usable = _looks_like_json(stdout)
+    ok = proc.returncode == 0 or usable
+    skipped_reason = None
+    if not ok:
+        skipped_reason = (
+            f"failed (exit code {proc.returncode}) — "
+            f"its findings are missing from this scan")
     return {
         "ok": ok,
         "returncode": proc.returncode,
         "stdout": stdout,
         "stderr": stderr,
         "elapsed": round(elapsed, 2),
-        "skipped_reason": None,
+        "skipped_reason": skipped_reason,
     }
 
 
@@ -635,7 +654,7 @@ def _run_gitleaks(binary: str, root: Path, timeout: int,
             ["dir", "--redact", "--report-format", "json",
              "--report-path", report_path,
              str(target if target is not None else root)],
-            root, timeout, handle=handle,
+            root, timeout, handle=handle, usable_stdout="report",
         )
         result["command"] = (
             "gitleaks dir --redact --report-format json "
@@ -647,10 +666,19 @@ def _run_gitleaks(binary: str, root: Path, timeout: int,
             text = Path(report_path).read_text(encoding="utf-8")
         except OSError as exc:
             logger.warning("could not read gitleaks report %s: %s", report_path, exc)
-            return result
+            text = ""
         if _looks_like_json(text):
             result["stdout"] = text
             result["ok"] = True
+            result["skipped_reason"] = None
+        elif result.get("returncode") not in (0, None):
+            # No usable report: surface the failure, never a
+            # silent clean result.
+            result["ok"] = False
+            result["skipped_reason"] = (
+                f"failed (exit code {result.get('returncode')}, "
+                f"no usable report) — its findings are missing "
+                f"from this scan")
         return result
     finally:
         try:
@@ -672,13 +700,27 @@ def _run_jscpd(binary: str, root: Path, timeout: int,
     """
     out_dir = tempfile.mkdtemp(prefix="codescope-jscpd-")
     try:
+        # Generated/vendored trees are not duplication input
+        # (round 3: dist/ bundles embedding their own source,
+        # wwwroot/lib copies, minified/bundle variants). The
+        # normalizer drops such findings too; keeping them out
+        # of the input also bounds the work.
+        ignores = ",".join((
+            "**/dist/**", "**/build/**", "**/node_modules/**",
+            "**/wwwroot/lib/**", "**/vendor/**",
+            "**/third_party/**", "**/*.min.js", "**/*.min.css",
+            "**/*.bundle.js", "**/*.bundle.css",
+        ))
         result = _run_one(
             binary,
             [".", "--reporters", "json", "--min-tokens", "20",
+             "--ignore", ignores,
              "--output", out_dir],
-            root, timeout, handle=handle,
+            root, timeout, handle=handle, usable_stdout="report",
         )
-        result["command"] = "jscpd . --reporters json --min-tokens 20 --output <tmpdir>"
+        result["command"] = ("jscpd . --reporters json --min-tokens 20 "
+                             "--ignore <generated/vendored> "
+                             "--output <tmpdir>")
         if result.get("skipped_reason"):
             return result
         report_path = Path(out_dir) / "jscpd-report.json"
@@ -686,11 +728,210 @@ def _run_jscpd(binary: str, root: Path, timeout: int,
             if report_path.is_file():
                 result["stdout"] = report_path.read_text(encoding="utf-8")
                 result["ok"] = True
+                result["skipped_reason"] = None
         except OSError as exc:
             logger.warning("could not read jscpd report %s: %s", report_path, exc)
+        if not result.get("stdout") \
+                and result.get("returncode") not in (0, None):
+            result["ok"] = False
+            result["skipped_reason"] = (
+                f"failed (exit code {result.get('returncode')}, "
+                f"no usable report) — its findings are missing "
+                f"from this scan")
         return result
     finally:
         shutil.rmtree(out_dir, ignore_errors=True)
+
+
+_BIOME_EXTENSIONS = frozenset({
+    ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts",
+    ".css", ".scss", ".json", ".jsonc", ".vue", ".svelte",
+    ".astro", ".graphql", ".gql", ".grit",
+})
+_BIOME_SKIP_DIRS = frozenset(SCAN_EXCLUDES) | {
+    "dist", "build", "vendor", "vendored", "third_party",
+    "third-party", "extern", "external", "deps", "_vendor",
+    ".tox", "site-packages", "venv",
+}
+
+
+def _biome_targets(root: Path) -> list[str]:
+    """Files Biome should check, generated/vendored input excluded.
+
+    Biome has no ignore-glob CLI flag, and running it on "."
+    made it lint vendored wwwroot/lib libraries, dist bundles
+    and minified variants (round 3: 587 findings on non-project
+    code in one repo, and an OOM kill at exit 137 in another).
+    Enumerate the files Biome handles and the normalizer keeps,
+    skipping generated/vendored trees and min/bundle files; the
+    project's own biome.json still applies to explicit paths.
+    Documentation assets (.md/.html/.yaml/.svg) are excluded
+    here because the normalizer drops those findings anyway.
+    """
+    targets: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        rel_dir = Path(dirpath).relative_to(root)
+        parts = [part.lower() for part in rel_dir.parts]
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in _BIOME_SKIP_DIRS
+            and not (parts and parts[-1] == "wwwroot"
+                     and d.lower() == "lib")
+        ]
+        for filename in sorted(filenames):
+            if Path(filename).suffix.lower() not in _BIOME_EXTENSIONS:
+                continue
+            if re.search(r"\.(?:min|bundle)\.(?:js|mjs|cjs|css)$",
+                         filename, re.IGNORECASE):
+                continue
+            path = Path(dirpath) / filename
+            try:
+                if path.stat().st_size > 1024 * 1024:
+                    continue  # Biome's own default max file size
+            except OSError:
+                continue
+            targets.append(path.relative_to(root).as_posix())
+    return sorted(targets)
+
+
+# Biome chunk budgets (round 3 phase 2b): pack by BYTES, not
+# file count. A count-based chunk put a 546 KB library file and
+# an 815 KB test file in one invocation with everything else;
+# under parallel load that single chunk exceeded the whole
+# 300 s tool timeout and every Biome finding was lost. A chunk
+# is at most ~256 KB / 100 files; a larger file runs alone, so
+# it can only ever cost its own findings.
+_BIOME_CHUNK_BYTES = 256 * 1024
+_BIOME_CHUNK_FILES = 100
+
+
+def _biome_chunks(targets: list[str],
+                  sizes: dict[str, int]) -> list[list[str]]:
+    """Size-aware Biome chunks (see budget comment above).
+
+    Deterministic: targets keep their sorted order, packed
+    greedily; a file larger than the byte budget forms a
+    single-file chunk.
+    """
+    chunks: list[list[str]] = []
+    chunk: list[str] = []
+    chunk_bytes = 0
+    for target in targets:
+        size = sizes.get(target, 0)
+        if chunk and (chunk_bytes + size > _BIOME_CHUNK_BYTES
+                      or len(chunk) >= _BIOME_CHUNK_FILES):
+            chunks.append(chunk)
+            chunk, chunk_bytes = [], 0
+        chunk.append(target)
+        chunk_bytes += size
+        if size > _BIOME_CHUNK_BYTES:
+            chunks.append(chunk)
+            chunk, chunk_bytes = [], 0
+    if chunk:
+        chunks.append(chunk)
+    return chunks
+
+
+def _run_biome(binary: str, root: Path, timeout: int,
+               handle: ToolRunHandle | None = None) -> dict:
+    """Biome on explicit targets (see _biome_targets), chunked.
+
+    Diagnostics from every chunk merge into one JSON payload in
+    Biome's own shape. Chunking is size-aware (_biome_chunks)
+    with a per-chunk timeout budget inside the overall tool
+    timeout: a chunk that times out or crashes is split and
+    retried file-by-file, and only a file that fails alone is
+    skipped — with a warning naming it, never silently — so
+    one oversized/slow file cannot take every other file's
+    findings with it (phase 2b). If NO chunk succeeds, the
+    whole tool fails with a skipped reason as before.
+    Cancellation still aborts immediately.
+    """
+    targets = _biome_targets(root)
+    if not targets:
+        return {"ok": True, "returncode": 0,
+                "stdout": json.dumps({"diagnostics": []}),
+                "stderr": "", "elapsed": 0.0,
+                "skipped_reason": None,
+                "command": "biome check --reporter=json <targets>"}
+    sizes = {}
+    for target in targets:
+        try:
+            sizes[target] = (root / target).stat().st_size
+        except OSError:
+            sizes[target] = 0
+    diagnostics: list = []
+    skipped_files: list[str] = []
+    returncode = 0
+    succeeded = 0
+    started = time.monotonic()
+    deadline = started + timeout
+    last_failure: dict | None = None
+
+    def run_chunk(chunk: list[str]) -> dict | None:
+        """Run one chunk; return a failure result to propagate
+        (cancellation), else None. Splits failed multi-file
+        chunks; records single-file failures as skipped."""
+        nonlocal returncode, succeeded, last_failure
+        remaining = deadline - time.monotonic()
+        if remaining <= 1:
+            skipped_files.extend(chunk)
+            return None
+        # Per-chunk budget: no chunk may consume the whole tool
+        # timeout while other chunks wait.
+        cap = max(30, timeout // 3) if len(chunk) > 1 \
+            else max(60, timeout // 2)
+        result = _run_one(
+            binary, ["check", "--reporter=json", *chunk],
+            root, max(1, int(min(remaining, cap))), handle=handle)
+        if result.get("skipped_reason"):
+            if str(result["skipped_reason"]).startswith("cancelled"):
+                return result
+            last_failure = result
+            if len(chunk) > 1 and deadline - time.monotonic() > 5:
+                middle = len(chunk) // 2
+                return run_chunk(chunk[:middle]) \
+                    or run_chunk(chunk[middle:])
+            skipped_files.extend(chunk)
+            return None
+        succeeded += 1
+        returncode = result.get("returncode") or returncode
+        try:
+            payload = json.loads(result.get("stdout") or "{}")
+        except ValueError:
+            payload = {}
+        diagnostics.extend(payload.get("diagnostics") or [])
+        return None
+
+    for chunk in _biome_chunks(targets, sizes):
+        failure = run_chunk(chunk)
+        if failure is not None:
+            failure["elapsed"] = round(time.monotonic() - started, 2)
+            failure["command"] = "biome check --reporter=json <targets>"
+            return failure
+    elapsed = round(time.monotonic() - started, 2)
+    if succeeded == 0:
+        failure = last_failure or {
+            "ok": False, "returncode": None, "stdout": "",
+            "stderr": "", "skipped_reason": f"timeout after {timeout}s"}
+        failure["elapsed"] = elapsed
+        failure["command"] = "biome check --reporter=json <targets>"
+        return failure
+    result = {"ok": True, "returncode": returncode,
+              "stdout": json.dumps({"diagnostics": diagnostics}),
+              "stderr": "", "elapsed": elapsed,
+              "skipped_reason": None,
+              "command": "biome check --reporter=json <targets>"}
+    if skipped_files:
+        named = ", ".join(skipped_files[:5])
+        if len(skipped_files) > 5:
+            named += f", and {len(skipped_files) - 5} more"
+        result["biome_warning"] = (
+            f"Biome skipped {len(skipped_files)} file(s) that "
+            f"timed out or failed alone ({named}) — findings "
+            f"for those files are missing from this scan; all "
+            f"other Biome findings are included.")
+    return result
 
 
 # Command builders per tool: (binary, argv) with cwd=root, target ".".
@@ -742,6 +983,8 @@ def _run_tool(key: str, root: Path, timeout: int,
         return _run_gitleaks(binary, root, timeout, handle=handle)
     if key == "jscpd":
         return _run_jscpd(binary, root, timeout, handle=handle)
+    if key == "biome":
+        return _run_biome(binary, root, timeout, handle=handle)
     _binary_name, args = _commands(root)[key]
     result = _run_one(binary, args, root, timeout, handle=handle)
     result["command"] = " ".join([BINARIES[key], *args])
@@ -925,7 +1168,7 @@ def _run_lizard(root: Path, timeout: int, handle: ToolRunHandle | None,
     versions = tool_versions_fp(versions_fp or "", "lizard", project_fps)
     if cache is None or project_id is None or rule_files is None:
         result = _run_one(binary, ["--csv", "."], root, timeout,
-                          handle=handle)
+                          handle=handle, usable_stdout="text")
         result["command"] = "lizard --csv ."
         return result
     # The file universe is the rule-run list; fingerprints come from
@@ -949,7 +1192,7 @@ def _run_lizard(root: Path, timeout: int, handle: ToolRunHandle | None,
                 "findings": findings, "cached": True,
                 "cached_findings": len(findings)}
     result = _run_one(binary, ["--csv", *targets], root, timeout,
-                      handle=handle)
+                      handle=handle, usable_stdout="text")
     result["command"] = "lizard --csv " + " ".join(targets[:3]) + (
         " ..." if len(targets) > 3 else "")
     if result.get("skipped_reason"):
@@ -1105,6 +1348,13 @@ def _run_osv(root: Path, timeout: int, handle: ToolRunHandle | None,
     def _run(args):
         result = _run_one(binary, args, root, timeout, handle=handle)
         result["command"] = " ".join([BINARIES["osv"], *args])
+        if result.get("returncode") == 128 and "No package sources" \
+                in (result.get("stderr") or ""):
+            # No manifests in the project: a clean no-op, not a
+            # tool failure (OSV-Scanner exits 128 for it).
+            result["ok"] = True
+            result["skipped_reason"] = None
+            result["stdout"] = '{"results": []}'
         return result
 
     args = ["scan", "-r", ".", "--format", "json"]
@@ -1129,6 +1379,37 @@ def _run_osv(root: Path, timeout: int, handle: ToolRunHandle | None,
     return result
 
 
+# Remote dependency-resolution failures (phase 2b): Trivy
+# resolves some ecosystems (Maven pom.xml without a local ~/.m2
+# cache) by fetching from the remote repository during the
+# scan; a rate-limit (429) or network failure there aborts the
+# WHOLE scan with exit 1 and no JSON — every Trivy finding
+# lost, reproducibly, until the remote block clears. The
+# honest fallback is one retry with --offline-scan (no API
+# requests to identify dependencies): local manifests still
+# scan, only remotely-resolved transitive identification is
+# skipped, and a warning says so. Other failures (bad config,
+# crash) do not retry — they would fail identically offline.
+_TRIVY_REMOTE_FAILURE_RE = re.compile(
+    r"remote .* repository returned|429 Too Many Requests"
+    r"|failed to (?:fetch|download|resolve).*"
+    r"(?:repository|registry|maven|pom)"
+    r"|dial tcp|connection (?:refused|reset)|i/o timeout"
+    r"|no such host|TLS handshake|network is unreachable",
+    re.IGNORECASE)
+
+
+def _trivy_remote_failure(result: dict) -> bool:
+    """True when a failed Trivy run died on remote resolution."""
+    if result.get("ok") or _looks_like_json(result.get("stdout") or ""):
+        return False
+    if str(result.get("skipped_reason") or "").startswith(
+            ("cancelled", "timeout")):
+        return False
+    return bool(_TRIVY_REMOTE_FAILURE_RE.search(
+        result.get("stderr") or ""))
+
+
 def _run_trivy(root: Path, timeout: int, handle: ToolRunHandle | None) -> dict:
     """Trivy whole-project, with --skip-db-update when a DB exists.
 
@@ -1139,7 +1420,10 @@ def _run_trivy(root: Path, timeout: int, handle: ToolRunHandle | None) -> dict:
     instead of silently serving old vulnerability data. Splitting
     the scanners is NOT a win (measured: vuln-only 0.2 s +
     misconfig/secret/license 4.8 s > combined 3.0 s), so all four
-    scanners still run together.
+    scanners still run together. --skip-version-check keeps the
+    scan off the network for update notices; a remote
+    dependency-resolution failure retries once offline with a
+    warning (see _TRIVY_REMOTE_FAILURE_RE).
     """
     binary = _resolve_binary("trivy")
     if binary is None:
@@ -1148,11 +1432,33 @@ def _run_trivy(root: Path, timeout: int, handle: ToolRunHandle | None) -> dict:
                 "command": None}
     db = trivy_db_info()
     args = ["fs", "--format", "json",
-            "--scanners", "vuln,misconfig,secret,license"]
+            "--scanners", "vuln,misconfig,secret,license",
+            "--skip-version-check"]
     if db is not None:
         args.append("--skip-db-update")
     args += ["--skip-dirs", ",".join(SCAN_EXCLUDES), "."]
     result = _run_one(binary, args, root, timeout, handle=handle)
+    if _trivy_remote_failure(result):
+        offline_args = [*args[:-1], "--offline-scan", "."]
+        offline = _run_one(binary, offline_args, root, timeout,
+                           handle=handle)
+        offline["elapsed"] = round(
+            (result.get("elapsed") or 0.0)
+            + (offline.get("elapsed") or 0.0), 2)
+        if offline.get("ok") or _looks_like_json(
+                offline.get("stdout") or ""):
+            offline["trivy_offline_fallback"] = (
+                "Trivy could not resolve dependencies remotely "
+                "(repository rate-limit or network failure); "
+                "re-ran with --offline-scan, so remotely-"
+                "resolved transitive dependencies may be "
+                "missing from its findings.")
+            result, args = offline, offline_args
+        else:
+            # Offline also failed: surface the offline failure
+            # (the more local, diagnosable one) with both
+            # elapsed times accounted.
+            result, args = offline, offline_args
     result["command"] = " ".join([BINARIES["trivy"], *args])
     result["trivy_db"] = db
     return result
@@ -1338,6 +1644,9 @@ def run_all(root, timeout: int = TOOL_TIMEOUT, profiler=None, cache=None,
             _emit(key, "timeout", {"elapsed": result.get("elapsed", 0.0)})
         elif skipped.startswith("cancelled"):
             _emit(key, "cancelled", {})
+        elif skipped.startswith("failed"):
+            _emit(key, "error", {"reason": skipped,
+                                 "elapsed": result.get("elapsed", 0.0)})
         elif skipped:
             _emit(key, "skipped", {"reason": skipped})
         else:
@@ -1374,7 +1683,9 @@ def run_all(root, timeout: int = TOOL_TIMEOUT, profiler=None, cache=None,
             if result.get("cached"):
                 status = "cached"
             else:
-                status = ("skipped" if skipped
+                status = ("error" if skipped and skipped.startswith(
+                              ("failed", "timeout"))
+                          else "skipped" if skipped
                           else "ok" if result.get("ok") else "error")
             profiler.record(
                 f"tool_{key}",

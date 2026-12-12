@@ -233,34 +233,70 @@ def test_jscpd_license_header_duplicate_dropped(tmp_path):
 
 def test_jscpd_duplicate_past_the_header_is_kept(tmp_path):
     """jscpd: a duplicate that starts in the header but runs past it
-    into real code is still reported — the filter must not hide real
-    duplication that happens to start at line 1."""
-    (tmp_path / "A.java").write_text(_APACHE_HEADER, encoding="utf-8")
+    into identical real code is still reported — the filter must
+    not hide real duplication that happens to start at line 1.
+    (Superseded phase 2b: header + class/signature scaffold with
+    zero identical code lines drops, like the header alone; the
+    identical method body below is what keeps this clone.)"""
+    body = ("    public int run(int value) {\n"
+            "        int result = value * 2;\n"
+            "        result = result + offset;\n"
+            "        log(result);\n"
+            "        return result;\n"
+            "    }\n")
+    (tmp_path / "A.java").write_text(
+        _APACHE_HEADER.replace("    public void run() {}\n", body),
+        encoding="utf-8")
     (tmp_path / "B.java").write_text(
-        _APACHE_HEADER.replace("public class A", "public class B"),
+        _APACHE_HEADER.replace("public class A", "public class B")
+        .replace("    public void run() {}\n", body),
         encoding="utf-8",
     )
     findings = normalizer.normalize(
         "jscpd",
         _jscpd_raw2(str(tmp_path / "A.java"), str(tmp_path / "B.java"),
-                    lines=12, first_start=1, second_start=1),
+                    lines=17, first_start=1, second_start=1),
         tmp_path,
     )
     assert len(findings) == 1, "header-plus-code duplicate was dropped"
+    # Header + signature scaffold only (no identical body) drops.
+    (tmp_path / "C.java").write_text(_APACHE_HEADER, encoding="utf-8")
+    (tmp_path / "D.java").write_text(
+        _APACHE_HEADER.replace("public class A", "public class D"),
+        encoding="utf-8")
+    findings = normalizer.normalize(
+        "jscpd",
+        _jscpd_raw2(str(tmp_path / "C.java"), str(tmp_path / "D.java"),
+                    lines=12, first_start=1, second_start=1),
+        tmp_path,
+    )
+    assert findings == [], "header-plus-scaffold duplicate was kept"
 
 
 def test_jscpd_mid_file_duplicate_kept(tmp_path):
-    """jscpd: a duplicate in the middle of two files is real
-    duplication, even when both files also share a header."""
-    (tmp_path / "A.java").write_text(_APACHE_HEADER, encoding="utf-8")
+    """jscpd: a duplicate of identical logic in the middle of two
+    files is real duplication, even when both files also share a
+    header. (Superseded phase 2b: the old fixture's mid-file span
+    was class/signature scaffold with zero identical code lines,
+    which now drops; identical logic lines keep it.)"""
+    body = ("    public int run(int value) {\n"
+            "        int result = value * 2;\n"
+            "        result = result + offset;\n"
+            "        log(result);\n"
+            "        return result;\n"
+            "    }\n")
+    (tmp_path / "A.java").write_text(
+        _APACHE_HEADER.replace("    public void run() {}\n", body),
+        encoding="utf-8")
     (tmp_path / "B.java").write_text(
-        _APACHE_HEADER.replace("public class A", "public class B"),
+        _APACHE_HEADER.replace("public class A", "public class B")
+        .replace("    public void run() {}\n", body),
         encoding="utf-8",
     )
     findings = normalizer.normalize(
         "jscpd",
         _jscpd_raw2(str(tmp_path / "A.java"), str(tmp_path / "B.java"),
-                    lines=6, first_start=10, second_start=10),
+                    lines=7, first_start=10, second_start=10),
         tmp_path,
     )
     assert len(findings) == 1, "mid-file duplicate was dropped"

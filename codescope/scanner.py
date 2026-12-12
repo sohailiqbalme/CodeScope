@@ -12,6 +12,7 @@ Never executes scanned code. Timeouts come from config.
 """
 from __future__ import annotations
 
+import json
 import logging
 import shutil
 import tempfile
@@ -345,6 +346,43 @@ def _timeout_text(seconds: int) -> str:
     return f"{seconds}s"
 
 
+def _tool_failure(tool: str, result: dict) -> tuple[str, dict] | None:
+    """(warning, skipped_checks entry) for a failed tool, or None.
+
+    A tool stage that errored, timed out, or was not installed
+    must surface in BOTH the scan warnings and skipped_checks —
+    never as a silent "done" with zero findings from that tool
+    (round 3: Biome OOM-killed at exit 137, scan done,
+    skipped_checks=[], no warning). Mode-skipped tools are
+    already listed by the mode and are not failures; a user
+    cancel is not a failure either. A result with ok=False and
+    no skipped_reason (older/other runners) is still a failure:
+    the exit code names it.
+    """
+    if result.get("mode_skipped"):
+        return None
+    skipped = result.get("skipped_reason") or ""
+    if skipped.startswith("cancelled"):
+        return None
+    if not skipped and result.get("ok", True):
+        return None
+    display = _TOOL_DISPLAY_NAMES.get(tool, tool)
+    if skipped.startswith("timeout"):
+        reason = (f"{display} timed out after "
+                  f"{_timeout_text(TOOL_TIMEOUT)} — its findings "
+                  f"are missing from this scan.")
+    elif skipped:
+        reason = f"{display} skipped: {skipped}"
+        if "missing from this scan" not in reason:
+            reason += " — its findings are missing from this scan."
+    else:
+        reason = (f"{display} failed (exit code "
+                  f"{result.get('returncode')}) — its findings "
+                  f"are missing from this scan.")
+    entry = {"check": tool, "label": display, "reason": reason}
+    return reason, entry
+
+
 def _warn_trivy_uv_lock(conn, scan_id: int, warnings: list[str]) -> None:
     """Warn when Trivy reports nothing on a uv.lock that OSV flags.
 
@@ -544,6 +582,12 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
     track_b_error: dict = {}
     tool_results: dict[str, dict] = {}
     tool_warnings: list[str] = []
+    # Vulnerability findings from Trivy/OSV are held until both
+    # tools have reported, then merged across tools on advisory
+    # alias overlap (GHSA<->CVE) before writing — per-tool
+    # canonicalisation cannot merge a GHSA-only Trivy record
+    # with OSV's CVE report of the same advisory (phase 2b).
+    held_vuln_findings: list = []
     _handle = tool_handle if tool_handle is not None \
         else tools.ToolRunHandle()
 
@@ -576,18 +620,18 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
         """
         tool_results[tool] = result
         skipped = result.get("skipped_reason")
+        failure = _tool_failure(tool, result)
         if result.get("mode_skipped"):
             # Phase 12: the mode did not run this tool — it is
             # listed in the scan's skipped_checks, not a warning.
             pass
-        elif skipped:
-            if skipped.startswith("timeout"):
-                tool_warnings.append(
-                    f"{_TOOL_DISPLAY_NAMES.get(tool, tool)} timed out after "
-                    f"{_timeout_text(TOOL_TIMEOUT)} — its findings are"
-                    " missing from this scan.")
-            elif not skipped.startswith("cancelled"):
-                tool_warnings.append(f"{tool} skipped: {skipped}")
+        elif failure is not None:
+            # Failed / timed-out / missing tool: warning AND a
+            # skipped_checks entry, never silent (round 3).
+            warning, entry = failure
+            tool_warnings.append(warning)
+            if entry not in skipped_checks:
+                skipped_checks.append(entry)
         elif "findings" in result:
             # Per-file-cached tool (Semgrep / Lizard / Gitleaks):
             # findings arrive pre-normalised (cached + fresh). The
@@ -607,7 +651,15 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
                     tool_findings = normalizer.normalize(
                         tool, stdout, root)
                     st.findings = len(tool_findings)
-                    writer.add(tool_findings)
+                    if tool in ("trivy", "osv"):
+                        held_vuln_findings.extend(
+                            f for f in tool_findings
+                            if f.category == "vulnerability")
+                        writer.add(
+                            f for f in tool_findings
+                            if f.category != "vulnerability")
+                    else:
+                        writer.add(tool_findings)
             except Exception as exc:  # normalizer never raises, belt & braces
                 tool_warnings.append(
                     f"normalizer failed for {tool}: {exc}")
@@ -619,6 +671,10 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
                 "trivy-db-update` to refresh it.")
         if result.get("osv_offline_fallback"):
             tool_warnings.append(result["osv_offline_fallback"])
+        if result.get("trivy_offline_fallback"):
+            tool_warnings.append(result["trivy_offline_fallback"])
+        if result.get("biome_warning"):
+            tool_warnings.append(result["biome_warning"])
         if result.get("ruleset_warning"):
             tool_warnings.append(result["ruleset_warning"])
 
@@ -654,12 +710,30 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
         if track_b_thread is None:
             return {}
         track_b_thread.join()
+        # Both advisory tools have reported (or failed/been
+        # skipped): merge held vulnerability findings across
+        # tools and write them before finalisation.
+        if held_vuln_findings and writer is not None:
+            writer.add(normalizer.merge_advisory_findings(
+                held_vuln_findings))
+            held_vuln_findings.clear()
         exc = track_b_error.get("exc")
         if exc is not None:
             if isinstance(exc, tools.ToolCancelled):
                 raise exc
             warnings.append(f"tool run failed: {exc}")
         warnings.extend(tool_warnings)
+        # Persist any tool-failure skipped_checks entries added
+        # while Track B ran (the scan row was created with only
+        # the mode's list).
+        try:
+            conn.execute(
+                "UPDATE scans SET skipped_checks_json = ? WHERE id = ?",
+                (json.dumps(skipped_checks, separators=(",", ":")),
+                 scan_id))
+            conn.commit()
+        except Exception as exc:
+            logger.warning("could not persist skipped_checks: %s", exc)
         return tool_results
 
     def _live_findings() -> int:
@@ -668,15 +742,20 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
     def _syntax_error_for(rel: str, findings: list) -> str | None:
         """The raw parse error for *rel* when it has a SYNTAX finding.
 
-        The SYNTAX finding message is ``"Syntax error in {rel}: {error}"``
-        — strip the prefix so the event carries the real error (with
-        its line number) and nothing else. Returns None when the file
-        parsed cleanly. Files with no SYNTAX finding are unaffected.
+        The canonical SYNTAX message (normalizer.syntax_message)
+        ends ``" {rel}:{line} — {error}"`` — strip everything up
+        to the error so the event carries the real error (with
+        its line number) and nothing else. Returns None when the
+        file parsed cleanly. Files with no SYNTAX finding are
+        unaffected.
         """
-        prefix = f"Syntax error in {rel}: "
+        marker = f" {rel}:"
         for f in findings:
-            if f.rule_id == "SYNTAX" and f.message.startswith(prefix):
-                return f.message[len(prefix):]
+            if f.rule_id == "SYNTAX" and marker in f.message:
+                tail = f.message.split(marker, 1)[1]
+                if " — " in tail:
+                    return tail.split(" — ", 1)[1]
+                return tail
         return None
 
     def _publish_file_stages(rel_list, cache_state_for,
@@ -919,13 +998,16 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
                             [Path(f).as_posix() for f in files],
                             FILE_STATE_REUSED,
                             syntax_failed={
-                                rel: msg[len(prefix):]
+                                rel: err
                                 for rel, msg in conn.execute(
                                     "SELECT file, message FROM findings"
                                     " WHERE scan_id = ? AND rule_id ="
                                     " 'SYNTAX'", (reused_scan_id,)).fetchall()
-                                for prefix in [f"Syntax error in {rel}: "]
-                                if msg.startswith(prefix)})
+                                for err in [_syntax_error_for(
+                                    rel, [type("F", (), {
+                                        "rule_id": "SYNTAX",
+                                        "message": msg})()])]
+                                if err is not None})
                         cache_summary.update({
                             "hits": len(files), "misses": 0,
                             "hit_rate": 1.0, "analyzed": 0,

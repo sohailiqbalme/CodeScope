@@ -848,9 +848,10 @@ def test_jscpd_trivial_token_clone_dropped(tmp_path):
     findings = _jscpd(tmp_path, [("src/c.py", 1, "src/d.py", 1, 6)])
     assert len(findings) == 1
     assert findings[0].severity == "Low"
-    # One identical logic line at a shifted offset also keeps the
-    # clone: near-no identical substantive lines is the bar, and
-    # one real shared logic line clears it.
+    # Superseded phase 2b: ONE identical logic line among unlike
+    # lines at low token similarity is a shape coincidence, not
+    # duplication (the residual false clones shared 1-2 boilerplate
+    # lines); several identical logic lines keep the clone.
     _write(tmp_path, "src/e.py",
            "alpha = first()\nshared = compute(value)\nbeta = second()\n"
            "gamma = third()\ndelta = fourth()\n")
@@ -858,6 +859,14 @@ def test_jscpd_trivial_token_clone_dropped(tmp_path):
            "one = uno()\ntwo = dos()\nshared = compute(value)\n"
            "three = tres()\nfour = cuatro()\n")
     findings = _jscpd(tmp_path, [("src/e.py", 1, "src/f.py", 1, 5)])
+    assert findings == []
+    _write(tmp_path, "src/g.py",
+           "alpha = first()\nshared = compute(value)\n"
+           "total = shared + offset\nlog(total)\nreturn total\n")
+    _write(tmp_path, "src/h.py",
+           "one = uno()\nshared = compute(value)\n"
+           "total = shared + offset\nlog(total)\nreturn total\n")
+    findings = _jscpd(tmp_path, [("src/g.py", 1, "src/h.py", 1, 5)])
     assert len(findings) == 1
     assert findings[0].severity == "Low"
 
@@ -874,7 +883,10 @@ def _method_pair(root, extra_doc_lines):
     params = "".join(f"    :param arg{i}: argument {i}\n"
                      for i in range(9)) + (
               '    """\n'
-              '    return self._render(name)\n')
+              '    text = self._format(name, mode)\n'
+              '    text = text.strip()\n'
+              '    log(text)\n'
+              '    return self._render(text)\n')
     extra = "".join(f"    Extra explanation line {i}.\n"
                     for i in range(extra_doc_lines))
     _write(root, "src/a.py", "class A:\n    " + signature.replace(
@@ -892,7 +904,7 @@ def test_jscpd_docstring_fragment_beyond_gap_window_merges(tmp_path):
     _method_pair(tmp_path, extra_doc_lines=18)
     findings = _jscpd(tmp_path, [
         ("src/a.py", 2, "src/b.py", 2, 6),
-        ("src/a.py", 26, "src/b.py", 8, 11),
+        ("src/a.py", 26, "src/b.py", 8, 14),
     ])
     assert len(findings) == 1
     assert findings[0].severity == "Low"
@@ -912,14 +924,18 @@ def test_jscpd_distinct_neighbouring_clones_not_merged(tmp_path):
         ("src/a.py", 12, "src/b.py", 25, 10),
     ])
     assert len(findings) == 2
-    # A docstring fragment diverged beyond the bounded window is
-    # also separate: the merge does not reach arbitrarily far.
+    # A docstring fragment diverged beyond the bounded window does
+    # not merge arbitrarily far. (Superseded phase 2b: the lone
+    # signature fragment is scaffold with no identical code and
+    # drops; the body fragment remains its own finding. Within
+    # the window they tile into one, see the merge test above.)
     _method_pair(tmp_path, extra_doc_lines=40)
     findings = _jscpd(tmp_path, [
         ("src/a.py", 2, "src/b.py", 2, 6),
-        ("src/a.py", 48, "src/b.py", 8, 11),
+        ("src/a.py", 48, "src/b.py", 8, 14),
     ])
-    assert len(findings) == 2
+    assert len(findings) == 1
+    assert findings[0].line == 48
 
 
 def test_jscpd_idiom_span_not_inflated_to_medium(tmp_path):

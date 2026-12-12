@@ -68,9 +68,74 @@ Gitleaks: only the REDACTED values are ever used — the secret itself is
 never included in a Finding (the runner always passes --redact). The
 flagged source LINE is read only to recognise published sample /
 placeholder values; its contents never enter a Finding.
+
+Round 3 (10 fresh repos): underscore-prefixed context dirs
+(_examples/_testdata) and perf/ cap like example context;
+vendored/generated assets (wwwroot/lib, *.min/*bundle, dist
+bundles, bundler banners — codescope.vendored) drop; Biome parse
+errors report once per file (Low in test/fixture context,
+Critical in production) and proven custom-element selectors
+drop; jscpd severity/drop scale by IDENTICAL substantive lines
+(docstring/signature/banner scaffold and low-identical-ratio
+shape clones drop, contained fragments dedup, build-script
+boilerplate caps Low); Lizard whole-file IIFE wrappers cap Low;
+Semgrep mechanism checks extended (non-ActiveRecord
+attr_accessible, test/GET-only CSRF, static template source,
+path.Clean without a file sink, guarded/same-origin redirect,
+static/numeric/nil response writes + write/printf dedup,
+http.request client, location.href navigation, escaped RegExp,
+build-CLI argv paths, non-string format first argument, Jinja2
+autoescape, own-generated eval, whitelist-guarded import, uv
+exclude-newer already set, validated CreateSpan count, fixed-
+suffix reflection, test Path.Combine, docs localhost sample
+secrets); Trivy dev/test Dockerfile caps (no CMD/ENTRYPOINT),
+nested/cross-tool Kubernetes dedup, and GHSA/CVE advisory alias
+canonicalisation. Production shapes keep full severity
+throughout; every mechanism is pinned both directions in
+tests/test_round3_tools.py.
+
+Round 3 phase 2b (residual re-verification): jscpd regions use
+each side's real end line (not the claimed span on both sides),
+header/Javadoc/interface-scaffold clones with no duplicated
+substantive code drop consistently, low-identical shape clones
+drop by identical-code + token-similarity, renamed-variable
+mirrored logic keeps via identifier-normalised identical lines,
+contained fragments dedup at cluster level, and Medium needs
+more identical code; parse/syntax errors in test-fixture DATA
+(fixtures/testdata/test resources/static test assets) drop,
+while production syntax stays Critical and test-source syntax
+stays Low, and Biome/Ruff/own SYNTAX reports of one unparseable
+file canonicalise to one finding; OSV/Trivy advisory reports
+merge across tools on alias overlap (GHSA<->CVE) without
+merging distinct advisories for one package.
+
+Round 3 phase 2c (targeted residuals): Biome deliberate-idiom
+rules cap at Low per rule (real-bug correctness rules and
+security keep severity; var-hoisting use-before-declaration
+Low, let/const TDZ Medium; undefined ${placeholder} templates
+drop, defined-variable template-curly kept); jscpd clusters
+re-anchor from a scaffold region (<=2 identical substantive
+lines) to the substantive counterpart pair, enum/DTO
+boilerplate (fields, constructor assignments, one-line
+accessors) no longer counts as substantive logic, scaffold
+clones with zero identical substantive lines drop, and
+contained-cluster dedup measures actual occupied spans, not
+a sprawling cluster's min-to-max envelope.
+
+Round 3 phase 2d (final residuals): non-literal RegExp drops
+only when the pattern is escaped first, recompiled solely
+from an existing RegExp's .source, or a fixed internal
+string (raw external strings keep Medium); jscpd tiling
+fragments of one file pair merge over symmetric
+signature-sized gaps, clusters tiling one duplicated region
+across parallel files merge, and a clone contained on both
+sides in a larger cluster's actual spans dedups — actual
+spans only, so a genuine clone in a chained cluster's gap
+stays.
 """
 from __future__ import annotations
 
+import ast
 import csv
 import io
 import json
@@ -188,7 +253,7 @@ _CONTEXT_DIRS = {
     # (dependency scope maps in future.py know "example").
     "example": re.compile(
         r"^examples?$|^samples?$|^demos?$|^sandbox$|^playground$"
-        r"|^benchmarks?$"),
+        r"|^benchmarks?$|^perf$"),
     "docs": re.compile(r"^docs?$|^documentation$"),
 }
 # Priority when several contexts match (tests/fixtures -> fixture).
@@ -211,14 +276,25 @@ def path_context(rel_path: str) -> str | None:
     parts = [p.lower() for p in Path(rel_path).parts]
     if not parts:
         return None
-    dirs, name = parts[:-1], parts[-1]
+    # Underscore-prefixed segment names are the same context with
+    # the Go/tooling convention on top (_examples/, _testdata/,
+    # _fixtures/, _docs/ — round 3: 26 Medium findings in _examples
+    # kept production severity). Strip leading underscores from
+    # directory segments before matching; the anchored patterns
+    # still keep _contest / _latest from matching.
+    dirs = [part.lstrip("_") for part in parts[:-1]]
+    name = parts[-1]
     for context in _CONTEXT_ORDER:
         pattern = _CONTEXT_DIRS[context]
         if any(pattern.match(part) for part in dirs):
             return context
     if "fixture" in name:
         return "fixture"
-    if name == "conftest.py" or _is_test_file(rel_path):
+    if name == "conftest.py" or _is_test_file(rel_path) \
+            or (len(parts) == 1 and Path(name).stem in ("test", "spec")):
+        # A bare test.rb / spec.py at the repo root is a standalone
+        # test script (round 3: missing-CSRF Critical on one); a
+        # src/test.py module is not capped by its name alone.
         return "test"
     # Benchmark entry points by filename (FooBenchmark.java,
     # foo_benchmark.go, benchmark_foo.py) wherever they live — a
@@ -250,6 +326,99 @@ def _cap_label(reason: str, cap: str, severity: str) -> str:
     if _SEVERITY_RANK.get(severity, 1) <= _SEVERITY_RANK[cap]:
         return f" [{reason}: severity ceiling {cap}]"
     return f" [{reason}: severity capped at {cap}]"
+
+
+# ---------------------------------------------------------------------------
+# Fixture DATA vs test SOURCE (round 3 phase 2b)
+# ---------------------------------------------------------------------------
+# A parse error in a file that is test DATA — an intentionally
+# invalid fuzz/NBSP resource, a placeholder static asset served
+# only to assert response headers — is not a project defect: the
+# invalid content IS the fixture. A parse error in actual test
+# SOURCE (a test file that cannot run) stays a Low finding, and
+# production syntax stays Critical. The distinction is by path
+# shape, never by repo or filename list:
+#   * a fixtures/testdata/test-data directory segment, or
+#   * a resources/data segment inside test context
+#     (src/test/resources/...; src/main/resources is production
+#     config and is NOT fixture data), or
+#   * an assets/static/cgi segment inside test context
+#     (test/cgi/assets/... placeholder files), or
+#   * a data/asset file type (.json/.css/.html/.xml/.txt/...)
+#     inside test/fixture context — data the tests read, not
+#     code they execute.
+# A file whose NAME marks it as test source (test_*.py,
+# *_test.go, *.test.js, FooTest.java, *_spec.rb, ...) is test
+# source wherever it lives and is never fixture data.
+_FIXTURE_DATA_DIRS = {
+    "fixture", "fixtures", "__fixtures__", "testdata", "test-data",
+    "test_data",
+}
+_FIXTURE_ASSET_DIRS = {"assets", "asset", "static", "cgi"}
+_FIXTURE_DATA_SUFFIXES = {
+    ".json", ".json5", ".css", ".scss", ".html", ".htm", ".xml",
+    ".txt", ".csv", ".tsv", ".yaml", ".yml", ".md", ".rst",
+    ".properties", ".bin", ".dat",
+}
+_TEST_SOURCE_NAME_RE = re.compile(
+    r"^(?:test_.+|.+_test|.+_spec|spec_.+|.+\.test|.+\.spec"
+    r"|.+Test|.+Tests|.+Spec)\.[^.]+$"
+    r"|^conftest\.py$")
+
+
+def is_test_source_name(rel_path: str) -> bool:
+    """True when the FILENAME marks test source (not test data).
+
+    Only for code file types: a ``test_*.json`` resource is test
+    data with a test-flavoured name, not executable test source.
+    """
+    if Path(rel_path).suffix.lower() in _FIXTURE_DATA_SUFFIXES:
+        return False
+    return bool(_TEST_SOURCE_NAME_RE.match(Path(rel_path).name))
+
+
+def is_fixture_data_path(rel_path: str) -> bool:
+    """True for test-fixture DATA files (see block comment above)."""
+    if not rel_path or is_test_source_name(rel_path):
+        return False
+    parts = [p.lower().lstrip("_") for p in Path(rel_path).parts]
+    dirs = parts[:-1]
+    if any(part in _FIXTURE_DATA_DIRS for part in dirs):
+        return True
+    context = path_context(rel_path)
+    if context in ("test", "fixture"):
+        if any(part in ("resources", "resource", "data")
+               for part in dirs):
+            return True
+        if any(part in _FIXTURE_ASSET_DIRS for part in dirs):
+            return True
+        if Path(rel_path).suffix.lower() in _FIXTURE_DATA_SUFFIXES:
+            return True
+    return False
+
+
+# One canonical identity for "this file does not parse", shared
+# by the own SYNTAX rule, Biome parse and Ruff E999 so the
+# existing dedup (file, line, rule, message head) merges the
+# same unparseable file reported by several tools into ONE
+# finding (round 3 phase 2b: placeholder fixtures double-
+# reported as SYNTAX + biome parse at the same file:line). The
+# head is tool-independent and at least 120 chars — the dedup
+# key's message window — so tool-specific detail after it can
+# never split the identity; file/line are already in the key.
+_SYNTAX_HEAD = (
+    "Syntax error: the file does not parse. Fix the syntax error "
+    "so the file parses; this is reported once per unparseable "
+    "file.")
+
+
+def syntax_message(rel_path: str, line: int, detail: str) -> str:
+    """Canonical SYNTAX message (see _SYNTAX_HEAD)."""
+    detail = (detail or "").strip()
+    suffix = f" {rel_path}:{line}"
+    if detail:
+        suffix += f" — {detail}"
+    return _SYNTAX_HEAD + suffix
 
 
 # Published sample values that are not credentials for anything: the
@@ -388,6 +557,18 @@ def _secret_finding(tool: str, rule_id: str, severity: str, rel_path: str,
     if line_text and _is_known_sample(line_text):
         return None  # published sample value, not a credential
     context = path_context(rel_path)
+    if context in ("docs", "example") and "generic" in rule_id.lower():
+        # A generic-api-key hit inside a sample config block that
+        # points at localhost is documentation of how to configure
+        # the client, not a leaked credential (round 3: README
+        # sample config for a local log server). A docs secret
+        # with no sample/localhost framing stays, capped Low.
+        lines = _file_lines(root, rel_path)
+        near = "\n".join(lines[max(0, line - 6):line + 5]).lower()
+        if ("localhost" in near or "127.0.0.1" in near) and any(
+                word in near for word in
+                ("sample", "example", "localhost", "127.0.0.1")):
+            return None
     cap = "Low" if context else None
     label = _context_label(context, "Low", severity) if context else ""
     if line_text and _is_placeholder(line_text):
@@ -516,6 +697,456 @@ _INSECURE_HTTP_RULE_TAILS = {
 }
 _BIDI_CHARS = "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
 
+# --- Non-literal RegExp mechanism (phase 2d) -------------------------------
+# detect-non-literal-regexp fires on any RegExp(...) whose pattern
+# is not a literal, including patterns that cannot carry attacker
+# metacharacters: (a) escaped first (replace(specialChars, '\\$&'),
+# escapeRegExp(...), RegExp.escape(...)), (b) recompiled solely
+# from the .source of an existing RegExp (adding a flag, joining
+# developer delimiter regexps), (c) a fixed internal string
+# (literal concatenation, or an identifier defined from a literal
+# in the same file). A raw external string anywhere in the pattern
+# expression keeps full severity. The pattern argument is parsed
+# as a small JS expression subset; anything unrecognised is unsafe
+# (fail open).
+
+_REGEXP_ESCAPE_FUNCS = {"escapeRegExp", "escapeRegex", "escape"}
+
+
+def _js_tokens(text: str) -> list[tuple[str, object]]:
+    """Tokenise a JS expression fragment: (kind, value) with kind
+    str/tpl/regex/ident/num/punct. Template values are the list of
+    ${...} interpolation source strings."""
+    tokens: list[tuple[str, object]] = []
+    i, n = 0, len(text)
+    regex_keywords = {"return", "typeof", "case", "in", "of", "new",
+                      "delete", "void", "instanceof", "yield", "await"}
+    while i < n:
+        ch = text[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if text.startswith("//", i):
+            end = text.find("\n", i)
+            i = n if end < 0 else end + 1
+            continue
+        if text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+            continue
+        if ch in "'\"":
+            j = i + 1
+            while j < n and text[j] != ch:
+                j += 2 if text[j] == "\\" else 1
+            tokens.append(("str", text[i + 1:j]))
+            i = j + 1
+            continue
+        if ch == "`":
+            j, interpolations = i + 1, []
+            while j < n and text[j] != "`":
+                if text[j] == "\\":
+                    j += 2
+                elif text.startswith("${", j):
+                    depth, k = 1, j + 2
+                    while k < n and depth:
+                        if text[k] == "{":
+                            depth += 1
+                        elif text[k] == "}":
+                            depth -= 1
+                        k += 1
+                    interpolations.append(text[j + 2:k - 1])
+                    j = k
+                else:
+                    j += 1
+            tokens.append(("tpl", interpolations))
+            i = j + 1
+            continue
+        if ch == "/" and not (
+                tokens and (tokens[-1][0] in ("str", "tpl", "regex",
+                                              "num")
+                            or tokens[-1] in (("punct", ")"),
+                                              ("punct", "]"),
+                                              ("punct", "}"))
+                            or (tokens[-1][0] == "ident"
+                                and tokens[-1][1]
+                                not in regex_keywords))):
+            j, in_class = i + 1, False
+            while j < n and text[j] != "\n":
+                if text[j] == "\\":
+                    j += 2
+                    continue
+                if text[j] == "[":
+                    in_class = True
+                elif text[j] == "]":
+                    in_class = False
+                elif text[j] == "/" and not in_class:
+                    break
+                j += 1
+            j += 1
+            while j < n and text[j].isalpha():
+                j += 1
+            tokens.append(("regex", text[i:j]))
+            i = j
+            continue
+        if ch.isalpha() or ch in "_$":
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] in "_$"):
+                j += 1
+            tokens.append(("ident", text[i:j]))
+            i = j
+            continue
+        if ch.isdigit():
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] in "._"):
+                j += 1
+            tokens.append(("num", text[i:j]))
+            i = j
+            continue
+        multi = next((op for op in ("...", "===", "!==", "?.", "||",
+                                     "&&", "??", "=>", "==", "!=",
+                                     "<=", ">=", "+=", "-=")
+                      if text.startswith(op, i)), None)
+        tokens.append(("punct", multi or ch))
+        i += len(multi or ch)
+    return tokens
+
+
+class _RegExpArgParser:
+    """Safety of a RegExp pattern expression: True only when every
+    part is a fixed string, an escaped value, or .source of an
+    existing RegExp. Nodes are dicts: safe/kind/name/receiver/args."""
+
+    def __init__(self, tokens, lines, line, depth=0, seen=frozenset()):
+        self.tokens, self.pos = tokens, 0
+        self.lines, self.line = lines, line
+        self.depth, self.seen = depth, seen
+
+    def peek(self):
+        return self.tokens[self.pos] if self.pos < len(self.tokens) \
+            else (None, None)
+
+    def next(self):
+        token = self.peek()
+        self.pos += 1
+        return token
+
+    def parse(self) -> dict:
+        node = self.parse_ternary()
+        if self.pos < len(self.tokens):
+            node = {"safe": False, "kind": "trailing"}
+        return node
+
+    def parse_ternary(self) -> dict:
+        node = self.parse_concat()
+        while self.peek() in (("punct", "==="), ("punct", "!=="),
+                              ("punct", "=="), ("punct", "!="),
+                              ("punct", "<"), ("punct", ">"),
+                              ("punct", "<="), ("punct", ">="),
+                              ("ident", "in"), ("ident", "instanceof")):
+            self.next()
+            self.parse_concat()
+            node = {"safe": False, "kind": "comparison"}
+        if self.peek() == ("punct", "?"):
+            self.next()
+            when_true = self.parse_ternary()
+            if self.peek() == ("punct", ":"):
+                self.next()
+            when_false = self.parse_ternary()
+            node = {"safe": bool(when_true["safe"]
+                                 and when_false["safe"]),
+                    "kind": "ternary"}
+        return node
+
+    def parse_concat(self) -> dict:
+        node = self.parse_unary()
+        while self.peek() in (("punct", "+"), ("punct", "||"),
+                              ("punct", "&&"), ("punct", "??")):
+            self.next()
+            right = self.parse_unary()
+            node = {"safe": bool(node["safe"] and right["safe"]),
+                    "kind": "concat"}
+        return node
+
+    def parse_unary(self) -> dict:
+        if self.peek() in (("punct", "!"), ("punct", "~"),
+                           ("punct", "-"), ("punct", "+")) \
+                or self.peek() in (("ident", "typeof"),
+                                   ("ident", "void"),
+                                   ("ident", "delete")):
+            self.next()
+            self.parse_unary()
+            return {"safe": False, "kind": "unary"}
+        if self.peek() == ("ident", "new"):
+            self.next()
+            node = self.parse_postfix()
+            # new RegExp(safePattern) recompiles a safe pattern.
+            if node.get("callee") == "RegExp" and node.get("args"):
+                return {"safe": node["args"][0]["safe"],
+                        "kind": "call", "callee": "RegExp",
+                        "args": node["args"]}
+            return {"safe": False, "kind": "new"}
+        return self.parse_postfix()
+
+    def parse_postfix(self) -> dict:
+        node = self.parse_primary()
+        while True:
+            if self.peek() in (("punct", "."), ("punct", "?.")):
+                self.next()
+                _kind, member = self.next()
+                if member == "source" and self._source_evidence(node):
+                    node = {"safe": True, "kind": "source",
+                            "receiver": node}
+                else:
+                    node = {"safe": False, "kind": "member",
+                            "name": member, "receiver": node}
+            elif self.peek() == ("punct", "("):
+                args = self._parse_args()
+                node = self._call_node(node, args)
+            elif self.peek() == ("punct", "["):
+                self._skip_balanced("[", "]")
+                node = {"safe": False, "kind": "index",
+                        "receiver": node}
+            elif self.peek()[0] == "tpl":
+                self.next()  # tagged template: unrecognised
+                node = {"safe": False, "kind": "tagged"}
+            else:
+                return node
+
+    def _parse_args(self) -> list[dict]:
+        self.next()  # (
+        args = []
+        while self.peek() not in (("punct", ")"), (None, None)):
+            if self.peek() == ("punct", "..."):
+                self.next()
+            start = self.pos
+            try:
+                args.append(self.parse_ternary())
+            except (IndexError, RecursionError):
+                self.pos = start
+                args.append({"safe": False, "kind": "arg"})
+            if self.peek() == ("punct", ","):
+                self.next()
+            elif self.peek() != ("punct", ")"):
+                # Unrecognised argument shape (arrow function,
+                # ternary, ...): skip to the next top-level
+                # comma / closing paren, mark unsafe.
+                args[-1] = {"safe": False, "kind": "arg"}
+                depth = 0
+                while self.peek() != (None, None):
+                    token = self.peek()
+                    if depth == 0 and token in (("punct", ","),
+                                                ("punct", ")")):
+                        break
+                    if token in (("punct", "("), ("punct", "["),
+                                 ("punct", "{")):
+                        depth += 1
+                    elif token in (("punct", ")"), ("punct", "]"),
+                                   ("punct", "}")):
+                        depth -= 1
+                    self.next()
+                if self.peek() == ("punct", ","):
+                    self.next()
+        if self.peek() == ("punct", ")"):
+            self.next()
+        return args
+
+    def _call_node(self, callee: dict, args: list[dict]) -> dict:
+        safe = False
+        name = callee.get("name") if callee["kind"] == "member" \
+            else callee.get("name") if callee["kind"] == "ident" \
+            else None
+        receiver = callee.get("receiver") or {}
+        if name in _REGEXP_ESCAPE_FUNCS and (
+                callee["kind"] == "ident"
+                or receiver.get("name") in ("RegExp", "_")
+                or name != "escape"):
+            safe = True  # escapeRegExp(x) / RegExp.escape(x)
+        elif name == "replace" and callee["kind"] == "member":
+            # Escaping replace: metacharacters neutralised by
+            # prefixing each match with a backslash ('\\$&' in
+            # source), pattern a regex literal or a named
+            # special-char pattern. Or a replace on an already
+            # safe base with fixed arguments only.
+            escaping = len(args) >= 2 \
+                and args[1]["kind"] == "str" \
+                and args[1].get("value") == "\\\\$&" \
+                and args[0]["kind"] in ("regex", "ident", "paren")
+            safe = bool(escaping or (receiver.get("safe")
+                                     and all(a["safe"] for a in args)))
+        elif name in ("join", "concat") and callee["kind"] == "member":
+            safe = bool(receiver.get("safe")
+                        and all(a["safe"] for a in args))
+        elif name == "toString" and callee["kind"] == "member":
+            safe = bool(receiver.get("safe") and not args)
+        elif name in ("String", "RegExp") \
+                and callee["kind"] == "ident":
+            safe = bool(args and args[0]["safe"])
+        return {"safe": safe, "kind": "call", "callee": name,
+                "receiver": receiver, "args": args}
+
+    def parse_primary(self) -> dict:
+        kind, value = self.next()
+        if kind == "str":
+            return {"safe": True, "kind": "str", "value": value}
+        if kind == "regex":
+            return {"safe": True, "kind": "regex", "value": value}
+        if kind == "num":
+            return {"safe": True, "kind": "num"}
+        if kind == "tpl":
+            safe = all(
+                _RegExpArgParser(_js_tokens(part), self.lines,
+                                 self.line, self.depth,
+                                 self.seen).parse()["safe"]
+                for part in value)
+            return {"safe": safe, "kind": "tpl"}
+        if kind == "ident":
+            if value in ("true", "false", "null", "undefined"):
+                return {"safe": True, "kind": "literal"}
+            node = {"safe": False, "kind": "ident", "name": value}
+            if self.peek() != ("punct", "(") \
+                    and self.peek() not in (("punct", "."),
+                                            ("punct", "?.")):
+                node["safe"] = self._ident_safe(value)
+            return node
+        if (kind, value) == ("punct", "("):
+            start = self.pos
+            node = self.parse_ternary()
+            inner = self.tokens[start:self.pos]
+            if self.peek() == ("punct", ")"):
+                self.next()
+            return {"safe": node["safe"], "kind": "paren",
+                    "inner": inner, "inner_node": node}
+        if (kind, value) == ("punct", "["):
+            elements = []
+            while self.peek() not in (("punct", "]"), (None, None)):
+                elements.append(self.parse_ternary())
+                if self.peek() == ("punct", ","):
+                    self.next()
+                else:
+                    break
+            if self.peek() == ("punct", "]"):
+                self.next()
+            return {"safe": all(e["safe"] for e in elements),
+                    "kind": "array"}
+        if (kind, value) == ("punct", "{"):
+            self.pos -= 1
+            self._skip_balanced("{", "}")
+            return {"safe": False, "kind": "object"}
+        return {"safe": False, "kind": "other"}
+
+    def _skip_balanced(self, opening: str, closing: str) -> None:
+        depth = 0
+        while self.peek() != (None, None):
+            token = self.next()
+            if token == ("punct", opening):
+                depth += 1
+            elif token == ("punct", closing):
+                depth -= 1
+                if depth == 0:
+                    return
+
+    def _assignment_rhs(self, name: str) -> str | None:
+        """RHS of the last plain assignment/declaration of *name*
+        at or before the flagged line, or None."""
+        text = "\n".join(self.lines[:self.line])
+        rhs = None
+        for match in re.finditer(
+                rf"(?<![\w$.]){re.escape(name)}"
+                rf"(?:\s*:[^=;\n]+)?\s*=(?![=>])\s*([^;\n]+)", text):
+            prefix = text[text.rfind("\n", 0, match.start()) + 1:
+                          match.start()].strip()
+            if prefix in ("", "var", "let", "const") \
+                    or prefix.endswith((";", "{", "}")) \
+                    or re.search(r"\b(?:var|let|const)$", prefix):
+                rhs = match.group(1)
+        return rhs
+
+    def _ident_safe(self, name: str) -> bool:
+        """Identifier defined in-file from a fixed / escaped /
+        .source expression (last assignment wins)."""
+        if self.depth >= 3 or name in self.seen:
+            return False
+        rhs = self._assignment_rhs(name)
+        if rhs is None:
+            return False
+        parser = _RegExpArgParser(_js_tokens(rhs), self.lines,
+                                  self.line, self.depth + 1,
+                                  self.seen | {name})
+        node = parser.parse_ternary()
+        # A var-list RHS may trail into the next declaration
+        # after a comma; the pattern part is what was parsed.
+        return bool(node["safe"] and parser.peek()
+                    in ((None, None), ("punct", ",")))
+
+    def _source_evidence(self, node: dict) -> bool:
+        """Receiver of .source is an existing RegExp: a regex
+        literal, a RegExp(...) call, a parenthesised fallback to
+        a named regexp, or an identifier guarded by an
+        isRegExp/instanceof check or assigned from a regexp."""
+        if node["kind"] == "regex":
+            return True
+        if node["kind"] == "call" and node.get("callee") == "RegExp":
+            return True
+        if node["kind"] == "paren":
+            return any(
+                kind == "regex"
+                or (kind == "ident"
+                    and (re.match(r"re[A-Z]", str(value))
+                         or "RegExp" in str(value)))
+                for kind, value in node.get("inner") or [])
+        if node["kind"] == "ident":
+            name = node["name"]
+            if re.match(r"re[A-Z]", name) or "RegExp" in name:
+                return True
+            before = "\n".join(
+                self.lines[max(0, self.line - 21):self.line])
+            if re.search(rf"\b\w*[Rr]eg[Ee]xp\w*\s*\(\s*"
+                         rf"{re.escape(name)}\s*\)", before) \
+                    or re.search(rf"\b{re.escape(name)}\s+"
+                                 rf"instanceof\s+RegExp\b", before):
+                return True
+            rhs = self._assignment_rhs(name)
+            return bool(rhs and (
+                "RegExp(" in rhs or ".source" in rhs
+                or re.search(r"\|\|\s*re[A-Z]", rhs)
+                or re.search(r"(?<![\w$])/(?:\\.|[^/\\\n])+/",
+                             rhs)))
+        return False
+
+
+def _regexp_pattern_safe(lines: list[str], line: int) -> bool:
+    """True when every RegExp(...) call on the flagged line (or
+    started just above it, same statement) has a proven-safe
+    pattern argument (see _RegExpArgParser)."""
+    if not (1 <= line <= len(lines)):
+        return False
+    start = max(0, line - 3)
+    text = "\n".join(lines[start:line + 15])
+    flagged_offset = sum(len(text_line) + 1
+                         for text_line in lines[start:line - 1])
+    calls = [m for m in re.finditer(r"(?<![\w$.])RegExp\s*\(", text)
+             if flagged_offset <= m.start()
+             < flagged_offset + len(lines[line - 1]) + 1]
+    if not calls:
+        # Call started above the flagged line: same statement
+        # only (no ';' between the call and the flagged line).
+        above = [m for m in
+                 re.finditer(r"(?<![\w$.])RegExp\s*\(", text)
+                 if m.start() < flagged_offset
+                 and ";" not in text[m.end():flagged_offset]]
+        calls = above[-1:]
+    if not calls:
+        return False
+    for match in calls:
+        parser = _RegExpArgParser(_js_tokens(text[match.start():]),
+                                  lines, line)
+        node = parser.parse_postfix()
+        args = node.get("args") or []
+        if not args or not args[0]["safe"]:
+            return False
+    return True
+
+
 
 def _semgrep_mechanism(check_id: str, rel_path: str, line: int,
                        root: Path) -> tuple[bool, str | None, str]:
@@ -541,9 +1172,18 @@ def _semgrep_mechanism(check_id: str, rel_path: str, line: int,
 
     # Dependency-cooldown / minimum-release-age: supply-chain
     # hardening suggestion, not a defect in the code (round 2:
-    # dependabot x4, uv x1, npm x1 at Medium).
+    # dependabot x4, uv x1, npm x1 at Medium). When the cooldown
+    # is already configured in the same file (uv exclude-newer,
+    # dependabot cooldown:) the mechanism is absent: drop
+    # (round 3: exclude-newer = "7 days" sat three lines below
+    # the flagged [tool.uv] header and the rule missed it).
     if "cooldown" in cid or "minimum-release-age" in cid \
             or "min-release-age" in cid:
+        text = "\n".join(lines)
+        if re.search(r"(?m)^\s*exclude[-_]newer\s*=", text) \
+                or re.search(r"(?m)^\s*cooldown\s*:", text) \
+                or re.search(r"minimum[-_]release[-_]age\s*[:=]", text):
+            return True, None, ""
         return False, "Low", "hardening suggestion"
 
     # --- missing SRI integrity: external resources only -------------
@@ -627,6 +1267,18 @@ def _semgrep_mechanism(check_id: str, rel_path: str, line: int,
 
     # --- path traversal ---------------------------------------------
     if "traversal" in cid:
+        # Developer-run build script (build-*.js and friends):
+        # the output path comes from process.argv — the developer
+        # naming where their own build writes is not an attacker
+        # boundary (round 3: 6 Medium on build CLI scripts). A
+        # request-derived path in the same shape still fires.
+        basename = Path(rel_path).name.lower()
+        if re.match(r"build[-_.]", basename) \
+                and "process.argv" in "\n".join(lines) \
+                and not re.search(r"\b(?:req|request)\s*\.\s*"
+                                  r"(?:query|params|body|headers)\b",
+                                  near):
+            return True, None, ""
         window = "\n".join(lines[max(0, line - 3):line + 2])
         if not re.search(r"\bpath\s*\.\s*(join|resolve)\s*\("
                          r"|\b(join|resolve)\s*\(", window):
@@ -704,6 +1356,12 @@ def _semgrep_mechanism(check_id: str, rel_path: str, line: int,
         if re.search(r"\bAgent\s*\(", flagged) \
                 and "createServer" not in flagged:
             return True, None, ""
+        # http.request / http.get are CLIENT calls, not a server
+        # (round 3: test client requests to an ephemeral localhost
+        # server flagged as insecure server transport).
+        if re.search(r"\bhttps?\s*\.\s*(?:request|get)\s*\(", flagged) \
+                and "createServer" not in flagged:
+            return True, None, ""
         return False, None, ""
 
     # --- format string ----------------------------------------------
@@ -715,6 +1373,21 @@ def _semgrep_mechanism(check_id: str, rel_path: str, line: int,
                 # First argument is a literal with no format
                 # specifiers; user data rides as separate args.
                 return True, None, ""
+        # First argument is an object/member/array, not a format
+        # string: console.log(headers, body) has no format-
+        # specifier mechanism (round 3). A bare identifier that
+        # could hold a user format string still fires.
+        first_arg = re.search(
+            r"\bconsole\.\w+\s*\(\s*(?:[A-Za-z_$][\w$]*"
+            r"(?:\s*\.\s*[A-Za-z_$][\w$]*)+|\{[^}]*\}|\[[^\]]*\])\s*,",
+            flagged)
+        if first_arg:
+            return True, None, ""
+        named = re.search(
+            r"\bconsole\.\w+\s*\(\s*(headers|body|data|obj|object"
+            r"|result|response|req|res|error|err)\s*,", flagged)
+        if named:
+            return True, None, ""
         return False, None, ""
 
     # --- prototype pollution: read-only traversal --------------------
@@ -748,6 +1421,20 @@ def _semgrep_mechanism(check_id: str, rel_path: str, line: int,
                 or re.search(r"PYTHONSTARTUP|startup", near,
                              re.IGNORECASE):
             return False, "Low", "developer-named file execution"
+        # Evaluating the project's own generated code: the eval
+        # argument was compiled from a generated script just
+        # above (compile(...) assignment), not external input
+        # (round 3: generated __init__ bytecode at Medium).
+        named = re.search(r"\b(?:eval|exec)\s*\(\s*([A-Za-z_]\w*)",
+                          flagged)
+        if named:
+            before = "\n".join(lines[max(0, line - 11):line - 1])
+            if re.search(rf"\b{named.group(1)}\s*=\s*compile\s*\(",
+                         before) \
+                    or re.search(r"\bcompile\s*\(", before) \
+                    and re.search(r"(?i)bytecode|generated|script",
+                                  named.group(1)):
+                return False, "Low", "own generated code execution"
         return False, None, ""
 
     # --- explicit unescape in deserialisation -------------------------
@@ -767,6 +1454,244 @@ def _semgrep_mechanism(check_id: str, rel_path: str, line: int,
                                               ".txt"):
             # Bidi characters as DATA values (test vectors) are
             # not trojan-source comment deception.
+            return True, None, ""
+        return False, None, ""
+
+    # --- round 3 mechanism checks ----------------------------------
+    # Same discipline as above: drop only the proven-safe shape,
+    # cap where the mechanism is plausible but overstated, keep
+    # full severity for the true production shape.
+
+    # Rails mass-assignment: attr_accessible applies to
+    # ActiveRecord models only. A Struct / BodyProxy / Response /
+    # Request subclass has no mass assignment to protect
+    # (round 3: 6 Critical/Low on non-model classes).
+    if "attr-accessible" in cid:
+        text = "\n".join(lines)
+        if not re.search(
+                r"class\s+\w+\s*<\s*(?:ActiveRecord::Base"
+                r"|ApplicationRecord)\b", text):
+            return True, None, ""
+        return False, None, ""
+
+    # Missing CSRF protection in a test/example app, or where
+    # every route in the file is a safe method (GET/HEAD): there
+    # is no state-changing action to protect (round 3: standalone
+    # integration-test script at Critical).
+    if "csrf" in cid:
+        if _file_context(root, rel_path) is not None:
+            return True, None, ""
+        text = "\n".join(lines)
+        if re.search(r"\b(?:get|head)\s+['\"]", text) and not re.search(
+                r"\b(?:post|put|patch|delete)\s+['\"]", text):
+            return False, "Low", "only safe-method routes in file"
+        return False, None, ""
+
+    # Manual template creation from a static source: a literal,
+    # a heredoc constant, or a CONSTANT defined from one in the
+    # same file. User data interpolated INTO the template at
+    # render time is normal templating (escaped by the engine);
+    # SSTI needs user data as the template SOURCE.
+    if "manual-template-creation" in cid:
+        call = re.search(r"\bERB\.new\(\s*([^)]*)\)", flagged)
+        if call:
+            arg = call.group(1).strip()
+            if arg.startswith(("<<", "'", '"')) and "#{" not in arg:
+                return True, None, ""
+            if re.fullmatch(r"[A-Z][A-Z0-9_]*", arg):
+                text = "\n".join(lines)
+                if re.search(rf"(?m)^\s*{arg}\s*=\s*"
+                             rf"(?:ERB\.new\(\s*)?(?:<<|['\"])",
+                             text):
+                    return True, None, ""
+                return False, "Low", "template constant, source unseen"
+        return False, None, ""
+
+    # filepath.Clean misuse needs a file sink: path.Clean (URL
+    # routing normalisation) is not filepath cleaning, and a
+    # cleaned path that is never opened/read cannot traverse
+    # (round 3: Critical on routing-path Clean).
+    if "filepath-clean" in cid or "clean-misuse" in cid:
+        if re.search(r"\bpath\.Clean\s*\(", flagged) \
+                and "filepath.Clean" not in flagged:
+            return True, None, ""
+        text = "\n".join(lines)
+        if not re.search(
+                r"\b(?:os\.(?:Open|Create|ReadFile|Stat|OpenFile)"
+                r"|ioutil\.ReadFile|http\.ServeFile|os\.ReadFile)\s*\(",
+                text):
+            return True, None, ""  # no file sink in the file
+        return False, None, ""
+
+    # Open redirect: the target is the request's own path plus a
+    # fixed suffix, a static literal, or a variable explicitly
+    # normalised to a single leading slash (backslashes folded,
+    # extra slashes trimmed) before the redirect.
+    if "open-redirect" in cid:
+        if re.search(r"\.(?:RequestURI|URL\.Path)\b", flagged) \
+                or re.search(r"Redirect\w*\([^,]+,\s*[^,]+,\s*['\"]/",
+                             flagged):
+            return True, None, ""
+        target = re.search(r"Redirect\w*\(([^)]*)\)", flagged)
+        if target:
+            args = [a.strip() for a in target.group(1).split(",")]
+            var = args[2] if len(args) >= 3 else ""
+            if re.fullmatch(r"[A-Za-z_]\w*", var or ""):
+                before = "\n".join(lines[max(0, line - 16):line - 1])
+                normalised = (
+                    re.search(rf"Trim(?:Left)?\(\s*{var}\s*,\s*\"/\"\)",
+                              before)
+                    or re.search(rf"\"/\"\s*\+\s*strings\.Trim"
+                                 rf"(?:Left)?\(\s*{var}\b", before)
+                    or (re.search(rf"ReplaceAll\(\s*{var}\s*,",
+                                  before)
+                        and re.search(rf"HasPrefix\(\s*{var}\s*,\s*\"//\"\)"
+                                      rf"|TrimPrefix\(\s*{var}\s*,"
+                                      rf"|Trim(?:Left)?\(\s*{var}\b",
+                                      before)))
+                if normalised:
+                    return True, None, ""
+        return False, None, ""
+
+    # Direct response write (Go XSS audit pair): a nil, static,
+    # or purely numeric payload reflects no user data. A payload
+    # identifier defined from a static literal in the same file
+    # is the same shape (the documented static-identifier class,
+    # shrunk). Reflected request data keeps full severity.
+    if "no-direct-write" in cid or "no-printf-in-responsewriter" in cid:
+        if re.search(r"\.Write\(\s*nil\s*\)", flagged):
+            return True, None, ""
+        printf = re.search(
+            r"Sprintf\(\s*\"((?:[^\"\\]|\\.)*)\"\s*(,|\))", flagged)
+        if printf:
+            fmt, sep = printf.group(1), printf.group(2)
+            if sep == ")":
+                return True, None, ""  # static format, no arguments
+            verbs = re.findall(r"%[#0\- +]*\d*(?:\.\d+)?([a-zA-Z%])", fmt)
+            if verbs and all(v in "dfgxeEob t%".replace(" ", "")
+                             for v in verbs):
+                return True, None, ""  # numeric/bool verbs only
+            if verbs and all(v == "v" for v in verbs):
+                args_text = flagged[printf.end():]
+                names = re.findall(r"[A-Za-z_]\w*", args_text)
+                if names and all(re.search(
+                        r"(?i)time|duration|count|counter|len|size|num",
+                        name) for name in names):
+                    return True, None, ""  # numeric %v payload
+        static_write = re.search(
+            r"\.Write\(\s*(?:\[\]byte\(\s*)?\"(?:[^\"\\]|\\.)*\"\s*\)?\s*\)",
+            flagged)
+        if static_write:
+            return True, None, ""
+        ident = re.search(
+            r"\.Write\(\s*(?:\[\]byte\(\s*)?([A-Za-z_]\w*)\s*\)?\s*\)",
+            flagged)
+        if ident:
+            text = "\n".join(lines)
+            if re.search(rf"\b(?:const|var)\s+{ident.group(1)}\b"
+                         rf"[^=\n]*=\s*(?:\[\]byte\(\s*)?\"", text):
+                return True, None, ""  # static-literal payload
+        return False, None, ""
+
+    # Raw HTML concatenation needs an HTML sink: assigning to
+    # location.href / location.assign is navigation, not HTML
+    # insertion (round 3: perf/test UI navigation at Medium).
+    if "raw-html-concat" in cid:
+        # The assignment may sit on the line above a multi-line
+        # concatenation; look at a tight window around the flag.
+        window = "\n".join(lines[max(0, line - 4):line])
+        if re.search(r"\blocation\s*(?:\.\s*href\s*=|\.\s*assign\s*\("
+                     r"|\.\s*replace\s*\()", window) \
+                and not re.search(
+                    r"innerHTML|outerHTML|document\.write"
+                    r"|insertAdjacentHTML", window):
+            return True, None, ""
+        return False, None, ""
+
+    # Non-literal RegExp whose pattern cannot carry attacker
+    # metacharacters (phase 2d, _regexp_pattern_safe): escaped
+    # first (replace(specialChars, '\\$&'), escapeRegExp(...),
+    # RegExp.escape(...)), recompiled solely from an existing
+    # RegExp's .source, or a fixed internal string. A raw
+    # external string in the pattern keeps full severity.
+    if "non-literal-regexp" in cid or "detect-non-literal-regexp" in cid:
+        if _regexp_pattern_safe(lines, line):
+            return True, None, ""
+        return False, None, ""
+
+    # Direct Jinja2 use with autoescaping on is the library
+    # wrapper doing its job; audit note only. autoescape=False
+    # or absent keeps full severity.
+    if "direct-use-of-jinja2" in cid:
+        # The flagged Environment(...) call itself (it may wrap
+        # over the next few lines), not another call nearby.
+        call_zone = "\n".join(lines[line - 1:line + 3]) if line else ""
+        if re.search(r"autoescape\s*=\s*(?!False\b)\S", call_zone):
+            return False, "Low", "jinja2 with autoescape enabled"
+        return False, None, ""
+
+    # Non-literal import guarded by a whitelist membership test
+    # on the same variable immediately before the import.
+    if "non-literal-import" in cid:
+        var = None
+        named = re.search(r"\{\s*([A-Za-z_]\w*)\s*\}", flagged) \
+            or re.search(r"import_module\(\s*([A-Za-z_]\w*)\s*[,)]",
+                         flagged)
+        if named:
+            var = named.group(1)
+        if var:
+            before = "\n".join(lines[max(0, line - 16):line - 1])
+            if re.search(rf"\bif\s+{var}\s+(?:not\s+)?in\s+\S", before):
+                return True, None, ""
+        return False, None, ""
+
+    # MemoryMarshal.CreateSpan with the count bounds-checked
+    # immediately above (throw/return on out-of-range).
+    if "memory-marshal-create-span" in cid or "create-span" in cid:
+        named = re.search(r"CreateSpan\(\s*ref\s+[^,]+,\s*"
+                          r"([A-Za-z_]\w*)", flagged)
+        if named:
+            var = named.group(1)
+            # Validation in the SAME method: walk up to the
+            # method signature / closing brace, no further — a
+            # check in a neighbouring method proves nothing here.
+            before_lines = []
+            for text in reversed(lines[max(0, line - 21):line - 1]):
+                if re.match(r"\s*(?:public|private|protected|internal)"
+                            r"\b[^;]*\([^)]*\)\s*\{?\s*$", text) \
+                        or re.match(r"\}\s*$", text):
+                    break
+                before_lines.append(text)
+            before = "\n".join(before_lines)
+            if re.search(rf"\b{var}\b\s*(?:<|>|<=|>=|is\b)", before) \
+                    and re.search(r"(?i)\bthrow\b|\bthrow\w*\s*\("
+                                  r"|\breturn\b|ArgumentOutOfRange",
+                                  before):
+                return True, None, ""
+        return False, None, ""
+
+    # Unsafe reflection where the class name is a fixed suffix
+    # appended to an already-loaded class's package/name: no
+    # attacker-chosen class can be named.
+    if "unsafe-reflection" in cid:
+        if re.search(r"\+\s*\"\.[\w.]+\"", flagged) \
+                or re.search(r"getPackage\w*\(\)[^)]*\+\s*\"", flagged):
+            return True, None, ""
+        named = re.search(r"Class\.forName\(\s*([A-Za-z_]\w*)", flagged)
+        if named:
+            before = "\n".join(lines[max(0, line - 21):line - 1])
+            if re.search(rf"\b{named.group(1)}\s*=[^;\n]*"
+                         rf"(?:getPackage|getName|packageName)"
+                         rf"[^;\n]*\+\s*\"\.[\w.]+\"", before):
+                return True, None, ""
+        return False, None, ""
+
+    # Unsafe Path.Combine in test/fixture/example code: test
+    # helpers combine a cases directory with literal fixture
+    # names; there is no attacker boundary. Production keeps
+    # full severity.
+    if "unsafe-path-combine" in cid:
+        if _file_context(root, rel_path) is not None:
             return True, None, ""
         return False, None, ""
 
@@ -824,6 +1749,36 @@ def _parse_semgrep(data: dict, root: Path) -> list[Finding]:
             rule_id = "insecure-http-request"
             fix = message
             message = "Insecure HTTP request (cleartext http:// URL)."
+        # Same mechanism, several rule ids/tools (round 3): the Go
+        # direct-write/printf pair is one unescaped write; the
+        # Kubernetes run-as-non-root / allow-privilege-escalation
+        # checks are also reported by Trivy (KSV-0012 / KSV-0001),
+        # canonicalised to the same rule/message/line 0 there so
+        # cross-tool dedup merges them. The context label uses the
+        # fixed "ceiling" wording so it cannot differ by tool.
+        lowered = check_id.lower()
+        canonical = None
+        if "no-direct-write-to-responsewriter" in lowered \
+                or "no-printf-in-responsewriter" in lowered:
+            canonical = ("unescaped-response-write",
+                         "Unescaped data written directly to the "
+                         "HTTP response.", False)
+        elif "run-as-non-root" in lowered:
+            canonical = ("k8s-run-as-non-root",
+                         "Kubernetes workload does not set "
+                         "runAsNonRoot.", True)
+        elif "allow-privilege-escalation" in lowered:
+            canonical = ("k8s-allow-privilege-escalation",
+                         "Kubernetes workload does not set "
+                         "allowPrivilegeEscalation: false.", True)
+        if canonical is not None:
+            rule_id, message, whole_file = canonical
+            fix = check_id
+            if whole_file:
+                line = 0
+                if context is not None:
+                    label = (f" [{context}-context: severity "
+                             f"ceiling Low]")
         findings.append(Finding(
             tool="semgrep", rule_id=rule_id, category=category,
             severity=severity,
@@ -839,10 +1794,13 @@ def _parse_semgrep(data: dict, root: Path) -> list[Finding]:
     deduped: list[Finding] = []
     canonical_at: dict[tuple, int] = {}
     for finding in findings:
-        if finding.rule_id != "insecure-http-request":
+        if finding.rule_id not in ("insecure-http-request",
+                                   "unescaped-response-write",
+                                   "k8s-run-as-non-root",
+                                   "k8s-allow-privilege-escalation"):
             deduped.append(finding)
             continue
-        key = (finding.file, finding.line)
+        key = (finding.file, finding.line, finding.rule_id)
         if key not in canonical_at:
             canonical_at[key] = len(deduped)
             deduped.append(finding)
@@ -1543,20 +2501,27 @@ def _canonical_advisory(ids: list[str]) -> str:
     for candidate in ids:
         if candidate and candidate.upper().startswith("CVE-"):
             return candidate.upper()
+    if ids and ids[0] and ids[0].upper().startswith("GHSA-"):
+        return ids[0].upper()
     return ids[0] if ids else "unknown"
 
 
 def _vuln_finding(tool: str, advisory: str, pkg: str, version: str,
                   severity: str, manifest_rel: str, summary: str,
                   fixed: str | None, root: Path,
-                  index: _DepIndex) -> Finding:
+                  index: _DepIndex,
+                  aliases: list[str] | None = None) -> Finding:
     """Canonical dependency-vulnerability Finding.
 
     Identical (file, line 0, rule_id, message) for OSV and Trivy
     reports of the same package+advisory in the same manifest, so
     the existing dedup merges them. The tool-specific summary moves
     to the fix text (not part of the dedup key) so no information
-    is lost.
+    is lost. Every alias id the tool knows (CVE/GHSA/GO-/PYSEC)
+    is preserved in the fix text: one tool may name the advisory
+    by GHSA with no CVE anywhere in its record while the other
+    names the CVE and lists the GHSA as an alias — the alias
+    overlap is what merge_advisory_findings merges on (phase 2b).
     """
     cap, label = index.scope(manifest_rel, pkg, version)
     display_version = (version or "").lstrip("v")
@@ -1577,6 +2542,10 @@ def _vuln_finding(tool: str, advisory: str, pkg: str, version: str,
            else f"Upgrade {pkg} to a fixed version.")
     if summary and summary != advisory:
         fix += f" Advisory: {summary}"
+    alias_ids = sorted({a.upper() for a in (aliases or [])
+                        if a and a.upper() != advisory.upper()})
+    if alias_ids:
+        fix += f" Aliases: {', '.join(alias_ids)}."
     return Finding(
         tool=tool, rule_id=advisory, category="vulnerability",
         severity=_cap_severity(severity, cap),
@@ -1594,15 +2563,44 @@ def _parse_trivy(data: dict, root: Path) -> list[Finding]:
             if index is None:
                 index = _dep_index(root)
             pkg = vuln.get("PkgName") or ""
-            advisory = _canonical_advisory(
-                [vuln.get("VulnerabilityID") or "CVE-unknown"])
+            # Alias canonicalisation (round 3): Trivy may name an
+            # advisory by its GHSA id while OSV names the CVE alias
+            # of the same advisory/package/manifest, and the two
+            # reports survived dedup as duplicates. Collect alias
+            # ids from every field Trivy carries them in (Aliases,
+            # reference URLs, title/description) and canonicalise
+            # to the CVE, exactly as the OSV side does.
+            alias_ids = [vuln.get("VulnerabilityID") or "CVE-unknown"]
+            alias_ids += [a for a in (vuln.get("Aliases") or []) if a]
+            alias_text = " ".join(
+                str(vuln.get(field) or "")
+                for field in ("PrimaryURL", "Title", "Description"))
+            alias_text += " " + " ".join(
+                str(ref) for ref in (vuln.get("References") or []))
+            alias_ids += re.findall(
+                r"CVE-\d{4}-\d{4,}|GHSA-[\w]{4}-[\w]{4}-[\w]{4}",
+                alias_text, re.IGNORECASE)
+            advisory = _canonical_advisory(alias_ids)
             findings.append(_vuln_finding(
                 "trivy", advisory, pkg,
                 vuln.get("InstalledVersion") or "",
                 map_severity(vuln.get("Severity")), target,
                 vuln.get("Title") or advisory,
-                vuln.get("FixedVersion"), root, index))
-        for mis in result.get("Misconfigurations") or []:
+                vuln.get("FixedVersion"), root, index,
+                aliases=alias_ids))
+        misconfigs = result.get("Misconfigurations") or []
+        mis_ids = {(mis.get("ID") or "") for mis in misconfigs}
+        for mis in misconfigs:
+            rule_id = mis.get("ID") or "misconfig"
+            # Nested Kubernetes checks (round 3): KSV-0004 (drop
+            # NET_RAW) is contained in KSV-0003 (drop ALL), and
+            # KSV-0104 (default seccomp) in KSV-0030 (seccomp
+            # profile set) — one absent field, reported twice.
+            # Keep the containing check only.
+            if rule_id == "KSV-0004" and "KSV-0003" in mis_ids:
+                continue
+            if rule_id == "KSV-0104" and "KSV-0030" in mis_ids:
+                continue
             context = path_context(target)
             raw_severity = map_severity(mis.get("Severity"))
             severity = _cap_severity(
@@ -1611,12 +2609,48 @@ def _parse_trivy(data: dict, root: Path) -> list[Finding]:
                 or "Misconfiguration"
             if context:
                 message += _context_label(context, "Low", raw_severity)
+            fix = mis.get("Resolution") or ""
+            # Cross-tool canonicalisation with Semgrep's Kubernetes
+            # rules (see _parse_semgrep): same rule/message/line.
+            canonical_k8s = {
+                "KSV-0012": ("k8s-run-as-non-root",
+                             "Kubernetes workload does not set "
+                             "runAsNonRoot."),
+                "KSV-0001": ("k8s-allow-privilege-escalation",
+                             "Kubernetes workload does not set "
+                             "allowPrivilegeEscalation: false."),
+            }.get(rule_id)
+            if canonical_k8s is not None:
+                fix = (fix + f" ({rule_id})").strip()
+                rule_id, message = canonical_k8s
+                if context is not None:
+                    message += (f" [{context}-context: severity "
+                                f"ceiling Low]")
+            # Dockerfile with no CMD/ENTRYPOINT is a dev/test or
+            # base image, not a published service (round 3):
+            # latest-tag (DS-0001) and root-user (DS-0002) cap at
+            # Low, and a healthcheck (DS-0026) for a process that
+            # never runs is meaningless: drop. A Dockerfile that
+            # does define its command keeps full severity.
+            if rule_id in ("DS-0001", "DS-0002", "DS-0026") \
+                    and Path(target).name.lower().startswith(
+                        ("dockerfile", "containerfile")):
+                docker_text = "\n".join(_file_lines(root, target))
+                if docker_text and not re.search(
+                        r"(?mi)^\s*(?:CMD|ENTRYPOINT)\b", docker_text):
+                    if rule_id == "DS-0026":
+                        continue
+                    if _SEVERITY_RANK[severity] > _SEVERITY_RANK["Low"]:
+                        message += (" [dev/test image with no "
+                                    "CMD/ENTRYPOINT: severity "
+                                    "capped at Low]")
+                    severity = _cap_severity(severity, "Low")
             findings.append(Finding(
-                tool="trivy", rule_id=mis.get("ID") or "misconfig",
+                tool="trivy", rule_id=rule_id,
                 category="security", severity=severity,
                 file=target, line=0, col=0,
                 message=message,
-                fix=mis.get("Resolution") or "",
+                fix=fix,
                 safe_fix=False,
             ))
         for secret in result.get("Secrets") or []:
@@ -1655,6 +2689,9 @@ def _parse_ruff(data, root: Path) -> list[Finding]:
         code = item.get("code") or "ruff"
         loc = item.get("location") or {}
         fix = item.get("fix") or {}
+        rel_path = _rel(item.get("filename"), root)
+        if code == "E999" and is_fixture_data_path(rel_path):
+            continue  # intentionally-invalid fixture data, not a defect
         if code == "E999":
             severity, category = "Critical", "error"
         elif code.startswith("F82") or code.startswith("F63"):
@@ -1663,11 +2700,31 @@ def _parse_ruff(data, root: Path) -> list[Finding]:
             severity, category = "Medium", "error"
         else:
             severity, category = "Medium", "warning"
+        line = int(loc.get("row") or 0)
+        message = item.get("message") or code
+        if code == "E999":
+            # Canonical SYNTAX identity: dedups with the own
+            # SYNTAX rule's report of the same file:line, and
+            # caps like it in test-source context (production
+            # stays Critical).
+            context = path_context(rel_path)
+            if context is not None:
+                severity = "Low"
+                message += f" [{context}-context: severity capped at Low]"
+            findings.append(Finding(
+                tool="ruff", rule_id="SYNTAX", category=category,
+                severity=severity, file=rel_path, line=line,
+                col=int(loc.get("column") or 0),
+                message=syntax_message(rel_path, line, message),
+                fix="Fix the syntax error so the file parses.",
+                safe_fix=False,
+            ))
+            continue
         findings.append(Finding(
             tool="ruff", rule_id=code, category=category, severity=severity,
-            file=_rel(item.get("filename"), root),
-            line=int(loc.get("row") or 0), col=int(loc.get("column") or 0),
-            message=item.get("message") or code,
+            file=rel_path,
+            line=line, col=int(loc.get("column") or 0),
+            message=message,
             fix="Run `ruff check --fix` to apply the safe fix."
                 if fix else "",
             safe_fix=bool(fix) and (fix.get("applicability") == "safe"),
@@ -1754,6 +2811,62 @@ _BIOME_RULE_CAPS = {
     "noUselessSwitchCase": "Low",
     "useLiteralKeys": "Low",
     "useMathMinMax": "Low",
+    # --- round 3: style/idiom rules flattened to Medium.
+    # A getter returning undefined on some paths is the optional-
+    # value idiom; missing explicit return is consistency style.
+    "useGetterReturn": "Low",
+    # async without await / await in a loop: shape suggestions.
+    "useAwait": "Low",
+    "noAwaitInLoop": "Low",
+    # React key choice and exhaustive-deps are framework style.
+    "noArrayIndexKey": "Low",
+    "useExhaustiveDependencies": "Low",
+    # Rewrite suggestions (complexity/suspicious categories).
+    "useForOf": "Low",
+    "useIncludes": "Low",
+    "useIndexOf": "Low",
+    "useFlatMap": "Low",
+    "useWhile": "Low",
+    "useSingleVarDeclarator": "Low",
+    "useSimplifiedLogicExpression": "Low",
+    "noUselessFragments": "Low",
+    "noUselessLabel": "Low",
+    "noUselessRename": "Low",
+    "noConfusingLabels": "Low",
+    "noConfusingVoidType": "Low",
+    # An unknown type selector is usually a typo'd element or a
+    # framework/custom element (proven-custom dropped below);
+    # either way it is not a Medium defect.
+    "noUnknownTypeSelector": "Low",
+    # --- round 3 phase 2c: deliberate-idiom rules flattened to
+    # Medium by category (lodash newly visible: 217 of 219
+    # Medium biome findings were these, pattern true at the
+    # line, no hazard shown). Each flags a shape that is a
+    # deliberate idiom in established code; the honest severity
+    # is Low. Correctness/suspicious rules that indicate a real
+    # bug are NOT capped and stay Medium: noUnusedVariables
+    # (non-catch), noUndeclaredVariables, noConstantCondition,
+    # noUnreachableCode, noDuplicateCase, noDuplicateObjectKeys,
+    # noSelfAssign, noTemplateCurlyInString with a defined
+    # variable (undefined-placeholder form dropped below), and
+    # noInvalidUseBeforeDeclaration in its let/const/class TDZ
+    # form (var/function hoisting form capped in
+    # _biome_severity). lint/security stays High.
+    # == with intended coercion / same-type operands (ES5
+    # codebases use it deliberately throughout).
+    "noDoubleEquals": "Low",
+    # x !== x / x == x is the NaN test idiom.
+    "noSelfCompare": "Low",
+    # Comma operator in for-headers/returns is readability.
+    "noCommaOperator": "Low",
+    # Deliberate switch fallthrough (grouped cases) is the
+    # common shape; the pattern alone shows no missing break.
+    "noFallthroughSwitchClause": "Low",
+    # Control characters in a regex are deliberate ASCII-range
+    # matching.
+    "noControlCharactersInRegex": "Low",
+    # Sparse array literal is a deliberate hole/probe shape.
+    "noSparseArray": "Low",
 }
 
 _HOOK_NAMES = ("before", "after", "beforeEach", "afterEach",
@@ -1831,7 +2944,269 @@ def _biome_severity(rule_id: str, tool_severity, rel_path: str = "",
         flagged = _flagged_line(root, rel_path, line)
         if re.search(r"\bcatch\s*\(\s*[A-Za-z_$][\w$]*\s*\)", flagged):
             cap = _min_severity(cap, "Low")
+    # Use-before-declaration (phase 2c): a var/function binding
+    # is hoisted, so use above its declaration line is legal
+    # (value undefined until assignment — the deliberate
+    # hoisting idiom, honestly Low). A let/const/class binding
+    # in its temporal dead zone throws ReferenceError: a real
+    # bug, Medium kept. Decide by how the flagged line's names
+    # are declared in the file; unprovable stays Medium.
+    if rule_name == "noInvalidUseBeforeDeclaration" \
+            and root is not None:
+        lines = _file_lines(root, rel_path)
+        if lines:
+            text = "\n".join(lines)
+            flagged = _flagged_line(root, rel_path, line)
+            names = set(re.findall(r"[A-Za-z_$][\w$]*", flagged))
+            hoisted = tdz = False
+            for name in names:
+                if re.search(rf"\b(?:var|function)\s+{name}\b", text):
+                    hoisted = True
+                if re.search(rf"\b(?:let|const|class)\s+{name}\b",
+                             text):
+                    tdz = True
+            if hoisted and not tdz:
+                cap = _min_severity(cap, "Low")
     return _min_severity(map_severity(tool_severity), cap)
+
+
+# Round 3 phase 2e: a plain string handed to a template
+# compiler (_.template, Handlebars.compile, a bare template() /
+# compile() / renderTemplate() import, ...) carries ${...}
+# placeholders ON PURPOSE for that compiler to fill; it is not a
+# forgotten JS template literal, even when the placeholder name
+# is also a defined variable. Only the string literal that is
+# the call's first argument counts: a placeholder string in a
+# neighbouring statement on the same line stays reported.
+_TEMPLATE_COMPILE_CALLEE = (
+    r"(?<![\w$])(?:[A-Za-z_$][\w$]*\s*\.\s*)?"
+    r"(?:template|compile|precompile|[\w$]*Template|[\w$]*Compile)")
+_TEMPLATE_COMPILE_CALL = re.compile(
+    _TEMPLATE_COMPILE_CALLEE + r"\s*\(\s*(['\"])")
+
+
+def _is_template_compile_arg(flagged: str, lines: list[str],
+                             line: int) -> bool:
+    match = _TEMPLATE_COMPILE_CALL.search(flagged)
+    if match:
+        quote, start = match.group(1), match.end()
+        index = start
+        while index < len(flagged):
+            if flagged[index] == "\\":
+                index += 2
+                continue
+            if flagged[index] == quote:
+                return "${" in flagged[start:index]
+            index += 1
+        return "${" in flagged[start:]
+    # Call opened on the previous line, template string first on
+    # the flagged line: _.template(\n  'hi ${value}')
+    stripped = flagged.lstrip()
+    if stripped[:1] in ("'", '"') and "${" in stripped:
+        for previous in reversed(lines[max(0, line - 4):line - 1]):
+            if not previous.strip():
+                continue
+            return bool(re.search(
+                _TEMPLATE_COMPILE_CALLEE + r"\s*\(\s*$",
+                previous.rstrip()))
+    return False
+
+
+def _flagged_unused_name(message: str, flagged: str) -> str | None:
+    named = re.search(
+        r"\bvariable\s+([A-Za-z_$][\w$]*)\s+is unused", message or "")
+    if named:
+        return named.group(1)
+    named = re.search(r"`([A-Za-z_$][\w$]*)`", message or "")
+    if named:
+        return named.group(1)
+    for pattern in (
+            r"^\s*(?:var|let|const)\s+([A-Za-z_$][\w$]*)",
+            r"\bcatch\s*\(\s*([A-Za-z_$][\w$]*)",
+            r"^\s*function\s+([A-Za-z_$][\w$]*)",
+            # Continuation declarator of a multi-var statement
+            # (the lodash shape): the var keyword sits on an
+            # earlier line, this line is just `name = value,`.
+            r"^\s*([A-Za-z_$][\w$]*)\s*=(?![=>])"):
+        declared = re.search(pattern, flagged)
+        if declared:
+            return declared.group(1)
+    return None
+
+
+def _is_param_shadow(tokens, index: int) -> bool:
+    """True when tokens[index] sits in a parameter list.
+
+    The enclosing (...) group must close into ``=>`` or a body
+    ``{`` opened by a function/method name; a condition group
+    (if/for/while/...) or a call argument group is a read.
+    """
+    depth, open_index = 0, None
+    for pos in range(index - 1, -1, -1):
+        if tokens[pos] == ("punct", ")"):
+            depth += 1
+        elif tokens[pos] == ("punct", "("):
+            if depth == 0:
+                open_index = pos
+                break
+            depth -= 1
+        elif tokens[pos] == ("punct", ";") and depth == 0:
+            break
+    if open_index is None:
+        return False
+    depth, close_index = 0, None
+    for pos in range(open_index, len(tokens)):
+        if tokens[pos] == ("punct", "("):
+            depth += 1
+        elif tokens[pos] == ("punct", ")"):
+            depth -= 1
+            if depth == 0:
+                close_index = pos
+                break
+    if close_index is None or close_index + 1 >= len(tokens):
+        return False
+    after = tokens[close_index + 1]
+    if after == ("punct", "=>"):
+        return True  # (..., name, ...) => ... : parameter list
+    if after != ("punct", "{"):
+        return False
+    before = tokens[open_index - 1] if open_index else (None, None)
+    # function name(...) { / method(...) { declare parameters;
+    # if/for/while/switch/with (...) { read the name.
+    return before[0] == "ident" and before[1] not in (
+        "if", "for", "while", "switch", "with", "catch")
+
+
+def _unused_read_before_reassign(lines: list[str], line: int,
+                                 name: str) -> bool:
+    """True when `name` is genuinely read after its declaration,
+    before any plain reassignment/redeclaration, inside the
+    block that contains the declaration (round 3 phase 2e).
+
+    Biome misses this when the var is later redeclared in the
+    same function: it attributes the read to the second
+    declaration and calls the first unused, although the first
+    value is read before the second assignment overwrites it.
+    Conservative in the other direction: a read only after a
+    plain ``name = ...`` reassignment, a read in a sibling
+    block/function, a same-name parameter shadowing it, or a
+    mere string/property/object-key mention does NOT count, so
+    a truly unused variable stays reported.
+    """
+    if not 1 <= line <= len(lines):
+        return False
+    depth = 0  # brace depth relative to the declaration line
+    # A catch binding lives only inside its catch block, which
+    # opens on the declaration line: depth returning to zero
+    # ends its scope, unlike a var whose block is the enclosing
+    # one (closed by depth going negative).
+    catch_scope = bool(re.search(
+        rf"\bcatch\s*\([^)]*\b{re.escape(name)}\b", lines[line - 1]))
+    in_comment = in_template = False
+    for offset, text in enumerate(lines[line - 1:]):
+        if in_comment:
+            end = text.find("*/")
+            if end < 0:
+                continue
+            text, in_comment = text[end + 2:], False
+        if in_template:
+            end = text.find("`")
+            segment = text if end < 0 else text[:end]
+            # Only ${...} interpolations read variables; the
+            # template text itself is string content.
+            for interp in re.findall(r"\$\{([^}]*)\}", segment):
+                if any(kind == "ident" and value == name
+                       for kind, value in _js_tokens(interp)):
+                    return True
+            if end < 0:
+                continue
+            text, in_template = text[end + 1:], False
+        if name not in text and "{" not in text and "}" not in text:
+            continue
+        tokens = _js_tokens(text)
+        start = 0
+        if offset == 0:
+            # Skip the declaration itself; reads in the rest of
+            # the declaration statement still count.
+            declared = [pos for pos, (kind, value) in enumerate(tokens)
+                        if kind == "ident" and value == name]
+            if not declared:
+                return False
+            start = declared[0] + 1
+        for pos in range(start, len(tokens)):
+            kind, value = tokens[pos]
+            if kind == "punct" and value in ("{", "}"):
+                depth += 1 if value == "{" else -1
+                if depth < 0 or (catch_scope and depth == 0):
+                    return False  # declaration block has closed
+                continue
+            if kind == "tpl":
+                for interp in value:
+                    inner = _js_tokens(interp)
+                    if any(k == "ident" and v == name and
+                           (not i or inner[i - 1] != ("punct", "."))
+                           for i, (k, v) in enumerate(inner)):
+                        return True
+                continue
+            if kind != "ident" or value != name:
+                continue
+            prev = tokens[pos - 1] if pos else (None, None)
+            nxt = tokens[pos + 1] if pos + 1 < len(tokens) \
+                else (None, None)
+            if prev in (("punct", "."), ("punct", "?.")):
+                continue  # property name, not the variable
+            if prev[0] == "ident" and prev[1] in (
+                    "var", "let", "const", "function", "class",
+                    "catch"):
+                return False  # redeclaration / shadow binding
+            if prev == ("punct", "(") and pos >= 2 \
+                    and tokens[pos - 2] == ("ident", "catch"):
+                return False  # a later catch (name) binding
+            if nxt == ("punct", "=>"):
+                return False  # arrow parameter shadows it
+            if nxt == ("punct", "="):
+                # Plain reassignment (or a default/destructuring
+                # binding): later reads use the new value, so
+                # they cannot prove this declaration was used.
+                # Compound assignment (name += ...) is a read
+                # and falls through.
+                return False
+            if nxt == ("punct", ":") and prev in (
+                    ("punct", "{"), ("punct", ","), ("punct", ";"),
+                    (None, None)):
+                continue  # object key or label, not a read
+            if prev == ("punct", "{") and pos >= 2 \
+                    and tokens[pos - 2][0] == "ident" \
+                    and tokens[pos - 2][1] in ("var", "let", "const"):
+                return False  # destructuring declaration
+            if nxt == ("punct", "(") and prev in (
+                    ("punct", "{"), ("punct", ","), ("punct", ";"),
+                    ("punct", "}"), (None, None)):
+                # Method definition name(...) { ... }, not a call.
+                close_depth, close = 0, None
+                for scan in range(pos + 1, len(tokens)):
+                    if tokens[scan] == ("punct", "("):
+                        close_depth += 1
+                    elif tokens[scan] == ("punct", ")"):
+                        close_depth -= 1
+                        if close_depth == 0:
+                            close = scan
+                            break
+                if close is not None and close + 1 < len(tokens) \
+                        and tokens[close + 1] == ("punct", "{"):
+                    continue
+            if _is_param_shadow(tokens, pos):
+                return False  # parameter of a nested function
+            return True
+        # Unterminated block comment / template literal carries
+        # into the next line (approximate: a /* or backtick
+        # inside a plain string can only make this keep a
+        # finding, never drop a true one).
+        if text.rfind("/*") > text.rfind("*/"):
+            in_comment = True
+        if len(re.findall(r"(?<!\\)`", text)) % 2:
+            in_template = True
+    return False
 
 
 def _biome_false_idiom(rule_id: str, message: str, rel_path: str,
@@ -1852,6 +3227,44 @@ def _biome_false_idiom(rule_id: str, message: str, rel_path: str,
       declaration on a redeclared, actually-used var).
     """
     rule_name = rule_id.rsplit("/", 1)[-1]
+    if rule_name == "noTemplateCurlyInString":
+        # A ${name} placeholder inside a plain string whose name
+        # is defined nowhere in the file is a deliberate
+        # template for a later substitution pass (doc
+        # generators emit '${entryHref}' for the renderer to
+        # fill), not a forgotten backtick. When any placeholder
+        # root IS defined in the file (variable, parameter,
+        # import), the string was meant to interpolate it: a
+        # real bug, kept at Medium. Unprovable (no placeholder
+        # on the flagged line, unreadable file) is kept.
+        flagged = _flagged_line(root, rel_path, line)
+        lines = _file_lines(root, rel_path)
+        # Phase 2e: the string is the template source handed to
+        # a template compiler (_.template('1${value}3')), so the
+        # placeholder is deliberate even when its name is a
+        # defined variable. Checked first because the second
+        # lodash shape ('${"{" + value + "\\}"}') has no plain
+        # placeholder root for the defined-name test below.
+        if lines and _is_template_compile_arg(flagged, lines, line):
+            return True
+        roots = re.findall(
+            r"\$\{\s*([A-Za-z_$][\w$]*)", flagged)
+        if not roots or not lines:
+            return False
+        text = "\n".join(lines)
+        for name in roots:
+            defined = re.search(
+                rf"\b(?:var|let|const|function|class)\s+{name}\b"
+                rf"|\bimport\b[^;]*\b{name}\b"
+                rf"|\bcatch\s*\(\s*{name}\b"
+                rf"|\bfunction\s*\w*\s*\([^)]*\b{name}\b"
+                rf"|\([^)]*\b{name}\b[^)]*\)\s*=>"
+                rf"|(?:^|[(,=]\s*){name}\s*=>"
+                rf"|\{{[^}}]*\b{name}\b[^}}]*\}}\s*=",
+                text)
+            if defined:
+                return False
+        return True
     if rule_name == "noGlobalAssign":
         if Path(rel_path).suffix.lower() not in (".js", ".cjs"):
             return False
@@ -1881,6 +3294,46 @@ def _biome_false_idiom(rule_id: str, message: str, rel_path: str,
             rf"|\{{[^}}]*\b{hook}\b[^}}]*\}}\s*=\s*require\s*\(",
             text)
         return bound is not None
+    if rule_name == "noUnknownTypeSelector":
+        # Custom elements are valid type selectors: a hyphenated
+        # element name is a custom element by definition, and a
+        # single-word selector that appears as a tag in the
+        # project's own HTML is a framework root element (round
+        # 3: Blazor <app> in wwwroot/index.html). A selector that
+        # matches no tag anywhere stays (capped Low above).
+        flagged_line = _flagged_line(root, rel_path, line)
+        selector = re.match(r"\s*([A-Za-z][\w-]*)", flagged_line)
+        if not selector:
+            named = re.search(r"`([A-Za-z][\w-]*)`", message or "")
+            selector = named
+        if not selector:
+            return False
+        element = selector.group(1).lower()
+        if "-" in element:
+            return True  # custom element name
+        tag_re = re.compile(rf"<{re.escape(element)}[\s>/]",
+                            re.IGNORECASE)
+        checked = 0
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames
+                           if d not in _MANIFEST_PRUNE_DIRS
+                           and d not in ("dist", "build")]
+            for filename in filenames:
+                if not filename.lower().endswith(
+                        (".html", ".htm", ".cshtml", ".razor",
+                         ".vue", ".svelte")):
+                    continue
+                checked += 1
+                if checked > 500:
+                    return False
+                try:
+                    text = (Path(dirpath) / filename).read_text(
+                        encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                if tag_re.search(text):
+                    return True  # framework root element in use
+        return False
     # --- round 2 proven-false idioms -------------------------------
     flagged = _flagged_line(root, rel_path, line)
     if rule_name == "noRedundantUseStrict":
@@ -1942,6 +3395,17 @@ def _biome_false_idiom(rule_id: str, message: str, rel_path: str,
         lines = _file_lines(root, rel_path)
         if not lines:
             return False
+        if rule_name == "noUnusedVariables":
+            # Phase 2e: read-before-reassign. The flagged
+            # declaration (often a continuation declarator with
+            # no var keyword on its own line) is read in the
+            # same block before a later redeclaration overwrites
+            # it; Biome attributes that read to the second
+            # declaration. A genuine read proves it used.
+            name = _flagged_unused_name(message, flagged)
+            if name and _unused_read_before_reassign(
+                    lines, line, name):
+                return True
         text = "\n".join(lines)
         if rule_name == "noUnusedVariables":
             declared = re.search(r"\bvar\s+([A-Za-z_$][\w$]*)", flagged)
@@ -2018,6 +3482,8 @@ def _parse_biome(data: dict, root: Path) -> list[Finding]:
     ``is``'s) sit in no such directory and are unaffected.
     """
     findings: list[Finding] = []
+    parse_seen: dict[str, int] = {}
+    parse_counts: dict[str, int] = {}
     for diag in data.get("diagnostics") or []:
         category_field = diag.get("category") or ""
         code = diag.get("code") or ""
@@ -2062,12 +3528,42 @@ def _parse_biome(data: dict, root: Path) -> list[Finding]:
         message = diag.get("message") or diag.get("description") or rule_id
         if _biome_false_idiom(rule_id, message, rel_path, line, root):
             continue  # proven-false idiom (see _biome_false_idiom)
+        # Parse/IO errors in test-fixture DATA drop (phase 2b):
+        # intentionally invalid fuzz/NBSP resources and
+        # placeholder static assets are the fixture, not a
+        # defect. Test SOURCE that does not parse stays Low
+        # below; production stays Critical.
+        if rule_id.startswith(("parse", "fs/")) \
+                and is_fixture_data_path(rel_path):
+            continue
         severity = _biome_severity(rule_id, diag.get("severity"),
                                    rel_path, line, root)
         context = path_context(rel_path)
         if context is not None:
             message += _context_label(context, "Low", severity)
             severity = _cap_severity(severity, "Low")
+        # Parse / IO errors: at most ONE finding per file (round
+        # 3: thousands of per-character parse errors on one
+        # unparseable file). A production file that does not
+        # parse stays Critical — once.
+        if rule_id.startswith(("parse", "fs/")):
+            if rel_path in parse_seen:
+                parse_counts[rel_path] += 1
+                continue
+            parse_seen[rel_path] = len(findings)
+            parse_counts[rel_path] = 0
+        if rule_id.startswith("parse"):
+            # Canonical SYNTAX identity (phase 2b): dedups with
+            # the own SYNTAX rule at the same file:line instead
+            # of double-reporting one unparseable file.
+            findings.append(Finding(
+                tool="biome", rule_id="SYNTAX", category="error",
+                severity=severity, file=rel_path, line=line, col=col,
+                message=syntax_message(rel_path, line, message),
+                fix="Fix the syntax error so the file parses.",
+                safe_fix=False,
+            ))
+            continue
         findings.append(Finding(
             tool="biome", rule_id=rule_id,
             category="security" if rule_id.startswith("lint/security/")
@@ -2077,6 +3573,13 @@ def _parse_biome(data: dict, root: Path) -> list[Finding]:
             fix="Run `biome check --write` to apply safe fixes.",
             safe_fix=False,
         ))
+    for rel_path, suppressed in parse_counts.items():
+        if suppressed:
+            finding = findings[parse_seen[rel_path]]
+            finding.message += (
+                f" ({suppressed} further parse error"
+                f"{'s' if suppressed != 1 else ''} in this file "
+                f"suppressed.)")
     return findings
 
 
@@ -2098,6 +3601,21 @@ def _lizard_finding(func_name: str, ccn: float, rel_path: str,
     label = ""
     if context is not None:
         label = _context_label(context, "Low", severity)
+        severity = _cap_severity(severity, "Low")
+    # Whole-file IIFE wrapper (round 3): Lizard reports the
+    # file-scope immediately-invoked function as one function
+    # with the whole file's CCN. It is not a splittable function
+    # — the complexity belongs to the named functions inside,
+    # which Lizard reports separately — so cap at Low. A named
+    # complex function keeps Medium.
+    flagged = _flagged_line(root, rel_path, line).strip()
+    if re.match(r";?\s*\(?\s*(?:async\s+)?function\s*\(", flagged) \
+            or re.match(r";?\s*\(\s*(?:async\s*)?\([^)]*\)\s*=>",
+                        flagged) \
+            or re.match(r"!\s*function\s*\(", flagged):
+        if not label:
+            label = _cap_label("file-scope IIFE wrapper", "Low",
+                               severity)
         severity = _cap_severity(severity, "Low")
     return Finding(
         tool="lizard", rule_id="CCN", category="complexity",
@@ -2292,8 +3810,9 @@ def _leading_boilerplate_lines(path: Path) -> int:
     return count
 
 
-def _is_header_duplicate(first_rel: str, first_start: int, lines: int,
-                         second_rel: str, second_start: int,
+def _is_header_duplicate(first_rel: str, first_start: int,
+                         first_end: int, second_rel: str,
+                         second_start: int, second_end: int,
                          root: Path) -> bool:
     """True when the duplicated block lies entirely inside the leading
     boilerplate region (license header + imports) of BOTH files.
@@ -2303,12 +3822,13 @@ def _is_header_duplicate(first_rel: str, first_start: int, lines: int,
     of Slim's 342 findings, 75 of commons-cli's 156, 48 of zlib's
     179. That is not duplication worth reporting: no logic is shared
     and nothing can drift apart. A block that reaches any real code
-    line in either file is kept.
+    line in either file is kept. Each side uses its OWN end line
+    from the jscpd report (phase 2b): the claimed ``lines`` is
+    one side's span, and applying it to both sides inflated
+    shifted-window clones into spans neither side occupies.
     """
-    if first_start < 1 or second_start < 1 or lines < 1:
+    if first_start < 1 or second_start < 1:
         return False
-    first_end = first_start + lines - 1
-    second_end = second_start + lines - 1
     return (
         first_end <= _leading_boilerplate_lines(root / first_rel)
         and second_end <= _leading_boilerplate_lines(root / second_rel)
@@ -2341,7 +3861,100 @@ _SIGNATURE_PARAM_RE = re.compile(
     r"^[A-Za-z_][\w]*\s*(?::\s*[^()]+|=[^=].*)?,\s*$"
     r"|^[A-Za-z_][\w]*\s*=\s*[\w.]*"
     r"(?:TypeVar|NewType|TypeAliasType)\s*\(")
+# Typed parameter lines (C#/Java/PHP/C++ signatures split over
+# lines): "object sender,", "IReadOnlyCollection<LogEvent>? events,",
+# "Exception? exception);" — a type, a name, and a comma or the
+# closing paren, with no operator or assignment. These are
+# declaration, not logic (phase 2b: an interface method's
+# parameter list counted as 4 identical code lines and reported
+# as duplicated logic vs its mandated implementation). A call
+# argument line is a bare name/expression, not Type + name.
+_TYPED_PARAM_RE = re.compile(
+    r"^(?:final\s+|readonly\s+|ref\s+|out\s+|in\s+|params\s+)?"
+    r"(?:[A-Z][\w]*(?:[.<>\[\]?][\w.<>\[\]?, ]*)?"
+    r"|object|string|int|long|short|byte|char|bool|boolean|float"
+    r"|double|decimal|void|var|uint|ulong|ushort|sbyte|dynamic)"
+    r"\s+\$?[A-Za-z_]\w*\s*(?:=[^=;()\[\]]*)?[,)]\s*;?$")
+# Bare method-signature line with no modifier: "void OnFailed(",
+# "String render(String name," — return type + name + paren, no
+# assignment, no statement terminator inside. A call line is
+# name(...) or receiver.name(...), never Type + name + (...).
+_BARE_SIGNATURE_RE = re.compile(
+    r"^(?:[A-Z][\w.<>\[\]?]*"
+    r"|void|int|long|bool|boolean|string|object|double|float|char"
+    r"|byte|short|var|dynamic|async)"
+    r"\s+[A-Za-z_]\w*\s*\([^;=]*\)?\s*(?:\{|throws\s+[\w., ]+)?$")
 _BRACE_ONLY_RE = re.compile(r"^[\{\}\(\)\[\];,]+$")
+# Field/property declaration with an initializer: modifiers, a
+# type, a name, then `= ...;` with no paren before the `=`
+# (a paren would make it a method signature with a default
+# parameter). `private static final long serialVersionUID = 1L;`
+# and `public static final int DEFAULT_MAX_DEPTH = 500;` are
+# declaration scaffold, not duplicated logic (phase 2c: the
+# serialVersionUID line was the one "identical code line"
+# keeping a class-header scaffold clone alive). A plain
+# assignment has no modifier+type prefix and stays code.
+_FIELD_DECLARATION_RE = re.compile(
+    r"^(?:public|private|protected|internal|static|final|"
+    r"readonly|const|volatile|transient|sealed|override|"
+    r"virtual|abstract)(?:\s+(?:public|private|"
+    r"protected|internal|static|final|readonly|const|"
+    r"volatile|transient|sealed|override|virtual|abstract))*"
+    r"\s+[\w<>\[\]?., ]+?\s+\$?[A-Za-z_]\w*\s*=[^=].*;$")
+
+
+_PYTHON_STRING_LINES_CACHE: dict[tuple, frozenset] = {}
+
+
+def _python_string_lines(root: Path, rel_path: str) -> frozenset:
+    """Line numbers inside multiline string literals in a .py file.
+
+    Docstring text is documentation, not code (round 3: a shared
+    docstring changelog block classified as 8 identical code
+    lines and reported Medium). Naive triple-quote tracking from
+    the top of the file desynchronises on strings containing
+    quote sequences, so use the AST: every multiline string
+    constant's interior lines. Cached per file version; a parse
+    failure returns empty and the naive tracking below applies.
+    """
+    lines = _file_lines(root, rel_path)
+    if not lines:
+        return frozenset()
+    path = root / rel_path
+    try:
+        stat = path.stat()
+        key = (str(root), rel_path, stat.st_mtime, stat.st_size)
+    except OSError:
+        return frozenset()
+    cached = _PYTHON_STRING_LINES_CACHE.get(key)
+    if cached is not None:
+        return cached
+    inside: set[int] = set()
+    try:
+        tree = ast.parse("\n".join(lines))
+    except (SyntaxError, ValueError):
+        tree = None
+    if tree is not None:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) \
+                    and isinstance(node.value, (str, bytes)) \
+                    and node.end_lineno and node.lineno \
+                    and node.end_lineno > node.lineno:
+                inside.update(range(node.lineno + 1, node.end_lineno))
+                # A docstring opener line (only quotes/text) is
+                # documentation too; an assignment line opening a
+                # string keeps its code classification.
+                opener = lines[node.lineno - 1].strip()
+                if opener.startswith(('"""', "'''", 'r"""', "r'''")):
+                    inside.add(node.lineno)
+                closer = lines[node.end_lineno - 1].strip()
+                if closer in ('"""', "'''"):
+                    inside.add(node.end_lineno)
+    result = frozenset(inside)
+    if len(_PYTHON_STRING_LINES_CACHE) > 64:
+        _PYTHON_STRING_LINES_CACHE.clear()
+    _PYTHON_STRING_LINES_CACHE[key] = result
+    return result
 
 
 def _clone_line_kinds(root: Path, rel_path: str,
@@ -2365,13 +3978,17 @@ def _clone_line_kinds(root: Path, rel_path: str,
     if not lines or start < 1:
         return None
     is_python = rel_path.lower().endswith((".py", ".pyi"))
+    string_lines = _python_string_lines(root, rel_path) \
+        if is_python else frozenset()
     kinds: list[tuple[str, str]] = []
     in_block = False       # /* ... */
     in_docstring = None    # python triple-quote delimiter
     for index, raw in enumerate(lines, start=1):
         stripped = raw.strip()
         kind = "code"
-        if in_docstring:
+        if index in string_lines:
+            kind = "comment"  # docstring / multiline string text
+        elif in_docstring:
             kind = "comment"
             if in_docstring in stripped:
                 in_docstring = None
@@ -2402,7 +4019,10 @@ def _clone_line_kinds(root: Path, rel_path: str,
         elif re.match(r"^@[\w.]+(\(.*\))?$", stripped):
             kind = "declaration"  # annotation / decorator
         elif _DECLARATION_RE.match(stripped) \
-                or _SIGNATURE_PARAM_RE.match(stripped):
+                or _FIELD_DECLARATION_RE.match(stripped) \
+                or _SIGNATURE_PARAM_RE.match(stripped) \
+                or _TYPED_PARAM_RE.match(stripped) \
+                or _BARE_SIGNATURE_RE.match(stripped):
             kind = "declaration"
         if start <= index <= end:
             kinds.append((kind, re.sub(r"\s+", " ", stripped)))
@@ -2423,7 +4043,37 @@ _IDIOM_LINE_RE = re.compile(
     r"|(?:if|else\s+if|while)\s*\(.*(?:==|!=|===|!==|\bis\b|\bis\s+not\b)"
     r"\s*(?:null|nil|None|undefined)\b.*\)\s*\{?$"
     r"|(?:return\s+)?(?:this\.|self\.)?delegate\w*(?:\(\))?\.\w+\(.*\)\s*;?$"
-    r"|[\w.]+\.\w*[Nn]ull\w*\([^)]*\)\s*;?$)")
+    r"|[\w.]+\.\w*[Nn]ull\w*\([^)]*\)\s*;?$"
+    # One-line accessor / delegating method (phase 2c): a
+    # signature whose whole body is one return, or a C#
+    # expression-bodied member. Parallel enum/DTO classes
+    # carry the same fields, constructor assignments and
+    # one-line accessors by construction; counting them as
+    # substantive logic made enum boilerplate parity Medium.
+    # A multi-statement body, or a one-liner that computes
+    # and assigns, is not matched and stays substantive.
+    r"|[\w<>\[\]?., ]*?\b\w+\s*\([^)]*\)\s*"
+    r"\{\s*return\b[^;{}]*;\s*\}$"
+    r"|(?:public|private|protected|internal|static|override|"
+    r"virtual|final|abstract|async|sealed)"
+    r"(?:\s+(?:public|private|protected|internal|static|"
+    r"override|virtual|final|abstract|async|sealed))*"
+    r"\s+[\w<>\[\]?]+\s+\w+\s*\([^)]*\)\s*=>[^;]+;$)")
+
+# Constructor field assignment from the same-named parameter:
+# `this.mask = mask;`, `_defaultState = defaultState;`,
+# `self.name = name`. Boilerplate parity, like the accessors
+# above; an assignment computing a different value stays code.
+_CTOR_ASSIGN_RE = re.compile(
+    r"^(?:this\.|self\.)?(_?\w+)\s*=\s*(?:this\.|self\.)?(\w+)\s*;$")
+
+
+def _is_idiom_line(text: str) -> bool:
+    if _IDIOM_LINE_RE.match(text):
+        return True
+    assign = _CTOR_ASSIGN_RE.match(text)
+    return bool(assign
+                and assign.group(1).lstrip("_") == assign.group(2))
 
 
 def _clone_line_counts(root: Path, rel_path: str,
@@ -2442,7 +4092,7 @@ def _clone_line_counts(root: Path, rel_path: str,
         return 0, 0, False, 0, 0, 0
     substantive = sum(1 for kind, _ in kinds if kind == "code")
     effective = sum(1 for kind, text in kinds
-                    if kind == "code" and not _IDIOM_LINE_RE.match(text))
+                    if kind == "code" and not _is_idiom_line(text))
     declaration = sum(1 for kind, _ in kinds if kind == "declaration")
     comment = sum(1 for kind, _ in kinds if kind == "comment")
     scaffold = comment + sum(1 for kind, _ in kinds if kind == "import")
@@ -2501,6 +4151,137 @@ def _identical_clone_lines(root: Path, regions) \
     return counts[0], counts[1], counts[2], aligned
 
 
+# Tokeniser for clone similarity: string literals stay whole
+# (a shared long message string is distinctive duplicated
+# content), identifiers/numbers/operators are single tokens.
+_CLONE_TOKEN_RE = re.compile(
+    r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\''
+    r"|\$?[A-Za-z_][\w]*|\d+(?:\.\d+)?"
+    r"|===|!==|==|!=|>=|<=|&&|\|\||->|=>|::|\+\+|--|\+=|-=|\*=|/="
+    r"|[^\s\w]")
+_CLONE_KEYWORDS = {
+    "if", "else", "for", "foreach", "while", "return", "throw",
+    "new", "var", "let", "const", "function", "public", "private",
+    "protected", "internal", "static", "void", "int", "string",
+    "bool", "boolean", "class", "interface", "namespace", "using",
+    "import", "from", "def", "try", "catch", "finally", "switch",
+    "case", "break", "continue", "in", "of", "is", "as", "null",
+    "nil", "None", "true", "false", "this", "self", "super",
+    "extends", "implements", "override", "virtual", "abstract",
+    "final", "async", "await", "yield", "typeof", "sizeof",
+    "nameof", "do", "delete", "instanceof",
+}
+
+
+def _clone_tokens(text: str, normalize: bool = False) -> list[str]:
+    """Tokens of one line; optionally identifier-normalised.
+
+    Normalisation replaces bare identifiers (local variables,
+    parameters, callees) with a placeholder while keeping
+    keywords, member names (after ./->/::), type/member
+    vocabulary and literals: mirrored logic with renamed
+    variables then compares identical, while generic shape
+    clones — whose member names and literals differ — do not.
+    """
+    tokens = _CLONE_TOKEN_RE.findall(text)
+    if not normalize:
+        return tokens
+    normalised = []
+    for index, token in enumerate(tokens):
+        if re.fullmatch(r"\$?[A-Za-z_][\w]*", token) \
+                and token.lstrip("$") not in _CLONE_KEYWORDS:
+            previous = tokens[index - 1] if index else ""
+            if previous not in (".", "->", "::"):
+                token = "ID"
+        normalised.append(token)
+    return normalised
+
+
+def _identical_clone_stats(root: Path, regions) -> dict | None:
+    """Identical-line statistics between two clone regions.
+
+    Round 3: severity and the shape-similarity drop scale by
+    lines that are actually IDENTICAL between the sides, not by
+    substantive lines merely present in the claimed span (a
+    24-line claimed clone sharing 7 boilerplate lines, a 34-line
+    cluster sharing 3, docstring/Javadoc/banner spans sharing
+    no code at all). ``code`` excludes guard/delegation idiom
+    lines; ``total`` counts identical non-blank lines of every
+    kind; ``nonblank`` is the larger side's non-blank count, the
+    denominator of the identical ratio.
+
+    Phase 2b adds: ``norm_code`` — identical code lines after
+    identifier normalisation (renamed-variable mirrored logic);
+    ``ratio`` — token-sequence similarity of the code +
+    declaration lines, unnormalised (generic shape clones score
+    low because their member names/literals differ, real
+    mirrored logic scores high); ``toks_min`` — the smaller
+    side's code+declaration token count; ``code_present`` —
+    substantive lines present on the fuller side.
+    """
+    sides = []
+    for rel, start, end in regions:
+        kinds = _clone_line_kinds(root, rel, start, end)
+        if kinds is None:
+            return None
+        sides.append(kinds)
+
+    def identical(kind_wanted, exclude_idiom=False, normalize=False):
+        def form(text):
+            return " ".join(_clone_tokens(text, normalize)) \
+                if normalize else text
+        remaining = [form(text) for kind, text in sides[1]
+                     if kind == kind_wanted and text
+                     and not (exclude_idiom
+                              and _is_idiom_line(text))]
+        count = 0
+        for kind, text in sides[0]:
+            if kind == kind_wanted and text \
+                    and form(text) in remaining \
+                    and not (exclude_idiom
+                             and _is_idiom_line(text)):
+                remaining.remove(form(text))
+                count += 1
+        return count
+
+    stats = {
+        "code": identical("code", exclude_idiom=True),
+        "code_all": identical("code"),
+        "norm_code": identical("code", exclude_idiom=True,
+                               normalize=True),
+        "declaration": identical("declaration"),
+        "comment": identical("comment"),
+        "import": identical("import"),
+        "brace": identical("brace"),
+        "nonblank": max(
+            sum(1 for _kind, text in side if text) for side in sides),
+        "code_present": max(
+            sum(1 for kind, _text in side if kind == "code")
+            for side in sides),
+    }
+    stats["total"] = sum(stats[k] for k in
+                         ("code_all", "declaration", "comment",
+                          "import", "brace"))
+    sequences = [
+        [token for kind, text in side
+         if kind in ("code", "declaration")
+         for token in _clone_tokens(text)]
+        for side in sides]
+    stats["toks_min"] = min(len(seq) for seq in sequences)
+    if sequences[0] and sequences[1]:
+        from difflib import SequenceMatcher
+        matcher = SequenceMatcher(None, sequences[0], sequences[1],
+                                  autojunk=False)
+        # quick_ratio is an upper bound: below every keep
+        # threshold it already decides the drop, and the full
+        # ratio on very large clones is the expensive path.
+        stats["ratio"] = matcher.quick_ratio() \
+            if matcher.quick_ratio() < 0.8 else matcher.ratio()
+    else:
+        stats["ratio"] = 0.0
+    return stats
+
+
 def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
     """Parse jscpd duplicates, keeping only code-to-code duplication.
 
@@ -2543,16 +4324,33 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
             or _is_test_file(second_rel)
         ):
             continue
+        # A clone touching vendored/generated code (dist bundle,
+        # wwwroot/lib copy, minified variant) is duplication by
+        # construction, whichever side would anchor the finding.
+        if is_vendored(root, first_rel) or is_vendored(root, second_rel):
+            continue
         lines = int(dup.get("lines") or 0)
         first_start = int(first.get("start") or 0)
         second_start = int(second.get("start") or 0)
-        if _is_header_duplicate(first_rel, first_start, lines,
-                                second_rel, second_start, root):
-            continue
+        # Each side's real end line (phase 2b): jscpd's claimed
+        # ``lines`` is the shorter side's span; formatting
+        # differences make the other side longer or shorter, and
+        # measuring both sides at the claimed span both hid real
+        # identical lines (a throw split over 3 lines on one
+        # side) and invented span neither side occupies.
+        def _end(side: dict, start: int) -> int:
+            end = int(side.get("end") or 0)
+            return end if end >= start >= 1 \
+                else start + max(lines, 1) - 1
         regions = (
-            (first_rel, first_start, first_start + max(lines, 1) - 1),
-            (second_rel, second_start, second_start + max(lines, 1) - 1),
+            (first_rel, first_start, _end(first, first_start)),
+            (second_rel, second_start, _end(second, second_start)),
         )
+        span = max(end - start + 1 for _rel, start, end in regions)
+        if _is_header_duplicate(first_rel, regions[0][1], regions[0][2],
+                                second_rel, regions[1][1],
+                                regions[1][2], root):
+            continue
         counts = [_clone_line_counts(root, rel, start, end)
                   for rel, start, end in regions]
         if all(c[2] for c in counts):
@@ -2579,10 +4377,10 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
             # idiom clones keep at least one identical substantive
             # line (delegation, null guard, catch-wrap) and stay.
             if (sub == 0 and decl <= 3 and comment >= 3
-                    and lines < 10) \
-                    or (sub <= 1 and decl == 0 and lines < 10) \
+                    and span < 10) \
+                    or (sub <= 1 and decl == 0 and span < 10) \
                     or (sub <= 1 and decl <= 3 and scaffold >= 2
-                        and lines < 10
+                        and span < 10
                         and _identical_substantive_lines(root, regions)
                         == 0):
                 continue
@@ -2599,7 +4397,80 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
                     and identical[1] + identical[2] <= 1 \
                     and identical[3] == 0:
                 continue
-        clones.append((regions[0], regions[1], lines))
+            # Identical-line substance (round 3, tightened phase
+            # 2b against the residual re-verification): what is
+            # actually duplicated between the sides decides, not
+            # the claimed span. Calibration on the verified
+            # clones: header/Javadoc/interface scaffold shares
+            # ZERO identical code lines (the old ratio gate kept
+            # it precisely because a license header is almost
+            # entirely identical); banner/signature fragments
+            # share at most one trivial code line at low token
+            # similarity; generic shape clones share <=2
+            # boilerplate lines. Real clones — including
+            # renamed-variable mirrored logic (identifier-
+            # normalised identical lines, high token similarity
+            # because member names/literals match) and any clone
+            # with >=8 identical substantive lines — are never
+            # dropped by these bars.
+            stats = _identical_clone_stats(root, regions)
+            if stats is not None:
+                renamed_logic = stats["norm_code"] >= 8 \
+                    and stats["ratio"] >= 0.8
+                # Scaffold-only pairs (no identical code: header,
+                # Javadoc, interface/signature parity) are NOT
+                # dropped here: a signature fragment may tile
+                # with a body fragment into one real clone. The
+                # cluster-level scaffold drop below removes
+                # clusters that are scaffold all the way through.
+                if not renamed_logic and (
+                        # At most one identical effective code
+                        # line and a signature, bodies unlike:
+                        # clustered fragments, not a copied block.
+                        # High token similarity (delegate/write
+                        # method parity) stays Low.
+                        (stats["code"] <= 1
+                            and stats["declaration"] <= 1
+                            and stats["ratio"] < 0.90)
+                        # Generic shape: <=2 identical boilerplate
+                        # lines, token similarity low.
+                        or (stats["code"] <= 2
+                            and stats["ratio"] < 0.85)
+                        # Tiny token coincidence: one identical
+                        # line in a handful of tokens (a shared
+                        # property declaration in a docblock).
+                        or (stats["code_all"] <= 1
+                            and stats["declaration"] == 0
+                            and stats["toks_min"] <= 12)
+                        # Most of the span is not identical and
+                        # only a few code lines match, at low
+                        # token similarity.
+                        or (stats["nonblank"] >= 6
+                            and stats["code_all"] <= 4
+                            and stats["total"] * 2 < stats["nonblank"]
+                            and stats["ratio"] < 0.85)):
+                    continue
+        clones.append((regions[0], regions[1], span))
+
+    # Contained fragments (round 3): a clone whose BOTH regions
+    # lie inside the corresponding regions of a larger clone of
+    # the same file pair is the same duplication reported again
+    # at a smaller scale — drop it outright, whichever side
+    # jscpd listed first. The larger clone carries the finding.
+    def _contained(inner, outer) -> bool:
+        return inner[0] == outer[0] and outer[1] <= inner[1] \
+            and inner[2] <= outer[2]
+
+    clones = [
+        clone for index, clone in enumerate(clones)
+        if not any(
+            other_index != index and other[2] > clone[2]
+            and ((_contained(clone[0], other[0])
+                  and _contained(clone[1], other[1]))
+                 or (_contained(clone[0], other[1])
+                     and _contained(clone[1], other[0])))
+            for other_index, other in enumerate(clones))
+    ]
 
     # Cluster: fragment splits of one block pair (same file pair,
     # regions overlap by at least half the smaller) and pairwise
@@ -2689,19 +4560,31 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
             # parameter fragment of one method pair, gap 22 on
             # one side and 1 on the other, escaped the old
             # both-sides <=8 window and double-reported). The
-            # widened path requires a comment-dominated fragment
-            # (the docstring part: >=4 identical comment lines,
-            # <=1 identical logic line) and small fragments:
-            # distinct neighbouring copied methods are code-
-            # heavy on both fragments and stay separate however
-            # close they sit, as does a large docstring clone
-            # next to a signature clone.
-            if same_order and gaps[0] <= 8 and (
-                    gaps[1] <= 8 or (gaps[1] <= 32
-                                     and clones[i][2] <= 25
-                                     and clones[j][2] <= 25
-                                     and (docstring_fragment(i)
-                                          or docstring_fragment(j)))):
+            # docstring widened path requires a comment-dominated
+            # fragment (the docstring part: >=4 identical comment
+            # lines, <=1 identical logic line) and small
+            # fragments: distinct neighbouring copied methods are
+            # code-heavy on both fragments and stay separate
+            # however close they sit on ONE side, as does a large
+            # docstring clone next to a signature clone.
+            #
+            # Phase 2d: parallel implementations tile a larger
+            # duplicated region with a signature/Javadoc-sized
+            # gap on BOTH sides (adapted declarations break the
+            # token match between fragments). Symmetric gaps up
+            # to 16 whose sizes differ by at most 8 (the copies
+            # diverge only by their adapted lines) are one
+            # tiling region, not separate findings; a strongly
+            # asymmetric gap (1 vs 14) is two distinct
+            # neighbouring clones and stays separate above.
+            if same_order and (
+                    (gaps[1] <= 16 and gaps[1] - gaps[0] <= 8)
+                    or (gaps[0] <= 8 and (gaps[1] <= 8
+                        or (gaps[1] <= 32
+                            and clones[i][2] <= 25
+                            and clones[j][2] <= 25
+                            and (docstring_fragment(i)
+                                 or docstring_fragment(j)))))):
                 parent[find(i)] = find(j)  # fragments tiling one copy
                 continue
             # One-side absorption: the smaller clone overlaps the
@@ -2718,6 +4601,181 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
     clusters: dict[int, list[int]] = {}
     for i in range(len(clones)):
         clusters.setdefault(find(i), []).append(i)
+
+    # Contained clusters (phase 2b): the pairwise contained
+    # check above only sees single raw clones, but a parent
+    # duplication is usually a CLUSTER of tiling fragments with
+    # diverged gaps between them — a fragment cluster whose
+    # every region lies inside the parent cluster's per-file
+    # envelope (both sides, same files) is the same copied
+    # region reported again and drops. A cluster with any
+    # region outside the parent envelope, or in a file the
+    # parent does not touch, is its own duplication.
+    def _cluster_spans(members: list[int]) -> dict[str, list[list[int]]]:
+        # All members, absorbed included: absorbed fragments are
+        # part of the parent duplication's envelope even though
+        # they do not contribute locations to its finding.
+        by_file: dict[str, list[tuple[int, int]]] = {}
+        for i in members:
+            # Implied span: a fragment whose counterpart region
+            # is far longer (the parent clone's other side
+            # tiles a whole method) implies the anchor side
+            # spans the same length from its start. Without
+            # this the parent envelope in the anchor file is
+            # only the first fragment and contained fragments
+            # further down the method survive as duplicates.
+            longest = max(end - start + 1
+                          for _rel, start, end in clones[i][:2])
+            for rel, start, end in clones[i][:2]:
+                by_file.setdefault(rel, []).append(
+                    (start, max(end, start + longest - 1)))
+        # Merged ACTUAL spans, not a min-to-max envelope
+        # (phase 2c): transitive clustering can chain distant
+        # blocks of the same files into one cluster, and its
+        # envelope then spans thousands of lines that were
+        # never copied — a genuine 50-line clone sitting in
+        # the gap between two chained blocks was dropped as
+        # "contained" in that envelope. Containment must be
+        # inside a span the parent actually occupies: member
+        # regions merged over the tiling gap (<=9, as in the
+        # union measurement below), disjoint blocks staying
+        # disjoint.
+        merged_by_file: dict[str, list[list[int]]] = {}
+        for rel, spans in by_file.items():
+            merged: list[list[int]] = []
+            for start, end in sorted(spans):
+                if merged and start <= merged[-1][1] + 9:
+                    merged[-1][1] = max(merged[-1][1], end)
+                else:
+                    merged.append([start, end])
+            merged_by_file[rel] = merged
+        return merged_by_file
+
+    cluster_spans = {key: _cluster_spans(members)
+                     for key, members in clusters.items()}
+
+    # Cluster-level tiling (phase 2d): the raw-clone tiling
+    # above only joins fragments of the SAME file pair, but a
+    # duplicated region across three or more parallel files
+    # arrives as clusters whose pairs differ (A-B fragments,
+    # then a B-C / A-C continuation fragment). Two clusters
+    # whose actual spans are near-contiguous (gap <= 16, the
+    # tiling window above) in at least two common files, in a
+    # consistent direction, with at least two gap sizes within
+    # 8 of each other (parallel divergence only), tile one
+    # larger duplicated region and merge into one finding.
+    # A genuine clone in the gap between distant chained
+    # blocks is near in at most one file or at inconsistent
+    # gaps/directions, and stays its own finding; containment
+    # below likewise measures actual spans only, never the
+    # min-to-max envelope.
+    cluster_parent = {key: key for key in clusters}
+
+    def cluster_find(key):
+        while cluster_parent[key] != key:
+            cluster_parent[key] = cluster_parent[cluster_parent[key]]
+            key = cluster_parent[key]
+        return key
+
+    cluster_keys = list(clusters)
+    for x in range(len(cluster_keys)):
+        for y in range(x + 1, len(cluster_keys)):
+            key_a, key_b = cluster_keys[x], cluster_keys[y]
+            common = set(cluster_spans[key_a]) \
+                & set(cluster_spans[key_b])
+            if len(common) < 2:
+                continue
+            near: list[tuple[int, int]] = []
+            for rel in common:
+                best = None
+                for span_a in cluster_spans[key_a][rel]:
+                    for span_b in cluster_spans[key_b][rel]:
+                        gap = max(span_a[0], span_b[0]) \
+                            - min(span_a[1], span_b[1]) - 1
+                        direction = 0 if gap < 0 else (
+                            1 if span_b[0] > span_a[1] else -1)
+                        if best is None or gap < best[0]:
+                            best = (gap, direction)
+                if best is not None and best[0] <= 16:
+                    near.append(best)
+            if len(near) < 2:
+                continue
+            if len({direction for _gap, direction in near
+                    if direction}) > 1:
+                continue  # inconsistent order: distinct clones
+            near_gaps = sorted(gap for gap, _direction in near)
+            if not any(near_gaps[t + 1] - near_gaps[t] <= 8
+                       for t in range(len(near_gaps) - 1)):
+                continue  # asymmetric divergence: distinct clones
+            cluster_parent[cluster_find(key_a)] = cluster_find(key_b)
+    merged_clusters: dict[int, list[int]] = {}
+    for key, members in clusters.items():
+        merged_clusters.setdefault(cluster_find(key),
+                                   []).extend(members)
+    if len(merged_clusters) != len(clusters):
+        clusters = merged_clusters
+        cluster_spans = {key: _cluster_spans(members)
+                         for key, members in clusters.items()}
+    cluster_size = {
+        key: sum(end - start + 1
+                 for spans in by_file.values()
+                 for start, end in spans)
+        for key, by_file in cluster_spans.items()}
+
+    def _cluster_contained(key) -> bool:
+        own = cluster_spans[key]
+        for other_key, other in cluster_spans.items():
+            if other_key == key \
+                    or cluster_size[other_key] <= cluster_size[key]:
+                continue
+            # Slack of a few lines: a fragment at the parent
+            # envelope's edge (counterpart a few lines past the
+            # parent's last fragment) is still the same copied
+            # region; a neighbouring distinct clone extends
+            # well past the envelope and stays.
+            if all(
+                    rel in other and any(
+                        max(0, o_start - start)
+                        + max(0, end - o_end) <= 8
+                        and start <= o_end + 8
+                        and end >= o_start - 8
+                        for o_start, o_end in other[rel])
+                    for rel, spans in own.items()
+                    for start, end in spans):
+                return True
+        return False
+
+    # Contained clones (phase 2d): a single clone whose BOTH
+    # regions (anchor + counterpart) lie inside a larger
+    # cluster's actual spans is the same duplication reported
+    # again, even when its cluster also carries a third-file
+    # location outside the parent — remove that clone; the
+    # cluster drops only when no clone remains, so a distinct
+    # third copy still reports. Actual spans only: a clone in
+    # the unoccupied gap of a sprawling chained cluster is
+    # inside no span and stays.
+    def _region_inside(region, spans_by_file) -> bool:
+        rel, start, end = region
+        return rel in spans_by_file and any(
+            max(0, o_start - start) + max(0, end - o_end) <= 8
+            and start <= o_end + 8 and end >= o_start - 8
+            for o_start, o_end in spans_by_file[rel])
+
+    pruned_clusters: dict[int, list[int]] = {}
+    for key, members in clusters.items():
+        kept_members = [
+            i for i in members
+            if not any(
+                other_key != key
+                and cluster_size[other_key] > cluster_size[key]
+                and all(_region_inside(region, other_spans)
+                        for region in clones[i][:2])
+                for other_key, other_spans in cluster_spans.items())]
+        if kept_members:
+            pruned_clusters[key] = kept_members
+    clusters = {key: members
+                for key, members in pruned_clusters.items()
+                if not _cluster_contained(key)}
 
     findings: list[Finding] = []
     for members in clusters.values():
@@ -2769,7 +4827,106 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
         for by_file in pairs.values():
             measure(by_file)
         max_lines = max(clones[i][2] for i in kept)
-        if readable_any:
+        # Identical-line substance (round 3): the best identical
+        # statistics over the kept clones and over each file
+        # pair's merged union spans (tiling fragments of one copy
+        # measure as the one block). Medium needs at least 8
+        # identical effective code lines — counting identifier-
+        # normalised lines for renamed-variable mirrored logic
+        # at high token similarity — or a logic-dominated long
+        # clone (>=5 identical code lines inside >=9 identical
+        # lines, code dominating declaration + comment by 3+;
+        # phase 2b: an enum constructor + one-line accessors
+        # sharing 5 code lines against 3 declaration lines is
+        # honestly Low, while 5 logic lines against a signature
+        # is Medium). Interface/
+        # signature parity (declaration/comment dominated) never
+        # reaches Medium on span alone.
+        best_stats = None
+        stat_regions = [clones[i][:2] for i in kept]
+        for by_file in pairs.values():
+            merged_by_file = {}
+            for rel, spans in by_file.items():
+                merged_spans: list[list[int]] = []
+                for start, end in sorted(spans):
+                    if merged_spans and start <= merged_spans[-1][1] + 9:
+                        merged_spans[-1][1] = max(
+                            merged_spans[-1][1], end)
+                    else:
+                        merged_spans.append([start, end])
+                merged_by_file[rel] = merged_spans
+            files = sorted(merged_by_file)
+            if len(files) == 2:
+                for span_a, span_b in zip(merged_by_file[files[0]],
+                                          merged_by_file[files[1]]):
+                    stat_regions.append((
+                        (files[0], span_a[0], span_a[1]),
+                        (files[1], span_b[0], span_b[1])))
+        def _stats_rank(stats: dict) -> tuple:
+            renamed = stats["norm_code"] \
+                if stats["ratio"] >= 0.8 else 0
+            return (max(stats["code"], renamed),
+                    stats["code"], stats["total"])
+
+        # Per-region identical-substance score (phase 2c): the
+        # best identical effective code count of any clone or
+        # union pair the region participates in. The anchor
+        # must be a location where substantive lines are
+        # actually duplicated; an abstract-API/Javadoc region
+        # that tiled into the cluster sharing one identical
+        # line must not anchor a Medium finding whose real
+        # duplication is between implementations.
+        region_score: dict[tuple, int] = {}
+        for regions_pair in stat_regions:
+            stats = _identical_clone_stats(root, regions_pair)
+            if stats is None:
+                continue
+            score = _stats_rank(stats)[0]
+            for rel, start, _end in regions_pair:
+                key = (rel, start)
+                if score > region_score.get(key, 0):
+                    region_score[key] = score
+            if best_stats is None \
+                    or _stats_rank(stats) > _stats_rank(best_stats):
+                best_stats = stats
+        # Cluster-level scaffold drop (phase 2b): a cluster that
+        # is scaffold all the way through — no substantive code
+        # on either side (header/Javadoc/interface parity), or
+        # no identical code and at most a mandated signature
+        # line (banner/Javadoc tail) — is not duplicated logic,
+        # however identical the scaffold is. A signature
+        # fragment that tiled with a body fragment has identical
+        # code in its union stats and stays; a fuller mirrored
+        # declaration block (identical declaration >= 2) with a
+        # near-identical body stays Low.
+        if readable_any and best_stats is not None and (
+                best_stats["code_present"] == 0
+                or (best_stats["code_all"] == 0
+                    and best_stats["norm_code"] == 0
+                    and best_stats["declaration"] <= 1)):
+            continue
+        if readable_any and best_stats is not None:
+            display_lines = max(union_lines, max_lines)
+            severity = "Medium" if (
+                best_stats["code"] >= _JSCPD_MEDIUM_SUBSTANTIVE
+                or (best_stats["norm_code"]
+                    >= _JSCPD_MEDIUM_SUBSTANTIVE
+                    and best_stats["ratio"] >= 0.8)
+                or (best_stats["code"]
+                    >= _JSCPD_MEDIUM_LINES_SUBSTANTIVE
+                    and best_stats["total"] >= _JSCPD_MEDIUM_LINES - 1
+                    and best_stats["ratio"] >= 0.75
+                    # Code density: a small helper loop padded
+                    # with braces (5 code lines in a 14-line span)
+                    # is Low; 5 logic lines in a 9-line span is
+                    # Medium. Brace lines must not inflate total.
+                    and best_stats["code"] * 2
+                    >= best_stats["nonblank"]
+                    and best_stats["code"]
+                    >= best_stats["declaration"]
+                    + best_stats["comment"] + 3)
+            ) else "Low"
+        elif readable_any:
             display_lines = max(union_lines, max_lines)
             severity = "Medium" if (
                 substantive >= _JSCPD_MEDIUM_SUBSTANTIVE
@@ -2786,6 +4943,30 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
                     for region in regions}
         anchor = next((r for r in regions if contexts[r] is None),
                       regions[0])
+        # Re-anchor a mis-anchored cluster (phase 2c): the
+        # alphabetical-first region shares at most 2 identical
+        # substantive lines with any counterpart while another
+        # region pair shares many (>=5) — the finding belongs
+        # at the substantive pair, not at the abstract
+        # declaration/Javadoc region that merely tiled in.
+        # The scaffold region also leaves the location list:
+        # it is not another copy of the duplicated logic.
+        reanchored = False
+        if region_score.get((anchor[0], anchor[1]), 0) <= 2:
+            substantive_regions = [
+                r for r in regions
+                if region_score.get((r[0], r[1]), 0)
+                >= _JSCPD_MEDIUM_LINES_SUBSTANTIVE]
+            if substantive_regions:
+                production = [r for r in substantive_regions
+                              if contexts[r] is None]
+                pool = production or substantive_regions
+                best_score = max(
+                    region_score[(r[0], r[1])] for r in pool)
+                anchor = next(
+                    r for r in pool
+                    if region_score[(r[0], r[1])] == best_score)
+                reanchored = True
         context = contexts[anchor]
         if context is None and all(contexts[r] is not None
                                    for r in regions):
@@ -2794,6 +4975,21 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
         if context is not None:
             label = _context_label(context, "Low", severity)
             severity = _cap_severity(severity, "Low")
+        # Build-script boilerplate (require/header blocks shared
+        # by build-*.js entry points) caps at Low like example
+        # context; a production clone of the same code does not.
+        if context is None and all(
+                re.match(r"build[-_.]",
+                         Path(region[0]).name.lower())
+                for region in regions):
+            label = _cap_label("build-script context", "Low", severity)
+            severity = _cap_severity(severity, "Low")
+        # The claimed clone size can exceed the file itself
+        # (generated-bundle reports); never claim more lines
+        # than the anchor file has.
+        anchor_lines = _file_lines(root, anchor[0])
+        if anchor_lines:
+            display_lines = min(display_lines, len(anchor_lines))
         # Location list cosmetics (re-verification): dedupe by
         # (file, start) — the same location arrived with several
         # fragment lengths — and remove the finding's own
@@ -2849,6 +5045,12 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
             else:
                 collapsed.append([region[0], region[1], region[2]])
         others = [tuple(region) for region in collapsed]
+        if reanchored:
+            kept_others = [
+                r for r in others
+                if region_score.get((r[0], r[1]), 0) > 2]
+            if kept_others:
+                others = kept_others
         locations = ", ".join(
             f"{rel} (line {start})" for rel, start, _end in others[:5])
         if len(others) > 5:
@@ -2951,13 +5153,145 @@ def _parse_osv(data: dict, root: Path) -> list[Finding]:
                 finding = _vuln_finding(
                     "osv", advisory, pkg_name, pkg_version, severity,
                     source_path, summary, _osv_fixed_version(members),
-                    root, index)
+                    root, index, aliases=ids)
                 # A known fixed version is a safe mechanical bump;
                 # without one the old behaviour (safe_fix when the
                 # package is named) is kept.
                 finding.safe_fix = bool(pkg_name)
                 findings.append(finding)
     return findings
+
+
+_VULN_MESSAGE_RE = re.compile(
+    r"^Vulnerable dependency (\S+) (\S*) \(([^)]+)\)\.")
+_VULN_FIXED_RE = re.compile(r"^Upgrade \S+ to ([^ .]+)\.")
+_VULN_ALIASES_RE = re.compile(r"Aliases: ([^.]+)\.")
+_VULN_SUMMARY_RE = re.compile(r"Advisory: (.+?)(?: Aliases:|$)")
+_ADVISORY_ID_RE = re.compile(
+    r"CVE-\d{4}-\d{4,}|GHSA-[\w]{4}-[\w]{4}-[\w]{4}"
+    r"|GO-\d{4}-\d+|PYSEC-\d{4}-\d+|RUSTSEC-\d{4}-\d+",
+    re.IGNORECASE)
+_SUMMARY_STOPWORDS = {
+    "the", "a", "an", "in", "of", "to", "for", "and", "or",
+    "has", "have", "is", "are", "via", "with", "on", "by",
+}
+
+
+def _advisory_identity(finding: Finding) -> dict | None:
+    """Parsed identity of a canonical vulnerability finding."""
+    match = _VULN_MESSAGE_RE.match(finding.message or "")
+    if not match:
+        return None
+    ids = {finding.rule_id.upper()}
+    alias_match = _VULN_ALIASES_RE.search(finding.fix or "")
+    if alias_match:
+        ids.update(i.upper() for i in
+                   _ADVISORY_ID_RE.findall(alias_match.group(1)))
+    fixed_match = _VULN_FIXED_RE.match(finding.fix or "")
+    summary_match = _VULN_SUMMARY_RE.search(finding.fix or "")
+    summary = summary_match.group(1) if summary_match else ""
+    return {
+        "file": finding.file,
+        "pkg": match.group(1).lower(),
+        "version": match.group(2).lstrip("v"),
+        "ids": ids,
+        "fixed": (fixed_match.group(1).lstrip("v")
+                  if fixed_match else None),
+        "summary_tokens": {
+            token for token in re.findall(r"[a-z0-9]+", summary.lower())
+            if token not in _SUMMARY_STOPWORDS and len(token) > 2},
+    }
+
+
+def _same_advisory(a: dict, b: dict) -> bool:
+    """True when two vuln identities are one advisory.
+
+    Same manifest + package + installed version is necessary but
+    NOT sufficient — distinct advisories for one package must
+    never merge. Sufficiency is alias overlap (one tool's GHSA
+    is the other's listed alias of its CVE), or — when neither
+    record carries the other's id — a GHSA/CVE pair with the
+    same fixed version and substantially the same advisory
+    title. Same package+version+fixed with different titles
+    stays two findings.
+    """
+    if (a["file"], a["pkg"], a["version"]) != \
+            (b["file"], b["pkg"], b["version"]):
+        return False
+    if a["ids"] & b["ids"]:
+        return True
+    kinds = {next((i.split("-")[0] for i in ids
+                   if i.startswith(("CVE-", "GHSA-"))), "")
+             for ids in (a["ids"], b["ids"])}
+    if kinds != {"CVE", "GHSA"}:
+        return False
+    if not a["fixed"] or a["fixed"] != b["fixed"]:
+        return False
+    tokens_a, tokens_b = a["summary_tokens"], b["summary_tokens"]
+    if not tokens_a or not tokens_b:
+        return False
+    overlap = len(tokens_a & tokens_b) / len(tokens_a | tokens_b)
+    return overlap >= 0.5
+
+
+def merge_advisory_findings(findings: list[Finding]) -> list[Finding]:
+    """Merge cross-tool reports of one advisory (phase 2b).
+
+    Trivy may name an advisory by GHSA with no CVE anywhere in
+    its record while OSV names the CVE and lists the GHSA as an
+    alias (verified on real output); per-tool canonicalisation
+    cannot merge those, so the scanner buffers vulnerability
+    findings from both tools and merges here. The CVE-named
+    report wins as the display identity, severity is the max,
+    and alias ids from both sides are preserved. Non-vuln
+    findings pass through untouched; distinct advisories for
+    the same package stay separate (_same_advisory).
+    """
+    merged: list[Finding] = []
+    identities: list[dict | None] = []
+    for finding in findings:
+        identity = (_advisory_identity(finding)
+                    if finding.category == "vulnerability" else None)
+        if identity is None:
+            merged.append(finding)
+            identities.append(None)
+            continue
+        target = next(
+            (i for i, other in enumerate(identities)
+             if other is not None and _same_advisory(other, identity)),
+            None)
+        if target is None:
+            merged.append(finding)
+            identities.append(identity)
+            continue
+        kept = merged[target]
+        kept_identity = identities[target]
+        # CVE-named report is the display identity; the other
+        # side's ids join its alias list, severity is the max.
+        if (not kept.rule_id.upper().startswith("CVE-")
+                and finding.rule_id.upper().startswith("CVE-")) or (
+                kept.tool == "trivy" and finding.tool == "osv"
+                and finding.rule_id.upper().startswith("CVE-")):
+            # Deterministic display identity (OSV CVE report wins)
+            # regardless of tool completion / cache order, so an
+            # incremental scan and a clean full scan agree exactly.
+            finding.severity = max(
+                (finding.severity, kept.severity),
+                key=lambda s: _SEVERITY_RANK.get(s, 1))
+            merged[target] = finding
+            kept = finding
+        else:
+            kept.severity = max(
+                (kept.severity, finding.severity),
+                key=lambda s: _SEVERITY_RANK.get(s, 1))
+        all_ids = kept_identity["ids"] | identity["ids"]
+        aliases = sorted(i for i in all_ids
+                         if i != kept.rule_id.upper())
+        kept.fix = _VULN_ALIASES_RE.sub("", kept.fix or "").rstrip()
+        if aliases:
+            kept.fix += f" Aliases: {', '.join(aliases)}."
+        kept_identity["ids"] = all_ids
+    return merged
 
 
 _PARSERS = {
@@ -3018,4 +5352,6 @@ def _is_vendored_finding(finding: Finding, root: Path) -> bool:
         return False
 
 
-__all__ = ["map_severity", "normalize", "path_context"]
+__all__ = ["map_severity", "normalize", "path_context",
+           "is_fixture_data_path", "merge_advisory_findings",
+           "syntax_message"]

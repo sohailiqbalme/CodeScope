@@ -377,6 +377,11 @@ def test_mode_persisted_and_shown_in_api(client, require_all_tools):
     res = client.get(f"/api/scans/{job_id}/results")
     assert res.json()["mode"] == "standard"
     assert res.json()["full_audit"] is True
+    # sample-js standard total is 8: own rules R1/R3/R9/R10 (4) +
+    # Biome noUnusedImports/noUnusedVariables/organizeImports (3)
+    # + jscpd duplication (1). R3 is planted as a shared importer
+    # (dates.js imports formatDate from both app.js and utils.js),
+    # the actual collision shape after round 3.
     assert len(res.json()["findings"]) == 8
 
 
