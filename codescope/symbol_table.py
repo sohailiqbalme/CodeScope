@@ -86,6 +86,12 @@ class Import:
     # Relative-import level (``from ..x import y`` has level 2); 0 for
     # absolute imports and JS imports.
     level: int = 0
+    # True for a JS/TS re-export (``export {x} from './m'``,
+    # ``export * from './m'``): the module is a real dependency (the
+    # import graph / reverse index must see it, so re-exports
+    # resolve), but it binds NO name in this file's namespace, so it
+    # can never shadow a local definition (R3) the way an import can.
+    is_reexport: bool = False
 
 
 @dataclass
@@ -596,15 +602,54 @@ _SQL_NON_TABLE_WORDS = {
 # Only the absolute-URL shape is recorded; R10 re-checks the same
 # predicate so a cached record from before this fix cannot revive
 # a relative-path finding.
+#
+# The host must also be a REAL host (round-3 audit): reserved /
+# example / loopback hosts — example.com/.org/.net and subdomains,
+# the RFC 6761 special-use TLDs (.example, .test, .invalid,
+# .localhost), localhost, testserver (the fictional host test
+# clients use for the app under test), and loopback IPs — can never
+# be somebody's retiring v1 API; a /v1/ URL on one is fixture data
+# or the project's own route under test (got's example.com
+# URL-joining tests, starlette's http://testserver/api/v1/).
 _API_V1_URL_RE = re.compile(
-    r"(?:https?://|//)[^\s/'\"`]+(?:/[^\s/'\"`?#]*)*/v1(?:/|\?|#|$|[\s'\"`])"
+    r"(?:https?://|//)([^\s/'\"`?#]+)(?:/[^\s/'\"`?#]*)*/v1(?:/|\?|#|$|[\s'\"`])"
 )
+
+_RESERVED_API_HOSTS = {
+    "localhost", "testserver", "127.0.0.1", "0.0.0.0", "[::1]", "::1",
+}
+_RESERVED_API_HOST_SUFFIXES = (
+    ".example", ".test", ".invalid", ".localhost", ".testserver",
+    ".example.com", ".example.org", ".example.net",
+)
+_EXAMPLE_API_HOSTS = {"example.com", "example.org", "example.net"}
+
+
+def _is_reserved_api_host(authority: str) -> bool:
+    """True for example / reserved / loopback URL authorities."""
+    host = authority.rsplit("@", 1)[-1]  # drop any userinfo
+    if host.startswith("["):  # IPv6 literal, maybe with a port
+        host = host.split("]", 1)[0] + "]"
+    else:
+        host = host.split(":", 1)[0]  # drop any port
+    host = host.lower().rstrip(".")
+    return (
+        host in _RESERVED_API_HOSTS
+        or host in _EXAMPLE_API_HOSTS
+        or host.endswith(_RESERVED_API_HOST_SUFFIXES)
+    )
 
 
 def is_old_api_url(text_value: str) -> bool:
     """True when *text_value* contains an absolute URL with a /v1/
-    path segment (see _API_V1_URL_RE). Relative paths never count."""
-    return bool(_API_V1_URL_RE.search(text_value))
+    path segment on a real (non-reserved) host (see _API_V1_URL_RE).
+    Relative paths and example/testserver/localhost URLs never
+    count. A string holding several URLs counts when ANY of them is
+    a real old-API URL."""
+    return any(
+        not _is_reserved_api_host(match.group(1))
+        for match in _API_V1_URL_RE.finditer(text_value)
+    )
 _CREATE_TABLE_RE = re.compile(
     r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"
     r"(?:\"?`?\[?([A-Za-z_][\w$]*)\"?`?\]?\.)?"
@@ -791,12 +836,24 @@ def js_local_target(importer_file: str, module: str,
     base = Path(importer_file).parent
     stem = (base / module).as_posix()
     file_set = set(files)
-    for cand in (
+    candidates = [
         stem,  # module already has an extension, e.g. './utils.js'
         f"{stem}.js", f"{stem}.jsx", f"{stem}.ts", f"{stem}.tsx",
         f"{stem}/index.js", f"{stem}/index.ts",
         f"{stem}.d.ts",
-    ):
+    ]
+    # TypeScript ESM convention: './types.js' in a .ts source names
+    # the compiled output of './types.ts' — resolve the source file
+    # (got's barrel re-exports './as-promise/types.js', round-3
+    # audit; without this the re-export resolved to nothing).
+    for js_ext in (".js", ".jsx", ".mjs", ".cjs"):
+        if stem.endswith(js_ext):
+            base_stem = stem[: -len(js_ext)]
+            candidates.extend(
+                f"{base_stem}{ts_ext}"
+                for ts_ext in (".ts", ".tsx", ".d.ts"))
+            break
+    for cand in candidates:
         if cand in file_set:
             return cand
     return None
@@ -834,6 +891,43 @@ def _target_names(node) -> list[str]:
             names.extend(_target_names(elt))
     elif isinstance(node, ast.Starred):
         names.extend(_target_names(node.value))
+    return names
+
+
+def _is_composite_decorator(decorator_list) -> bool:
+    """True when a decorator is a hypothesis-style ``@composite`` /
+    ``@st.composite`` (bare, or call-wrapped).
+
+    A composite strategy function receives its first parameter
+    (``draw``) injected by the framework, so callers correctly call
+    it with one argument fewer than the signature shows — counting
+    ``draw`` as required made every correct 0-argument call a false
+    R2/B3 (attrs' tests/strategies.py, round-3 audit). Modelled by
+    name/attribute, generically: any decorator whose final component
+    is ``composite`` injects the first parameter.
+    """
+    for decorator in decorator_list:
+        node = decorator.func if isinstance(decorator, ast.Call) \
+            else decorator
+        if isinstance(node, ast.Name) and node.id == "composite":
+            return True
+        if isinstance(node, ast.Attribute) and node.attr == "composite":
+            return True
+    return False
+
+
+def _pattern_capture_names(pattern) -> set[str]:
+    """Names a ``match`` case pattern binds (see rules.py's copy —
+    the collector needs the same set so captures count as defined
+    variables / local bindings, not undefined names)."""
+    names: set[str] = set()
+    for node in ast.walk(pattern):
+        if isinstance(node, ast.MatchAs) and node.name:
+            names.add(node.name)
+        elif isinstance(node, ast.MatchStar) and node.name:
+            names.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            names.add(node.rest)
     return names
 
 
@@ -934,6 +1028,18 @@ class _PythonCollector(ast.NodeVisitor):
         defaults = len(args.defaults)
         required_positional = max(0, len(args.posonlyargs + args.args) - defaults)
         has_varargs = args.vararg is not None or args.kwarg is not None
+        positional_count = len(args.posonlyargs + args.args)
+        if positional_count and _is_composite_decorator(node.decorator_list):
+            # @composite: the framework injects the first parameter
+            # (draw), so callers pass one fewer argument than the
+            # signature shows (see _is_composite_decorator). The
+            # parameter name stays in ``params`` — the body still
+            # binds and calls it — only the caller-facing arity
+            # drops by one. A call with too many arguments still
+            # fires R2/B3 against the reduced maximum.
+            positional_count -= 1
+            if required_positional:
+                required_positional -= 1
         funcdef = FunctionDef(
             name=node.name,
             file=self.file,
@@ -942,7 +1048,7 @@ class _PythonCollector(ast.NodeVisitor):
             calls=[],
             has_varargs=has_varargs,
             min_args=required_positional,
-            positional_count=len(args.posonlyargs + args.args),
+            positional_count=positional_count,
             kwonly_count=len(args.kwonlyargs),
             is_method=self._class_depth > 0,
             is_nested=bool(self._function_stack),
@@ -1141,6 +1247,16 @@ class _PythonCollector(ast.NodeVisitor):
             self._define(node.name)
         self.generic_visit(node)
 
+    def visit_Match(self, node: ast.Match):
+        # Capture patterns bind names (case C(a): binds a); define
+        # them before walking the case bodies so calls/uses there
+        # resolve to the capture, then walk everything for the
+        # subject/guard/body loads and calls.
+        for case in node.cases:
+            for name in _pattern_capture_names(case.pattern):
+                self._define(name)
+        self.generic_visit(node)
+
     def visit_comprehension(self, node: ast.comprehension):
         self.visit(node.iter)
         for name in _target_names(node.target):
@@ -1314,6 +1430,14 @@ _JS_GLOBALS = {
     "spyOn", "jasmine", "pending", "fail", "cy", "Cypress", "QUnit",
     # Module-system / runtime globals
     "define", "requirejs", "Deno", "Bun",
+    # Host-environment globals injected by the embedding runtime,
+    # never imported or defined in the file: Web Worker scope
+    # (importScripts loads worker scripts; self/postMessage/
+    # addEventListener above are the rest of that surface) and
+    # PhantomJS page scope (callPhantom / phantom are injected into
+    # page.evaluate). Calling one is not an undefined function
+    # (lodash's worker + PhantomJS test harness, round-3 audit).
+    "importScripts", "callPhantom", "phantom",
 }
 JS_GLOBALS = frozenset(_JS_GLOBALS)
 
@@ -1790,6 +1914,29 @@ def _js_import_source_names(statement_text: str) -> list[str]:
     return names
 
 
+def _js_reexport_source_names(statement_text: str) -> list[str]:
+    """Original names a re-export pulls from its source module.
+
+    ``export {a, b as c} from 'm'`` / ``export type {a} from 'm'``
+    re-export ``a`` and ``b``; the star forms (``export * from``,
+    ``export type * from``, ``export * as ns from``) name no single
+    original. A re-export binds nothing locally (see
+    Import.is_reexport); the source names only record which
+    definitions of the source module are used (R5).
+    """
+    match = re.search(r"\{([^}]*)\}", statement_text)
+    if not match:
+        return []
+    names: list[str] = []
+    for part in match.group(1).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        part = re.sub(r"^type\s+", "", part)  # inline `export {type X}`
+        names.append(part.split(" as ", 1)[0].strip())
+    return [n for n in names if re.fullmatch(r"[A-Za-z_$][\w$]*", n)]
+
+
 def _collect_js_imports_and_strings(table: SymbolTable, file: str, text: str):
     for match in re.finditer(
         r"""import\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]""", text
@@ -1798,6 +1945,21 @@ def _collect_js_imports_and_strings(table: SymbolTable, file: str, text: str):
                           text.count("\n", 0, match.start()) + 1,
                           names=_js_import_binding_names(match.group(0)),
                           source_names=_js_import_source_names(match.group(0)))
+    # Re-exports: `export {x} from 'm'`, `export * from 'm'`,
+    # `export * as ns from 'm'`, and the type-only forms
+    # `export type {x} from 'm'` / `export type * from 'm'` are real
+    # module dependencies — without recording them the import graph
+    # never sees the barrel file's sources (round-3 audit).
+    for match in re.finditer(
+        r"""export\s+(?:type\s+)?(?:\*|\{[^}]*\})"""
+        r"""(?:\s+as\s+[A-Za-z_$][\w$]*)?\s+from\s+['"]([^'"]+)['"]""",
+        text,
+    ):
+        _record_js_import(
+            table, file, match.group(1),
+            text.count("\n", 0, match.start()) + 1,
+            source_names=_js_reexport_source_names(match.group(0)),
+            is_reexport=True)
     for match in re.finditer(r"""require\(\s*['"]([^'"]+)['"]\s*\)""", text):
         _record_js_import(table, file, match.group(1),
                           text.count("\n", 0, match.start()) + 1)
@@ -1809,12 +1971,14 @@ def _collect_js_imports_and_strings(table: SymbolTable, file: str, text: str):
 
 def _record_js_import(table: SymbolTable, file: str, module: str, line: int,
                       names: list[str] | None = None,
-                      source_names: list[str] | None = None):
+                      source_names: list[str] | None = None,
+                      is_reexport: bool = False):
     is_local = module.startswith(".") or module.startswith("/")
     table.imports.setdefault(file, []).append(
         Import(module=module, file=file, line=line, is_local=is_local,
                names=list(names or []),
-               source_names=list(source_names or []))
+               source_names=list(source_names or []),
+               is_reexport=is_reexport)
     )
     if not is_local:
         if module.startswith("@"):
@@ -1823,6 +1987,458 @@ def _record_js_import(table: SymbolTable, file: str, module: str, line: int,
         else:
             top = module.split("/")[0]
         table.package_imports.setdefault(top, []).append((file, line))
+
+
+# ---------------------------------------------------------------------------
+# JS/TS scope + guarded-parameter analysis (round-3 audit, koa)
+# ---------------------------------------------------------------------------
+#
+# Two name-resolution facts the Tree-sitter walk used to miss:
+#
+# - A call to a name bound in an enclosing function — above all a
+#   PARAMETER that shadows a same-named function elsewhere
+#   (``function temporaryDirectory(run) { return run(directory); }``)
+#   — resolves to that local binding, not to the other file's
+#   function. Python collection already records this
+#   (CallSite.locally_bound); JS collection now does too, with a
+#   scope stack (module scope excludes import bindings: a call to an
+#   imported function must still be arity-checked against its
+#   definition).
+#
+# - A trailing parameter whose every use is guarded — tested for
+#   truthiness, dereferenced only in the branch where it is defined,
+#   optional-chained, coalesced, or passed through to a same-file
+#   function at a position that is itself optional — is optional by
+#   design, however the signature is written. Omitting it is not an
+#   arity error (koa's render(run, report, artifact), where artifact
+#   is only ever used as ``artifact ? ... : undefined`` in the
+#   helper it is passed to). Its effective min_args drops, exactly
+#   as JSDoc optionality already drops it. A trailing parameter
+#   dereferenced unguarded stays required: the true shape still
+#   fires R2.
+
+_JS_FUNCTION_NODE_TYPES = {
+    "function_declaration", "generator_function_declaration",
+    "function_signature", "arrow_function", "function_expression",
+    "function", "generator_function", "method_definition",
+}
+
+
+def _js_text(node, text_bytes: bytes) -> str:
+    return text_bytes[node.start_byte:node.end_byte].decode(
+        "utf-8", errors="replace")
+
+
+def _js_param_positions(func_node, text_bytes: bytes) -> list[dict]:
+    """One entry per positional parameter of a JS/TS function node:
+    ``{name, required, rest, default_node}``. ``name`` is None for a
+    destructured parameter (several bindings, one position);
+    ``required`` is False for optional (``b?: T``), defaulted and
+    rest parameters."""
+    params_node = func_node.child_by_field_name("parameters")
+    if params_node is None:
+        # Bare single parameter: ``x => ...`` (the identifier is a
+        # direct child, or the parameters field itself).
+        for child in func_node.children:
+            if child.type == "identifier":
+                return [{"name": _js_text(child, text_bytes),
+                         "required": True, "rest": False,
+                         "default_node": None}]
+        return []
+    if params_node.type == "identifier":
+        return [{"name": _js_text(params_node, text_bytes),
+                 "required": True, "rest": False, "default_node": None}]
+    positions: list[dict] = []
+    for child in params_node.children:
+        if not child.is_named:
+            continue
+        entry = {"name": None, "required": True, "rest": False,
+                 "default_node": None}
+        if child.type == "identifier":
+            entry["name"] = _js_text(child, text_bytes)
+        elif child.type in ("object_pattern", "array_pattern"):
+            pass  # destructured: one position, no single name
+        elif child.type == "required_parameter":
+            pat = child.child_by_field_name("pattern")
+            if pat is not None and pat.type == "identifier":
+                entry["name"] = _js_text(pat, text_bytes)
+            elif pat is not None and pat.type == "rest_pattern":
+                entry["required"] = False
+                entry["rest"] = True
+                entry["name"] = _ts_param_name(child, text_bytes)
+            value = child.child_by_field_name("value")
+            if value is not None:  # TS parameter with a default
+                entry["required"] = False
+                entry["default_node"] = value
+        elif child.type == "optional_parameter":
+            entry["required"] = False
+            pat = child.child_by_field_name("pattern")
+            if pat is not None and pat.type == "identifier":
+                entry["name"] = _js_text(pat, text_bytes)
+            entry["default_node"] = child.child_by_field_name("value")
+        elif child.type == "assignment_pattern":
+            entry["required"] = False
+            left = child.child_by_field_name("left")
+            if left is not None and left.type == "identifier":
+                entry["name"] = _js_text(left, text_bytes)
+            entry["default_node"] = child.child_by_field_name("right")
+        elif child.type == "rest_pattern":
+            entry["required"] = False
+            entry["rest"] = True
+            entry["name"] = _ts_param_name(child, text_bytes)
+        positions.append(entry)
+    return positions
+
+
+def _js_scope_bindings(root, text_bytes: bytes) -> set[str]:
+    """Names declared in *root*'s own scope (module or function body).
+
+    Variable declarations (incl. destructuring), function and class
+    declaration names, catch parameters and for-in lexical bindings,
+    without entering nested functions (their bindings are theirs).
+    Import bindings are NOT collected (ES imports, and require-rooted
+    declarators ``const {f} = require('./m')`` alike): a call to an
+    imported name must remain checkable against its definition.
+    Hoisting is approximated as whole-scope, which is exact for
+    ``var``/function declarations and only ever suppresses an R2
+    against a same-named function in another file for let/const.
+    """
+    names: set[str] = set()
+
+    def is_require_rooted(value) -> bool:
+        """``require('m')`` or ``require('m').prop``: an import-like
+        binding, not a local shadow — a call to it must stay
+        arity-checkable against the defining file, exactly like an
+        ES import binding."""
+        if value is None:
+            return False
+        if value.type == "member_expression":
+            return is_require_rooted(
+                value.child_by_field_name("object"))
+        if value.type != "call_expression":
+            return False
+        func = value.child_by_field_name("function")
+        return func is not None and func.type == "identifier" \
+            and _js_text(func, text_bytes) == "require"
+
+    def visit(node):
+        ntype = node.type
+        if node is not root and ntype in _JS_FUNCTION_NODE_TYPES:
+            if ntype in ("function_declaration",
+                         "generator_function_declaration",
+                         "function_signature"):
+                name_node = node.child_by_field_name("name")
+                if name_node is not None:
+                    names.add(_js_text(name_node, text_bytes))
+            return  # nested scope: do not enter
+        if ntype == "variable_declarator":
+            name_node = node.child_by_field_name("name")
+            if name_node is not None and not is_require_rooted(
+                    node.child_by_field_name("value")):
+                if name_node.type == "identifier":
+                    names.add(_js_text(name_node, text_bytes))
+                elif name_node.type in ("object_pattern", "array_pattern"):
+                    names.update(_ts_pattern_bindings(name_node, text_bytes))
+        elif ntype in ("class_declaration", "abstract_class_declaration"):
+            name_node = node.child_by_field_name("name")
+            if name_node is not None:
+                names.add(_js_text(name_node, text_bytes))
+            return  # methods are nested scopes
+        elif ntype == "catch_clause":
+            param = node.child_by_field_name("parameter")
+            if param is not None:
+                if param.type == "identifier":
+                    names.add(_js_text(param, text_bytes))
+                elif param.type in ("object_pattern", "array_pattern"):
+                    names.update(_ts_pattern_bindings(param, text_bytes))
+        elif ntype == "for_in_statement":
+            if any(c.type in ("const", "let", "var") for c in node.children):
+                left = node.child_by_field_name("left")
+                if left is not None:
+                    if left.type == "identifier":
+                        names.add(_js_text(left, text_bytes))
+                    elif left.type in ("object_pattern", "array_pattern"):
+                        names.update(_ts_pattern_bindings(left, text_bytes))
+        for child in node.children:
+            visit(child)
+
+    visit(root)
+    return names
+
+
+def _js_guard_polarity(node, name: str, text_bytes: bytes):
+    """What *node* being true says about parameter *name*.
+
+    True: name is defined/truthy in the true branch. False: name is
+    undefined/falsy there (so the false branch has it defined).
+    None: the condition says nothing usable about name.
+    """
+    ntype = node.type
+    if ntype == "identifier":
+        return True if _js_text(node, text_bytes) == name else None
+    if ntype == "parenthesized_expression":
+        named = [c for c in node.children if c.is_named]
+        return _js_guard_polarity(named[0], name, text_bytes) \
+            if len(named) == 1 else None
+    if ntype == "unary_expression":
+        op = node.children[0].type if node.children else ""
+        arg = node.child_by_field_name("argument")
+        if op == "!" and arg is not None:
+            inner = _js_guard_polarity(arg, name, text_bytes)
+            return None if inner is None else not inner
+        return None
+    if ntype == "member_expression":
+        obj = node.child_by_field_name("object")
+        if obj is not None and obj.type == "identifier" \
+                and _js_text(obj, text_bytes) == name \
+                and not any(c.type == "optional_chain"
+                            for c in node.children):
+            return True  # p.id being truthy implies p is defined
+        return None
+    if ntype == "binary_expression":
+        op_node = node.child_by_field_name("operator")
+        op = _js_text(op_node, text_bytes) if op_node is not None else ""
+        left = node.child_by_field_name("left")
+        right = node.child_by_field_name("right")
+        if left is None or right is None:
+            return None
+        if op in ("&&", "||"):
+            lp = _js_guard_polarity(left, name, text_bytes)
+            rp = _js_guard_polarity(right, name, text_bytes)
+            if op == "&&":
+                # True branch: both sides true.
+                if lp is not None:
+                    return lp
+                return rp
+            # True branch: at least one side true — only a polarity
+            # both sides agree on is known.
+            return lp if lp is not None and lp == rp else None
+        if op in ("===", "!==", "==", "!="):
+            for side, other in ((left, right), (right, left)):
+                is_name = side.type == "identifier" \
+                    and _js_text(side, text_bytes) == name
+                is_typeof_name = side.type == "unary_expression" \
+                    and side.children and side.children[0].type == "typeof" \
+                    and (arg := side.child_by_field_name("argument")) \
+                    is not None and arg.type == "identifier" \
+                    and _js_text(arg, text_bytes) == name
+                other_text = _js_text(other, text_bytes).strip("\"'")
+                if is_name and other_text in ("undefined", "null"):
+                    return op in ("!==", "!=")
+                if is_typeof_name and other_text == "undefined":
+                    return op in ("!==", "!=")
+        return None
+    return None
+
+
+def _js_param_uses_guarded(body, name: str, text_bytes: bytes,
+                           pass_through_ok) -> bool:
+    """True when every use of parameter *name* in *body* is guarded.
+
+    Guarded: a truthiness/typeof/undefined test itself, a use in the
+    branch where the test proves the parameter defined, an optional
+    chain (``p?.id`` / ``p?.()``), the left of ``??``, a use after an
+    early-return guard, or a pass-through argument to a same-file
+    function at an already-optional position (*pass_through_ok*
+    decides). Anything else — a bare dereference, return, arithmetic,
+    storing it — is an unguarded use and the parameter stays
+    required. No uses at all is guarded (omitting it cannot break
+    anything). Uses inside a nested function that rebinds the name
+    are that function's, not this parameter's; a closure capturing
+    the parameter is judged unguarded (it may run any time).
+    """
+
+    def is_name(node) -> bool:
+        return node.type == "identifier" \
+            and _js_text(node, text_bytes) == name
+
+    def cond_ok(node) -> bool:
+        """Uses inside a condition position: testing the parameter
+        itself is safe; anything more is judged normally."""
+        ntype = node.type
+        if is_name(node):
+            return True
+        if ntype == "parenthesized_expression":
+            named = [c for c in node.children if c.is_named]
+            return len(named) == 1 and cond_ok(named[0])
+        if ntype == "unary_expression":
+            op = node.children[0].type if node.children else ""
+            arg = node.child_by_field_name("argument")
+            if arg is None:
+                return True
+            if op == "typeof":
+                return is_name(arg) or walk(arg, False)
+            if op == "!":
+                return cond_ok(arg)
+            return walk(node, False)
+        if ntype == "binary_expression":
+            op_node = node.child_by_field_name("operator")
+            op = _js_text(op_node, text_bytes) if op_node is not None else ""
+            left = node.child_by_field_name("left")
+            right = node.child_by_field_name("right")
+            if left is None or right is None:
+                return walk(node, False)
+            if op == "&&":
+                return cond_ok(left) and walk(
+                    right, _js_guard_polarity(left, name, text_bytes) is True)
+            if op == "||":
+                return cond_ok(left) and cond_ok(right)
+            if op in ("===", "!==", "==", "!=") and (
+                    is_name(left) or is_name(right)):
+                other = right if is_name(left) else left
+                if _js_text(other, text_bytes).strip("\"'") in (
+                        "undefined", "null"):
+                    return True
+        return walk(node, False)
+
+    def exits(node) -> bool:
+        """Statement definitely leaves the function (return/throw)."""
+        if node.type in ("return_statement", "throw_statement"):
+            return True
+        if node.type == "statement_block":
+            named = [c for c in node.children if c.is_named]
+            return bool(named) and exits(named[-1])
+        return False
+
+    def walk(node, guarded: bool) -> bool:
+        ntype = node.type
+        if is_name(node):
+            return guarded
+        if ntype in _JS_FUNCTION_NODE_TYPES:
+            # Nested function: shadowed name -> its uses are not this
+            # parameter's; a capturing closure is judged unguarded.
+            nested_params = {
+                p["name"] for p in _js_param_positions(node, text_bytes)
+            }
+            if name in nested_params:
+                return True
+            skip = {getattr(node.child_by_field_name("parameters"), "id", None),
+                    getattr(node.child_by_field_name("name"), "id", None)}
+            return all(walk(c, False) for c in node.children
+                       if c.is_named and c.id not in skip)
+        if ntype == "statement_block":
+            current = guarded
+            for child in node.children:
+                if not child.is_named:
+                    continue
+                if not walk(child, current):
+                    return False
+                if child.type == "if_statement" and not current:
+                    cond = child.child_by_field_name("condition")
+                    consequence = child.child_by_field_name("consequence")
+                    alternative = child.child_by_field_name("alternative")
+                    if cond is None:
+                        continue
+                    polarity = _js_guard_polarity(cond, name, text_bytes)
+                    # if (!p) return ...;  -> p is defined below.
+                    # if (p) {...} else return ...; -> same.
+                    if polarity is False and consequence is not None \
+                            and exits(consequence) and alternative is None:
+                        current = True
+                    elif polarity is True and alternative is not None \
+                            and exits(alternative):
+                        current = True
+            return True
+        if ntype == "ternary_expression":
+            cond = node.child_by_field_name("condition")
+            consequence = node.child_by_field_name("consequence")
+            alternative = node.child_by_field_name("alternative")
+            if cond is None or not cond_ok(cond):
+                return False
+            polarity = _js_guard_polarity(cond, name, text_bytes)
+            if consequence is not None and not walk(
+                    consequence, guarded or polarity is True):
+                return False
+            if alternative is not None and not walk(
+                    alternative, guarded or polarity is False):
+                return False
+            return True
+        if ntype == "if_statement":
+            cond = node.child_by_field_name("condition")
+            consequence = node.child_by_field_name("consequence")
+            alternative = node.child_by_field_name("alternative")
+            if cond is None or not cond_ok(cond):
+                return False
+            polarity = _js_guard_polarity(cond, name, text_bytes)
+            if consequence is not None and not walk(
+                    consequence, guarded or polarity is True):
+                return False
+            if alternative is not None and not walk(
+                    alternative, guarded or polarity is False):
+                return False
+            return True
+        if ntype == "binary_expression":
+            op_node = node.child_by_field_name("operator")
+            op = _js_text(op_node, text_bytes) if op_node is not None else ""
+            left = node.child_by_field_name("left")
+            right = node.child_by_field_name("right")
+            if left is None or right is None:
+                return all(walk(c, guarded) for c in node.children
+                           if c.is_named)
+            if op == "&&":
+                return cond_ok(left) and walk(
+                    right, guarded
+                    or _js_guard_polarity(left, name, text_bytes) is True)
+            if op == "||":
+                return cond_ok(left) and walk(right, guarded)
+            if op == "??":
+                # p ?? fallback: the left use is the test itself.
+                left_ok = is_name(left) or walk(left, guarded)
+                return left_ok and walk(right, guarded)
+            if op in ("===", "!==", "==", "!=") and (
+                    is_name(left) or is_name(right)):
+                other = right if is_name(left) else left
+                if _js_text(other, text_bytes).strip("\"'") in (
+                        "undefined", "null"):
+                    return True
+            return walk(left, guarded) and walk(right, guarded)
+        if ntype == "unary_expression":
+            op = node.children[0].type if node.children else ""
+            arg = node.child_by_field_name("argument")
+            if arg is None:
+                return True
+            if op == "typeof":
+                return is_name(arg) or walk(arg, guarded)
+            if op == "!":
+                return cond_ok(arg)
+            return walk(arg, guarded)
+        if ntype == "member_expression":
+            obj = node.child_by_field_name("object")
+            if obj is not None and is_name(obj) and any(
+                    c.type == "optional_chain" for c in node.children):
+                return True  # p?.id
+            return all(walk(c, guarded) for c in node.children if c.is_named)
+        if ntype == "call_expression":
+            func = node.child_by_field_name("function")
+            args_node = node.child_by_field_name("arguments")
+            optional = any(c.type == "optional_chain"
+                           for c in node.children)
+            if func is not None and is_name(func):
+                if not (guarded or optional):
+                    return False  # calling the parameter unguarded
+            elif func is not None and not walk(func, guarded):
+                return False
+            if args_node is not None:
+                callee = _js_text(func, text_bytes) \
+                    if func is not None and func.type == "identifier" \
+                    else None
+                position = 0
+                for arg in args_node.children:
+                    if not arg.is_named:
+                        continue
+                    if is_name(arg) and callee is not None \
+                            and pass_through_ok(callee, position):
+                        position += 1
+                        continue  # passed to an optional position
+                    if not walk(arg, guarded):
+                        return False
+                    position += 1
+            return True
+        if ntype == "shorthand_property_identifier":
+            return guarded or _js_text(node, text_bytes) != name
+        return all(walk(c, guarded) for c in node.children if c.is_named)
+
+    return walk(body, False)
 
 
 def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str,
@@ -1871,10 +2487,42 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str,
         return _apply_jsdoc_optionality(
             min_args, params, _jsdoc_optional_params(prefix, len(prefix)))
 
+    # (funcdef, function node) pairs for the guarded-trailing-
+    # parameter pass after the walk (see _js_param_uses_guarded).
+    js_func_nodes: list[tuple[FunctionDef, object]] = []
+
     def walk(node, current_func: FunctionDef | None = None,
-             parent=None):
+             parent=None, scopes: tuple = ()):
         ntype = node.type
         parent_type = parent.type if parent is not None else None
+        if ntype in _JS_FUNCTION_NODE_TYPES:
+            # Push this function's scope (parameters + declarations
+            # in its body) so a call to a locally bound name — a
+            # parameter shadowing a same-named function elsewhere —
+            # is recorded locally_bound, as Python collection does.
+            body = node.child_by_field_name("body")
+            own_scope = {
+                p["name"] for p in _js_param_positions(node, text_bytes)
+                if p["name"]
+            }
+            # Destructured parameters bind their pattern names too.
+            own_scope.update(_ts_params(node, text_bytes)[0])
+            if body is not None:
+                own_scope.update(_js_scope_bindings(body, text_bytes))
+            name_node = node.child_by_field_name("name")
+            if name_node is not None and name_node.type == "identifier":
+                own_scope.add(node_text(name_node))  # recursion
+            scopes = scopes + (frozenset(own_scope),)
+        elif ntype == "catch_clause":
+            param = node.child_by_field_name("parameter")
+            catch_names: set[str] = set()
+            if param is not None:
+                if param.type == "identifier":
+                    catch_names.add(node_text(param))
+                elif param.type in ("object_pattern", "array_pattern"):
+                    catch_names.update(
+                        _ts_pattern_bindings(param, text_bytes))
+            scopes = scopes + (frozenset(catch_names),)
         if ntype in ("function_declaration",
                      "generator_function_declaration",
                      "function_signature"):
@@ -1908,6 +2556,7 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str,
                     is_overload=not has_body,
                 )
                 table.functions.setdefault(name, []).append(funcdef)
+                js_func_nodes.append((funcdef, node))
                 defined.add(name)
                 defined.update(params)
                 current_func = funcdef
@@ -1932,6 +2581,7 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str,
                         is_nested=current_func is not None,
                     )
                     table.functions.setdefault(name, []).append(funcdef)
+                    js_func_nodes.append((funcdef, value_node))
                     defined.update(params)
                     current_func = funcdef
             elif name_node is not None and name_node.type in (
@@ -2012,6 +2662,14 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str,
                             line=node.start_point[0] + 1,
                             col=node.start_point[1], arg_count=arg_count,
                             is_attribute=False,
+                            # Bound in an enclosing scope (parameter /
+                            # local declaration / module declaration):
+                            # the call resolves there, not to a
+                            # same-named function in another file.
+                            # Import bindings are not in any scope
+                            # set, so imported calls stay checkable.
+                            locally_bound=any(
+                                name in scope for scope in scopes),
                         ))
                         if current_func is not None:
                             current_func.calls.append(name)
@@ -2109,6 +2767,33 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str,
                                 and name_node.type == "identifier":
                             _note_exported(
                                 table, file, node_text(name_node))
+            # Re-export from another module: ``export {x} from './m'``,
+            # ``export type {x} from './m'``, ``export * from './m'``,
+            # ``export * as ns from './m'`` (and the TS>=5
+            # ``export type * from './m'``, which reaches here as a
+            # plain star re-export — see parser.py). Record the
+            # source module as a dependency so re-exports resolve in
+            # the import graph; it binds no local name
+            # (Import.is_reexport), so R3 shadowing logic skips it.
+            src = node.child_by_field_name("source")
+            if src is not None:
+                source_names: list[str] = []
+                for child in node.children:
+                    if child.type == "export_clause":
+                        for spec in child.children:
+                            if spec.type != "export_specifier":
+                                continue
+                            name_node = spec.child_by_field_name("name")
+                            if name_node is not None:
+                                source_names.append(node_text(name_node))
+                    elif child.type == "namespace_export":
+                        for sub in child.children:
+                            if sub.type == "identifier":
+                                _note_exported(table, file, node_text(sub))
+                _record_js_import(
+                    table, file, node_text(src).strip("\"'"),
+                    node.start_point[0] + 1,
+                    source_names=source_names, is_reexport=True)
         elif ntype in ("string", "template_string"):
             # Template literals too: ``fetch(`https://host/v1/${id}`)``
             # consumes the same old API as the quoted form.
@@ -2117,10 +2802,84 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str,
                 raw, file, node.start_point[0] + 1, table
             )
         for child in node.children:
-            walk(child, current_func, node)
+            walk(child, current_func, node, scopes)
 
     t0 = time.monotonic()
-    walk(tree.root_node)
+    # Module scope: top-level declarations (not import bindings —
+    # see _js_scope_bindings), so a call to a module-local name is
+    # locally_bound while a call to an imported function is not.
+    module_scope = frozenset(
+        _js_scope_bindings(tree.root_node, text_bytes))
+    walk(tree.root_node, scopes=(module_scope,))
+
+    # Guarded trailing parameters are optional by design (see
+    # _js_param_uses_guarded): lower each definition's min_args to
+    # the first position from which every parameter is optional —
+    # by signature, by JSDoc (already in min_args), or by guarded
+    # use. Pass-through uses (render passing artifact to a helper
+    # that guards it) depend on the helper's effective min_args, so
+    # iterate to a fixpoint; min_args only ever decreases.
+    if js_func_nodes:
+        by_name: dict[str, list[FunctionDef]] = {}
+        for funcdef, _node in js_func_nodes:
+            by_name.setdefault(funcdef.name, []).append(funcdef)
+        effective = {id(fd): fd.min_args for fd, _n in js_func_nodes}
+
+        def pass_through_ok(callee: str, position: int,
+                            local_names: set[str]) -> bool:
+            if callee in local_names:
+                return False  # shadowed: not the file-level function
+            candidates = by_name.get(callee, [])
+            return bool(candidates) and all(
+                position >= effective[id(fd)] for fd in candidates)
+
+        changed = True
+        while changed:
+            changed = False
+            for funcdef, func_node in js_func_nodes:
+                body = func_node.child_by_field_name("body")
+                if body is None:
+                    continue  # overload signature: no uses to judge
+                positions = _js_param_positions(func_node, text_bytes)
+                local_names = {
+                    p["name"] for p in positions if p["name"]
+                } | _js_scope_bindings(body, text_bytes)
+                first_optional = len(positions)
+                while first_optional > 0:
+                    entry = positions[first_optional - 1]
+                    if entry["rest"]:
+                        first_optional -= 1
+                        continue
+                    if not entry["required"]:
+                        first_optional -= 1
+                        continue
+                    pname = entry["name"]
+                    if pname is None:
+                        break  # destructured: cannot judge by name
+                    # A use in a later parameter's default is
+                    # unguarded (defaults run before the body).
+                    default_uses = any(
+                        other["default_node"] is not None
+                        and not _js_param_uses_guarded(
+                            other["default_node"], pname, text_bytes,
+                            lambda c, pos: False)
+                        for other in positions
+                    )
+                    if default_uses:
+                        break
+                    if _js_param_uses_guarded(
+                            body, pname, text_bytes,
+                            lambda c, pos, ln=local_names:
+                                pass_through_ok(c, pos, ln)):
+                        first_optional -= 1
+                        continue
+                    break
+                new_min = min(funcdef.min_args, first_optional)
+                if new_min < effective[id(funcdef)]:
+                    effective[id(funcdef)] = new_min
+                    changed = True
+        for funcdef, _node in js_func_nodes:
+            funcdef.min_args = effective[id(funcdef)]
     if profiler is not None:
         profiler.add("ast_processing", (time.monotonic() - t0) * 1000.0,
                      files=1)

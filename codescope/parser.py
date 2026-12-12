@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ast
 import io
+import re
 import tokenize
 from pathlib import Path
 
@@ -151,6 +152,26 @@ def _first_error_line(node, depth: int = 0):
     return None
 
 
+# ``export type * from '...'`` / ``export type * as ns from '...'``
+# (TypeScript >= 5.0 type-only star re-exports) are valid TS, but the
+# bundled tree-sitter-typescript grammar (0.23.x) rejects them, which
+# produced a false Critical SYNTAX on real code (got's source/index.ts,
+# round-3 audit). The sibling forms ``export type {X} from`` and
+# ``export * as ns from`` already parse. For TS/TSX files the ``type``
+# keyword of a star re-export is blanked to spaces before parsing —
+# same length, so every byte offset and line number in the tree still
+# points at the original text, and the statement parses as the plain
+# star re-export it is. Only the star form is rewritten (a string or
+# comment containing the same words is blanked too, which changes
+# nothing the later stages read: lengths and line breaks are kept).
+_TS_TYPE_STAR_EXPORT_RE = re.compile(r"\b(export\s+)type(\s+\*)")
+
+
+def _blank_ts_type_star_exports(text: str) -> str:
+    return _TS_TYPE_STAR_EXPORT_RE.sub(
+        lambda m: m.group(1) + " " * 4 + m.group(2), text)
+
+
 def parse_js(path: str | Path, text: str):
     """Parse JavaScript / TypeScript *text* with Tree-sitter.
 
@@ -170,6 +191,10 @@ def parse_js(path: str | Path, text: str):
     lang = _load_js_language(kind)
     if lang is None:
         return None, _JS_LOAD_ERROR or f"no tree-sitter grammar for {suffix}"
+    if kind in ("ts", "tsx"):
+        # Valid TS the bundled grammar cannot read yet (see
+        # _TS_TYPE_STAR_EXPORT_RE); blanked length-preservingly.
+        text = _blank_ts_type_star_exports(text)
     try:
         parser = Parser(lang)
         tree = parser.parse(text.encode("utf-8", errors="replace"))

@@ -25,7 +25,10 @@ Severity context: every own-rule finding above Low in test /
 fixture / example / docs context is capped at Low and labelled,
 exactly as external-tool findings are in the normalizer (the
 context definition is shared: normalizer.path_context).
-Production code keeps full severity; SYNTAX stays Critical.
+Production code keeps full severity. SYNTAX is capped like every
+other rule (round-3 audit: a placeholder static-file fixture under
+test/ is not a Critical production breakage); a production file
+that does not parse stays Critical.
 """
 from __future__ import annotations
 
@@ -39,7 +42,7 @@ from typing import TYPE_CHECKING
 
 from .config import BANNED_FUNCTIONS, DEPRECATED_PACKAGES
 from .models import Finding, dedup_findings
-from .normalizer import path_context
+from .normalizer import is_fixture_data_path, path_context, syntax_message
 from .parser import parse_js, parse_python
 from .symbol_table import (
     JS_GLOBALS as _JS_GLOBALS,
@@ -64,6 +67,11 @@ __all__ = ["run_all"]
 _PYTHON_BUILTINS = set(dir(builtins)) | {
     # Names that are not builtins but are near-always available / idiomatic.
     "self", "cls", "print",
+    # Type-checker builtins: mypy / pyright provide reveal_type (and
+    # mypy's reveal_locals) in files written for the type checker;
+    # calling one is not an undefined function (attrs'
+    # dataclass_transform_example.py, round-3 audit).
+    "reveal_type", "reveal_locals",
 }
 
 # Top-level modules of the Python standard library live with the
@@ -111,11 +119,12 @@ def _finding(rule_id: str, category: str, severity: str, file: str,
     Production paths keep full severity. The label is added only
     when the severity is actually lowered — a finding that is
     already Low (R5) is not labelled as capped, which would be
-    false information. SYNTAX is exempt: a file that does not
-    parse is Critical wherever it sits, matching the external
-    tools' parse-error treatment.
+    false information. SYNTAX gets the same cap (round-3 audit):
+    an intentional placeholder fixture under test/ (rack's
+    ``### TestFile ###`` static assets) is not a Critical breakage,
+    while a production file that does not parse keeps Critical.
     """
-    if rule_id != "SYNTAX" and _SEVERITY_RANK.get(severity, 1) > 0:
+    if _SEVERITY_RANK.get(severity, 1) > 0:
         context = path_context(file)
         if context is not None:
             severity = "Low"
@@ -125,6 +134,28 @@ def _finding(rule_id: str, category: str, severity: str, file: str,
         severity=severity, file=file, line=line, col=col,
         message=message, fix=fix,
     )
+
+
+def _pattern_capture_names(pattern) -> set[str]:
+    """Names a ``match`` case pattern binds (capture patterns).
+
+    ``case C(a):`` binds ``a`` (a positional MatchAs), ``case
+    C(a=a, b=b):`` binds ``a`` and ``b`` (keyword MatchAs), ``case
+    [first, *rest]:`` binds ``rest`` (MatchStar) and ``case {**extra}:``
+    binds ``extra`` (MatchMapping's rest). A dotted value pattern
+    (``case Color.RED:``) and a class pattern's class name bind
+    nothing. Without this, every capture read as undefined (false
+    B1, attrs' test_pattern_matching.py — round-3 audit).
+    """
+    names: set[str] = set()
+    for node in ast.walk(pattern):
+        if isinstance(node, ast.MatchAs) and node.name:
+            names.add(node.name)
+        elif isinstance(node, ast.MatchStar) and node.name:
+            names.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            names.add(node.rest)
+    return names
 
 
 def _bound_names_in_block(stmts: list[ast.stmt]) -> set[str]:
@@ -180,6 +211,11 @@ def _bound_names_in_block(stmts: list[ast.stmt]) -> set[str]:
         elif isinstance(node, ast.ExceptHandler):
             if node.name:
                 names.add(node.name)
+        elif isinstance(node, ast.match_case):
+            # Capture-pattern bindings live in the enclosing scope
+            # (like for/with targets): code after the match may read
+            # them when the case matched.
+            names.update(_pattern_capture_names(node.pattern))
         stack.extend(ast.iter_child_nodes(node))
     return names
 
@@ -234,14 +270,22 @@ def _is_js(rel: str) -> bool:
 
 
 def rule_syntax(root: Path, files: list[str], context=None) -> list[Finding]:
-    """SYNTAX: one Critical finding per file that fails to parse.
+    """SYNTAX: one finding per file that fails to parse.
 
-    With *context* (the shared scan context, Phase 5) the stored
-    parse error is used — the file is NOT re-read or re-parsed.
+    Critical in production code; capped at Low (labelled) in test /
+    example / docs context like every own rule. Test-fixture DATA
+    (placeholder static assets, intentionally invalid resources —
+    normalizer.is_fixture_data_path) is not reported at all: the
+    invalid content is the fixture (round 3 phase 2b). Actual
+    test source that does not parse stays Low. With *context*
+    (the shared scan context, Phase 5) the stored parse error is
+    used — the file is NOT re-read or re-parsed.
     """
     findings: list[Finding] = []
     for rel in files:
         if not (_is_python(rel) or _is_js(rel)):
+            continue
+        if is_fixture_data_path(rel):
             continue
         if context is not None:
             error = context.error(rel)
@@ -260,7 +304,9 @@ def rule_syntax(root: Path, files: list[str], context=None) -> list[Finding]:
         line = int(match.group(1)) if match else 0
         findings.append(_finding(
             "SYNTAX", "error", "Critical", rel, line,
-            f"Syntax error in {rel}: {error}",
+            # Canonical identity shared with Biome parse / Ruff
+            # E999 so one unparseable file dedups to one finding.
+            syntax_message(rel, line, error),
             fix="Fix the syntax error so the file parses.",
         ))
     return findings
@@ -519,36 +565,42 @@ def rule_r3_duplicate_definition(table: SymbolTable,
     definitions are top-level (not methods, not nested functions),
     not dunder names, not ``@overload`` signatures, not in test files
     (pytest collects same-named tests per file, so they never hide
-    each other), and at least two of the defining files are connected
-    by an import in a way that can actually bring the two definitions
-    into one namespace:
-    - a direct, top-level (unguarded) local import runs from one
-      defining file to the other AND the definition in the imported-
-      from file is importable into the importer's namespace — for
-      JS/TS that means exported from its module, for Python that
-      means public (not underscore-private) or listed in ``__all__``
-      or actually imported by name somewhere; a module-private
-      definition (a non-exported JS helper, a Python ``_helper``
-      nobody imports) can never enter the other file's namespace,
-      so nothing is hidden (axios's module-local ``encode``, flask's
-      ``_make_timedelta`` in sansio/app.py vs app.py — false R3 in
-      the 2026-12-12 medium/low audit); and neither definition is
-      decorated — a decorated definition (route handler, task,
-      command) is consumed by its decorator's registry and reached
-      qualified (``tasks.add.delay(...)``), so a same-named
-      definition in a connected module does not hide it (flask's
-      celery example views vs tasks), or
+    each other), and an actual import brings the two definitions
+    into one namespace under the same binding:
+    - a direct, top-level (unguarded) local import from one defining
+      file to the other BINDS THE NAME ITSELF in the importer's
+      namespace: a Python star import (``from x import *`` brings in
+      every public name of x, including this one, where the local
+      definition then hides it or is hidden by it depending on
+      order), or a JS/TS named/default import whose binding is the
+      name (``import {formatDate}`` next to a local ``function
+      formatDate`` is a duplicate declaration). Merely importing
+      something else from the other file is NOT a collision, however
+      importable the same-named definition is: intentional same-name
+      public APIs in sibling modules (attr.converters.optional vs
+      attr.validators.optional, where validators imports only
+      default_if_none from converters; starlette's two send_result
+      benchmark helpers, where neither imports the other) hide
+      nothing — the old "could be imported into this namespace"
+      hypothetical was false R3 in the round-3 audit. Neither
+      definition may be decorated — a decorated definition (route
+      handler, task, command) is consumed by its decorator's
+      registry and reached qualified (``tasks.add.delay(...)``), or
     - some third file imports the name from both files (so it gets
       one and silently loses the other — real hiding whatever the
       definitions look like).
 
-    A pair is NOT a collision when one file imports the name from the
-    other and defines it itself — that is a deliberate wrapper or
-    re-export (click's ``termui.getchar`` lazily imports
-    ``_termui_impl.getchar``; ``_compat`` imports
+    A pair is NOT a collision when a Python file imports the name
+    from the other by name and defines it itself — that is a
+    deliberate wrapper or re-export (click's ``termui.getchar``
+    lazily imports ``_termui_impl.getchar``; ``_compat`` imports
     ``_get_windows_console_stream`` on Windows and defines a fallback
     elsewhere). The wrapper import may be lazy or guarded; the hiding
-    import must be top-level and unguarded.
+    import must be top-level and unguarded. A star import is never
+    a wrapper: it binds the name without naming it, which is
+    exactly how one definition silently hides the other. A JS/TS
+    re-export (``export {x} from ...``) binds no local name at all,
+    so it is never a hiding import either.
 
     Speed (Phase 3): the old code compared every pair of defining
     files (C(k,2) per repeated name — 4.5M pairs for ``main`` in
@@ -569,8 +621,38 @@ def rule_r3_duplicate_definition(table: SymbolTable,
     edges = _direct_import_edges(table, files, resolver=resolver)
     name_targets = _name_import_targets(table, files, unguarded_only=True,
                                         resolver=resolver)
+    # Wrapper map: named imports only. A star import binds the name
+    # without naming it — that is the hiding shape, never a wrapper
+    # excuse — so star expansion is off here (it stays on for the
+    # shared-importer map above: importing * from two files that
+    # both define the name really does hide one).
     wrapper_targets = _name_import_targets(table, files, unguarded_only=False,
-                                           resolver=resolver)
+                                           resolver=resolver,
+                                           expand_star=False)
+    # What each direct import actually binds in the importer's
+    # namespace: {(importer, target): (binding names, star?)}. The
+    # direct-edge collision below requires the import to bind the
+    # duplicated name itself, not merely to connect the files.
+    binds: dict[tuple[str, str], tuple[set[str], bool]] = {}
+    file_set = set(files)
+    for importer in files:
+        for imp in table.imports.get(importer, []):
+            if imp.guarded or getattr(imp, "is_reexport", False):
+                continue
+            target = _resolved_local_target(
+                importer, imp, table, resolver, files)
+            if target is None or target not in file_set \
+                    or target == importer:
+                continue
+            bound_names, star = binds.setdefault((importer, target),
+                                                 (set(), False))
+            bound_names.update(imp.names)
+            # Python `from x import *` is recorded with no names at
+            # all (the collector skips the "*" alias).
+            if _is_python(importer) and not imp.names \
+                    and not imp.source_names:
+                star = True
+            binds[(importer, target)] = (bound_names, star)
     # Inverted importer index: {name: {target file: {importer files}}}.
     importers_by_name: dict[str, dict[str, set[str]]] = {}
     for importer, per_name in name_targets.items():
@@ -612,13 +694,18 @@ def rule_r3_duplicate_definition(table: SymbolTable,
             if ra != rb:
                 parent[rb] = ra
 
+        def wraps_dir(importer: str, target: str) -> bool:
+            # Python wrapper / re-export: the importer brings the
+            # name in by name and defines it itself, deliberately.
+            # In JS/TS the same shape is a duplicate declaration,
+            # never a wrapper idiom, so it does not excuse the pair.
+            if _is_js(importer):
+                return False
+            return target in wrapper_targets.get(importer, {}).get(
+                name, set())
+
         def wraps(a: str, b: str) -> bool:
-            # Wrapper / re-export: one file imports the name from the
-            # other and defines it itself.
-            return (
-                b in wrapper_targets.get(a, {}).get(name, set())
-                or a in wrapper_targets.get(b, {}).get(name, set())
-            )
+            return wraps_dir(a, b) or wraps_dir(b, a)
 
         defs_by_file: dict[str, list] = {}
         for d in top_level:
@@ -644,15 +731,26 @@ def rule_r3_duplicate_definition(table: SymbolTable,
             return any(not d.decorated for d in defs_by_file[def_file])
 
         # Direct, top-level local imports between defining files.
-        # The pair collides only when the imported-from definition
-        # is importable into the importer's namespace (where the
-        # same name is already defined) and neither definition is
-        # a decorated registry entry (route / task / command).
+        # The pair collides only when the import actually binds the
+        # duplicated name in the importer's namespace (a star import
+        # of a public name, or a JS/TS import whose binding is the
+        # name) — importing something else from the other file
+        # connects the modules but hides nothing, however importable
+        # the same-named definition is. Neither definition may be a
+        # decorated registry entry (route / task / command).
         for importer in def_files:
             for target in imports_from.get(importer, ()):
                 if target not in def_set or target == importer:
                     continue
                 if wraps(importer, target):
+                    continue
+                bound_names, star = binds.get((importer, target),
+                                              (set(), False))
+                star_binds = star and not (
+                    name.startswith("_")
+                    and name not in table.dunder_all_by_file.get(
+                        target, set()))
+                if name not in bound_names and not star_binds:
                     continue
                 if not importable(target):
                     continue
@@ -690,9 +788,10 @@ def rule_r3_duplicate_definition(table: SymbolTable,
             findings.append(_finding(
                 "R3", "warning", "Medium", extra.file, extra.line,
                 f"Function '{name}' is defined in more than one file "
-                f"connected by an import: {', '.join(files_involved)}. "
-                f"Importing '{name}' into a file that also defines it "
-                f"would shadow one of the definitions.",
+                f"and an import brings the definitions into one "
+                f"namespace under the same name: "
+                f"{', '.join(files_involved)}. One definition shadows "
+                f"the other at import time.",
                 fix=f"Keep one definition of '{name}' and import it "
                     f"where it is needed.",
             ))
@@ -706,14 +805,16 @@ def _direct_import_edges(table: SymbolTable,
     """Directed (importer, imported-from) pairs for direct,
     top-level (unguarded) local imports. A guarded import
     (``TYPE_CHECKING``, a function body, an ``if`` branch) does not
-    bind a name at module scope, so it cannot hide a definition."""
+    bind a name at module scope, so it cannot hide a definition.
+    A JS/TS re-export binds no local name either, so it is not a
+    hiding edge (it still counts in the general import graph)."""
     if resolver is None:
         resolver = ImportResolver(files)
     file_set = set(files)
     edges: set[tuple[str, str]] = set()
     for file in files:
         for imp in table.imports.get(file, []):
-            if imp.guarded:
+            if imp.guarded or getattr(imp, "is_reexport", False):
                 continue
             target = _resolved_local_target(file, imp, table, resolver, files)
             if target is not None and target in file_set and target != file:
@@ -735,16 +836,20 @@ def _direct_import_pairs(table: SymbolTable,
 def _name_import_targets(table: SymbolTable, files: list[str],
                          unguarded_only: bool,
                          resolver: ImportResolver | None = None,
+                         expand_star: bool = True,
                          ) -> dict[str, dict[str, set[str]]]:
     """``{file: {name: {target files}}}`` for imports that bring
     ``name`` into ``file`` from another project file.
 
     Named imports use the pre-``as`` source name; a Python
     ``from x import *`` brings in every top-level function of the
-    target file. With ``unguarded_only`` the map holds only top-level
-    imports (the ones that can hide a definition); without it, every
-    import counts (the wrapper map — a lazy wrapper import is
-    guarded by nature).
+    target file (unless *expand_star* is off — the R3 wrapper map,
+    where a star import must not excuse a collision it causes).
+    With ``unguarded_only`` the map holds only top-level imports
+    (the ones that can hide a definition); without it, every import
+    counts (the wrapper map — a lazy wrapper import is guarded by
+    nature). JS/TS re-exports bring no name into the file and never
+    count.
     """
     if resolver is None:
         resolver = ImportResolver(files)
@@ -754,11 +859,14 @@ def _name_import_targets(table: SymbolTable, files: list[str],
         for imp in table.imports.get(file, []):
             if unguarded_only and imp.guarded:
                 continue
+            if getattr(imp, "is_reexport", False):
+                continue
             target = _resolved_local_target(file, imp, table, resolver, files)
             if target is None or target not in file_set or target == file:
                 continue
             names = list(getattr(imp, "source_names", []) or [])
-            if not names and not imp.names and _is_python(file):
+            if expand_star and not names and not imp.names \
+                    and _is_python(file):
                 # ``from x import *``: every top-level function of the
                 # target file is brought in.
                 names = [
@@ -1052,15 +1160,27 @@ def rule_r10_old_api_version(table: SymbolTable) -> list[Finding]:
     a request to its own app, or test data; claiming an invented
     v1 sunset for it was false (express's multi-router example,
     axios's buildFullPath test data — 2026-12-12 medium/low
-    audit). Collection already filters to absolute URLs
-    (symbol_table.is_old_api_url); the check is repeated here so a
-    cached record from before that fix cannot revive the finding.
-    Test/example/docs context caps at Low via _finding, as for
-    every own rule.
+    audit). Collection already filters to absolute URLs on real
+    hosts (symbol_table.is_old_api_url: example.com / testserver /
+    localhost and other reserved hosts never count — round-3
+    audit); the check is repeated here so a cached record from
+    before that fix cannot revive the finding.
+
+    Non-production context (test / fixture / example / docs) drops
+    the finding entirely instead of the usual Low cap: R10's claim
+    is "this code calls a retiring v1 API", and a /v1/ URL in test
+    code is fixture data, a reproduced third-party payload, or the
+    app's own route under test — the claim is false there by
+    construction, at any severity (starlette's Okta cookie fixture
+    and testserver base_url, got's example.com URL-joining tests —
+    round-3 audit, honest severity None). A real absolute /v1/ URL
+    in production code still fires at Medium.
     """
     findings: list[Finding] = []
     for use in table.api_uses:
         if not is_old_api_url(use.url):
+            continue
+        if path_context(use.file) is not None:
             continue
         findings.append(_finding(
             "R10", "future-error", "Medium", use.file, use.line,
@@ -1100,6 +1220,12 @@ class _ScopeChecker(ast.NodeVisitor):
         self.scope_defs: list[dict[str, tuple[int, tuple, bool, bool]]] = [{}]
         # Conditional-branch tag stack, e.g. [("if", <id>), ("else", <id>)].
         self._branch: list[tuple] = []
+        # >0 while visiting a class body: a function defined directly
+        # in one is a method, and Python gives every method that
+        # references it (or zero-arg super()) an implicit __class__
+        # cell — `return __class__` in a method is defined, not a
+        # B1 (attrs' test_slots.py, round-3 audit).
+        self._class_depth = 0
 
     # -- scope helpers ------------------------------------------------------
     def _define(self, name: str):
@@ -1207,6 +1333,12 @@ class _ScopeChecker(ast.NodeVisitor):
         if node.returns is not None:
             self.visit(node.returns)
         self._push_scope()
+        if self._class_depth > 0:
+            # Method: the implicit __class__ cell (see __init__).
+            # Nested functions/lambdas inside close over it through
+            # the scope stack; a plain function or module-level use
+            # still fires B1, as it should (NameError at runtime).
+            self._define("__class__")
         for arg in (
             node.args.posonlyargs + node.args.args + node.args.kwonlyargs
         ):
@@ -1233,8 +1365,34 @@ class _ScopeChecker(ast.NodeVisitor):
         for base in node.bases:
             self.visit(base)
         self._push_scope()
-        self._check_block(node.body)
+        self._class_depth += 1
+        try:
+            self._check_block(node.body)
+        finally:
+            self._class_depth -= 1
         self._pop_scope()
+
+    def visit_Match(self, node: ast.Match):
+        # Capture patterns bind names in the enclosing scope (see
+        # _pattern_capture_names); the pattern's value/class/key
+        # expressions are loads and are visited, the capture names
+        # themselves are plain strings in the AST, never loads.
+        self.visit(node.subject)
+        for case in node.cases:
+            for sub in ast.walk(case.pattern):
+                if isinstance(sub, ast.MatchValue):
+                    self.visit(sub.value)
+                elif isinstance(sub, ast.MatchClass):
+                    self.visit(sub.cls)
+                elif isinstance(sub, ast.MatchMapping):
+                    for key in sub.keys:
+                        if key is not None:
+                            self.visit(key)
+            for name in _pattern_capture_names(case.pattern):
+                self._define(name)
+            if case.guard is not None:
+                self.visit(case.guard)
+            self._check_block(case.body)
 
     def visit_Lambda(self, node: ast.Lambda):
         self._push_scope()

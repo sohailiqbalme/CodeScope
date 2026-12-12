@@ -64,14 +64,16 @@ def test_r3_decorated_route_and_task_do_not_fire(tmp_path):
 
 
 def test_r3_undecorated_connected_duplicate_still_fires(tmp_path):
-    """The same connected shape without decorators is a real
-    duplicate: the imported-from definition is public and can be
-    brought into the importer's namespace, shadowing its own."""
+    """The same shape without decorators is a real duplicate when
+    the import actually binds the duplicated name: the star import
+    brings utils.format_date into app's namespace, where the local
+    definition hides it. (Importing only double would hide
+    nothing — that hypothetical no longer fires.)"""
     _write(tmp_path, "utils.py",
            "def double(x):\n    return x * 2\n\n\n"
            "def format_date(d):\n    return str(d)\n")
     _write(tmp_path, "app.py",
-           "from utils import double\n\n\n"
+           "from utils import *\n\n\n"
            "def format_date(d):\n    return str(d)\n\n\n"
            "print(double(2), format_date(1))\n")
     r3 = _ids(_run(tmp_path), "R3")
@@ -93,17 +95,21 @@ def test_r3_private_python_helper_does_not_fire(tmp_path):
 
 
 def test_r3_private_helper_in_dunder_all_still_fires(tmp_path):
-    """A private name listed in __all__ is public API by declaration,
-    so the connected duplicate is a real collision risk again."""
+    """A private name listed in __all__ is public API by declaration:
+    a star import really binds it in the importer's namespace, so
+    the local definition of the same name is a real collision.
+    (Without the __all__ entry the star import would not bind the
+    private name at all.)"""
     _write(tmp_path, "base.py",
-           "__all__ = ['_make_delta']\n\n\n"
+           "__all__ = ['App', '_make_delta']\n\n\n"
            "class App:\n    pass\n\n\n"
            "def _make_delta(value):\n    return value\n")
     _write(tmp_path, "app.py",
-           "from base import App\n\n\n"
+           "from base import *\n\n\n"
            "def _make_delta(value):\n    return value\n\n\n"
            "print(App, _make_delta(1))\n")
-    assert _ids(_run(tmp_path), "R3")
+    r3 = _ids(_run(tmp_path), "R3")
+    assert len(r3) == 1 and r3[0].severity == "Medium", r3
 
 
 def test_r3_non_exported_js_helper_does_not_fire(tmp_path):
@@ -121,16 +127,20 @@ def test_r3_non_exported_js_helper_does_not_fire(tmp_path):
 
 
 def test_r3_exported_js_duplicate_still_fires(tmp_path):
-    """The exported version of the same shape: the imported-from
-    definition CAN be brought into the importer's namespace."""
+    """The exported version of the same shape, with the import
+    actually binding the duplicated name: import {formatDate}
+    next to a local function formatDate is a duplicate
+    declaration — a real collision. (Importing only double would
+    hide nothing.)"""
     _write(tmp_path, "utils.js",
            "export function double(n) {\n  return n * 2;\n}\n\n"
            "export function formatDate(d) {\n  return String(d);\n}\n")
     _write(tmp_path, "app.js",
-           "import { double } from './utils.js';\n\n"
+           "import { double, formatDate } from './utils.js';\n\n"
            "function formatDate(d) {\n  return String(d);\n}\n\n"
            "console.log(double(2), formatDate(1));\n")
-    assert _ids(_run(tmp_path), "R3")
+    r3 = _ids(_run(tmp_path), "R3")
+    assert len(r3) == 1 and r3[0].severity == "Medium", r3
 
 
 def test_r3_shared_importer_still_fires(tmp_path):
@@ -169,10 +179,12 @@ def test_r10_test_data_string_does_not_fire(tmp_path):
 
 
 def test_r10_absolute_v1_url_still_fires_medium(tmp_path):
-    """Fetching an absolute /v1/ URL in production is the true
-    shape: Medium, no context label."""
+    """Fetching an absolute /v1/ URL on a real host in production
+    is the true shape: Medium, no context label. (A reserved
+    example host is documentation, not a consumed API, and never
+    fires.)"""
     _write(tmp_path, "app.js",
-           "const data = fetch('https://api.example.com/v1/users');\n"
+           "const data = fetch('https://api.acme-corp.com/v1/users');\n"
            "console.log(data);\n")
     r10 = _ids(_run(tmp_path), "R10")
     assert len(r10) == 1, r10
@@ -180,24 +192,30 @@ def test_r10_absolute_v1_url_still_fires_medium(tmp_path):
     assert "context: severity capped" not in r10[0].message
 
 
-def test_r10_absolute_v1_url_in_test_capped_low(tmp_path):
-    """The same absolute URL in a test file is real but capped at
-    Low with the round-1 label format."""
+def test_r10_absolute_v1_url_in_test_dropped_production_fires(tmp_path):
+    """The same absolute URL on a real host in a test file is
+    dropped entirely by design — a reproduced payload or fixture
+    URL is not this code consuming a v1 API — while the identical
+    production call still fires Medium, unlabelled."""
     _write(tmp_path, "tests/client.test.js",
-           "const data = fetch('https://api.example.com/v1/users');\n"
+           "const data = fetch('https://api.acme-corp.com/v1/users');\n"
+           "console.log(data);\n")
+    _write(tmp_path, "app.js",
+           "const data = fetch('https://api.acme-corp.com/v1/users');\n"
            "console.log(data);\n")
     r10 = _ids(_run(tmp_path), "R10")
     assert len(r10) == 1, r10
-    assert r10[0].severity == "Low"
-    assert "[test-context: severity capped at Low]" in r10[0].message
+    assert r10[0].file == "app.js", r10
+    assert r10[0].severity == "Medium"
+    assert "context: severity capped" not in r10[0].message
 
 
 def test_r10_v10_and_template_literal(tmp_path):
     """/v10/ is not /v1/; a template-literal absolute /v1/ URL is."""
     _write(tmp_path, "app.js",
-           "const a = fetch('https://api.example.com/v10/users');\n"
+           "const a = fetch('https://api.acme-corp.com/v10/users');\n"
            "const id = 1;\n"
-           "const b = fetch(`https://api.example.com/v1/users/${id}`);\n"
+           "const b = fetch(`https://api.acme-corp.com/v1/users/${id}`);\n"
            "console.log(a, b);\n")
     r10 = _ids(_run(tmp_path), "R10")
     assert len(r10) == 1 and "/v1/" in r10[0].message, r10
@@ -262,8 +280,10 @@ def test_r5_python_default_parameter_value_is_a_use(tmp_path):
 # ---------------------------------------------------------------------------
 # Context caps: every own rule above Low caps at Low (labelled) in
 # test / fixture / example / docs context; production keeps full
-# severity; already-Low findings are not labelled as capped;
-# SYNTAX stays Critical.
+# severity; already-Low findings are not labelled as capped.
+# SYNTAX caps the same way (intentional placeholder fixtures are
+# not Critical production breakage); production SYNTAX stays
+# Critical.
 # ---------------------------------------------------------------------------
 
 
@@ -325,9 +345,18 @@ def test_r5_already_low_not_labelled_as_capped(tmp_path):
     assert "context: severity capped" not in r5[0].message
 
 
-def test_syntax_stays_critical_in_test_context(tmp_path):
-    """A file that does not parse is Critical wherever it sits."""
+def test_syntax_capped_low_in_test_critical_in_production(tmp_path):
+    """An unparseable file in test context caps at Low, labelled
+    (intentional placeholder fixtures); the identical breakage in
+    production stays Critical, unlabelled."""
     _write(tmp_path, "tests/test_broken.py", "def broken(:\n")
+    _write(tmp_path, "src/broken.py", "def broken(:\n")
     syntax = _ids(_run(tmp_path), "SYNTAX")
-    assert syntax and syntax[0].severity == "Critical", syntax
-    assert "context: severity capped" not in syntax[0].message
+    assert len(syntax) == 2, syntax
+    by_file = {f.file: f for f in syntax}
+    assert by_file["tests/test_broken.py"].severity == "Low", syntax
+    assert "[test-context: severity capped at Low]" \
+        in by_file["tests/test_broken.py"].message
+    assert by_file["src/broken.py"].severity == "Critical", syntax
+    assert "context: severity capped" \
+        not in by_file["src/broken.py"].message

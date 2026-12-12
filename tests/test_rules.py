@@ -121,21 +121,25 @@ def test_r3_unconnected_duplicate_does_not_fire(tmp_path):
 
 
 def test_r3_connected_duplicate_fires(tmp_path):
-    """R3: the same top-level name in two files where one imports the
-    other IS a collision (one definition hides the other)."""
+    """R3: the same top-level name in two files IS a collision when
+    an import actually binds that name in the importer's namespace
+    (here a star import brings utils.format_date in next to the
+    local definition, so one hides the other). Merely importing a
+    different name from utils would hide nothing."""
     _write(
         tmp_path, "utils.py",
         "def format_date(d):\n    return str(d)\n\n\ndef double(x):\n    return x * 2\n",
     )
     _write(
         tmp_path, "app.py",
-        "from utils import double\n\n\ndef format_date(d):\n    return str(d)\n\n\nprint(double(2))\nprint(format_date(1))\n",
+        "from utils import *\n\n\ndef format_date(d):\n    return str(d)\n\n\nprint(double(2))\nprint(format_date(1))\n",
     )
     findings = _run(tmp_path)
     # The finding lands on the later definition in (file, line) order —
     # utils.py, since app.py sorts first; the message names both files.
     r3 = _rule_ids(findings, "R3")
-    assert r3, "R3 did not fire on connected duplicates"
+    assert len(r3) == 1, "R3 did not fire exactly once on the star-import collision"
+    assert r3[0].severity == "Medium"
     assert "app.py" in r3[0].message and "utils.py" in r3[0].message
 
 
@@ -920,8 +924,8 @@ def test_r2_and_r4_work_under_a_wrapper_directory(tmp_path):
 def test_r3_overload_definitions_do_not_fire(tmp_path):
     """R3: @overload signatures are one function, not duplicates — only
     the implementations can collide. Two overloads + one implementation
-    in lib.py against one definition in app.py is one collision, not
-    three."""
+    in lib.py against one definition in app.py, brought into one
+    namespace by a star import, is one collision, not three."""
     _write(
         tmp_path, "lib.py",
         "from typing import overload\n\n\n"
@@ -932,7 +936,7 @@ def test_r3_overload_definitions_do_not_fire(tmp_path):
     )
     _write(
         tmp_path, "app.py",
-        "from lib import helper\n\n\n"
+        "from lib import *\n\n\n"
         "def edit(path):\n    return path\n\n\n"
         "print(helper())\nprint(edit('x'))\n",
     )
@@ -944,7 +948,9 @@ def test_r3_overload_definitions_do_not_fire(tmp_path):
 def test_r3_ts_overload_signatures_do_not_fire(tmp_path):
     """R3: TypeScript overload signatures (no body) are one function,
     not duplicates — same rule as Python @overload, via the Tree-sitter
-    tree (a signature has no statement_block)."""
+    tree (a signature has no statement_block). The import binds edit
+    itself next to the local definition (a duplicate declaration), so
+    the implementations really collide: exactly one finding."""
     _write(
         tmp_path, "a.ts",
         "export function edit(path: string): string;\n"
@@ -955,7 +961,7 @@ def test_r3_ts_overload_signatures_do_not_fire(tmp_path):
     )
     _write(
         tmp_path, "b.ts",
-        "import { helper } from './a';\n\n"
+        "import { edit, helper } from './a';\n\n"
         "export function edit(path: string): string {\n"
         "  return path;\n}\n\n"
         "console.log(helper());\nconsole.log(edit('x'));\n",
