@@ -66,6 +66,7 @@ IMPORT_ALIASES = {
     "python-dateutil": ["dateutil"],
     "scikit-learn": ["sklearn"],
     "opencv-python": ["cv2"],
+    "argon2-cffi": ["argon2"],
 }
 
 STALE_YEARS = 2  # no release in >2 years counts as stale (Low signal)

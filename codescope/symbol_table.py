@@ -3423,6 +3423,12 @@ _IMPORT_PACKAGE_ALIASES: dict[str, set[str]] = {
     "pywintypes": {"pywin32"}, "et_xmlfile": {"et-xmlfile"},
     "flask_cors": {"flask-cors"}, "rest_framework": {
         "djangorestframework"},
+    # argon2-cffi provides the ``argon2`` top-level package
+    # (round 4: declared argon2-cffi, ``from argon2 import
+    # PasswordHasher`` flagged missing). B4 checks the top
+    # level only, so submodule imports (argon2.exceptions)
+    # resolve through this same entry.
+    "argon2": {"argon2-cffi"},
 }
 
 # Namespace-package roots: a declared ``google-cloud-storage`` /

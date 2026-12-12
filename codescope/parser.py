@@ -172,6 +172,38 @@ def _blank_ts_type_star_exports(text: str) -> str:
         lambda m: m.group(1) + " " * 4 + m.group(2), text)
 
 
+# ``importOriginal<typeof import("./client")>()`` — a generic call
+# whose first type argument is a ``typeof import(...)`` type query
+# (the standard Vitest mock pattern) — is valid TypeScript, but
+# the bundled tree-sitter-typescript grammar rejects an import
+# type as the FIRST generic argument (``f<string, typeof
+# import("./x")>()`` and ``type T = typeof import("./x")`` parse;
+# ``f<typeof import("./x")>()`` and ``f<import("./x")>()`` do
+# not), which produced false SYNTAX findings on real test files
+# (round-4 audit). The ``import("...")`` part is replaced by a
+# same-length identifier, so ``typeof import("./x")`` reads as
+# the ``typeof SomeName`` type query it is, offsets and line
+# numbers are unchanged, and a trailing member access
+# (``typeof import("./x").Foo``) still parses. Only the type-
+# query / first-generic-argument shapes are rewritten: a dynamic
+# ``import("./x")`` expression is untouched, so import
+# extraction still sees it. A string or comment containing the
+# same words is rewritten too, which changes nothing the later
+# stages read (lengths and line breaks are kept).
+_TS_IMPORT_TYPE_RE = re.compile(
+    r"(?P<prefix>\btypeof\s+|<\s*)"
+    r"(?P<call>import\s*\(\s*(?P<quote>['\"])[^'\"]*(?P=quote)\s*\))")
+
+
+def _blank_ts_import_types(text: str) -> str:
+    def replace(match: re.Match) -> str:
+        call = match.group("call")
+        # Same-length identifier: ``import("./x")`` -> ``Ixxxxxxx``.
+        return match.group("prefix") + "I" + "x" * (len(call) - 1)
+
+    return _TS_IMPORT_TYPE_RE.sub(replace, text)
+
+
 def parse_js(path: str | Path, text: str):
     """Parse JavaScript / TypeScript *text* with Tree-sitter.
 
@@ -193,8 +225,9 @@ def parse_js(path: str | Path, text: str):
         return None, _JS_LOAD_ERROR or f"no tree-sitter grammar for {suffix}"
     if kind in ("ts", "tsx"):
         # Valid TS the bundled grammar cannot read yet (see
-        # _TS_TYPE_STAR_EXPORT_RE); blanked length-preservingly.
-        text = _blank_ts_type_star_exports(text)
+        # _TS_TYPE_STAR_EXPORT_RE / _TS_IMPORT_TYPE_RE);
+        # blanked length-preservingly.
+        text = _blank_ts_import_types(_blank_ts_type_star_exports(text))
     try:
         parser = Parser(lang)
         tree = parser.parse(text.encode("utf-8", errors="replace"))
