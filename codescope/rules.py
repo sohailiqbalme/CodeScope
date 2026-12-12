@@ -20,6 +20,12 @@ findings carry ``tool="codescope"``. Rule numbering follows DESIGN.md
 
 ``run_all(root, files, table)`` runs them all against the finished
 whole-project symbol table.
+
+Severity context: every own-rule finding above Low in test /
+fixture / example / docs context is capped at Low and labelled,
+exactly as external-tool findings are in the normalizer (the
+context definition is shared: normalizer.path_context).
+Production code keeps full severity; SYNTAX stays Critical.
 """
 from __future__ import annotations
 
@@ -33,6 +39,7 @@ from typing import TYPE_CHECKING
 
 from .config import BANNED_FUNCTIONS, DEPRECATED_PACKAGES
 from .models import Finding, dedup_findings
+from .normalizer import path_context
 from .parser import parse_js, parse_python
 from .symbol_table import (
     JS_GLOBALS as _JS_GLOBALS,
@@ -43,7 +50,7 @@ from .symbol_table import (
     resolve_local_import as _resolve_local_import,
     resolved_local_target as _resolved_local_target,
 )
-from .symbol_table import _normalize_package_name
+from .symbol_table import _normalize_package_name, is_old_api_url
 
 if TYPE_CHECKING:
     from .symbol_table import SymbolTable
@@ -88,8 +95,31 @@ _ENTRY_POINT_NAMES = {
 }
 
 
+_SEVERITY_RANK = {"Low": 0, "Medium": 1, "High": 2, "Critical": 3}
+
+
 def _finding(rule_id: str, category: str, severity: str, file: str,
              line: int, message: str, fix: str = "", col: int = 0) -> Finding:
+    """Build one own-rule finding, with the context severity cap.
+
+    Own rules get the same test / fixture / example / docs context
+    cap the external tools got in the 2026-12-12 false-positive
+    audit (normalizer.path_context is the single definition of
+    those contexts, so the two can never drift apart): a finding
+    above Low in non-production context is capped at Low and
+    labelled ``[test-context: severity capped at Low]`` (etc.).
+    Production paths keep full severity. The label is added only
+    when the severity is actually lowered — a finding that is
+    already Low (R5) is not labelled as capped, which would be
+    false information. SYNTAX is exempt: a file that does not
+    parse is Critical wherever it sits, matching the external
+    tools' parse-error treatment.
+    """
+    if rule_id != "SYNTAX" and _SEVERITY_RANK.get(severity, 1) > 0:
+        context = path_context(file)
+        if context is not None:
+            severity = "Low"
+            message += f" [{context}-context: severity capped at Low]"
     return Finding(
         tool="codescope", rule_id=rule_id, category=category,
         severity=severity, file=file, line=line, col=col,
@@ -490,11 +520,27 @@ def rule_r3_duplicate_definition(table: SymbolTable,
     not dunder names, not ``@overload`` signatures, not in test files
     (pytest collects same-named tests per file, so they never hide
     each other), and at least two of the defining files are connected
-    by an import in a way that hides a definition:
-    - a direct, top-level (unguarded) local import runs between the
-      two files in either direction, or
+    by an import in a way that can actually bring the two definitions
+    into one namespace:
+    - a direct, top-level (unguarded) local import runs from one
+      defining file to the other AND the definition in the imported-
+      from file is importable into the importer's namespace — for
+      JS/TS that means exported from its module, for Python that
+      means public (not underscore-private) or listed in ``__all__``
+      or actually imported by name somewhere; a module-private
+      definition (a non-exported JS helper, a Python ``_helper``
+      nobody imports) can never enter the other file's namespace,
+      so nothing is hidden (axios's module-local ``encode``, flask's
+      ``_make_timedelta`` in sansio/app.py vs app.py — false R3 in
+      the 2026-12-12 medium/low audit); and neither definition is
+      decorated — a decorated definition (route handler, task,
+      command) is consumed by its decorator's registry and reached
+      qualified (``tasks.add.delay(...)``), so a same-named
+      definition in a connected module does not hide it (flask's
+      celery example views vs tasks), or
     - some third file imports the name from both files (so it gets
-      one and silently loses the other).
+      one and silently loses the other — real hiding whatever the
+      definitions look like).
 
     A pair is NOT a collision when one file imports the name from the
     other and defines it itself — that is a deliberate wrapper or
@@ -520,7 +566,7 @@ def rule_r3_duplicate_definition(table: SymbolTable,
     files = list(table.files)
     if resolver is None:
         resolver = ImportResolver(files)
-    pairs = _direct_import_pairs(table, files, resolver=resolver)
+    edges = _direct_import_edges(table, files, resolver=resolver)
     name_targets = _name_import_targets(table, files, unguarded_only=True,
                                         resolver=resolver)
     wrapper_targets = _name_import_targets(table, files, unguarded_only=False,
@@ -532,12 +578,12 @@ def rule_r3_duplicate_definition(table: SymbolTable,
             by_target = importers_by_name.setdefault(name, {})
             for target in targets:
                 by_target.setdefault(target, set()).add(importer)
-    # Direct-import adjacency, for the union step below.
-    neighbours: dict[str, set[str]] = {}
-    for pair in pairs:
-        file_a, file_b = tuple(pair)
-        neighbours.setdefault(file_a, set()).add(file_b)
-        neighbours.setdefault(file_b, set()).add(file_a)
+    # Direct-import adjacency (importer -> imported-from files), for
+    # the union step below. Direction matters: only the definition
+    # in the imported-FROM file can enter the importer's namespace.
+    imports_from: dict[str, set[str]] = {}
+    for importer, target in edges:
+        imports_from.setdefault(importer, set()).add(target)
     for name, defs in sorted(table.functions.items()):
         if name.startswith("__") and name.endswith("__"):
             continue
@@ -574,12 +620,45 @@ def rule_r3_duplicate_definition(table: SymbolTable,
                 or a in wrapper_targets.get(b, {}).get(name, set())
             )
 
+        defs_by_file: dict[str, list] = {}
+        for d in top_level:
+            defs_by_file.setdefault(d.file, []).append(d)
+
+        def importable(def_file: str) -> bool:
+            """Can this file's definition of *name* be brought into
+            another file's namespace by an import? A module-private
+            definition cannot: a non-exported JS/TS function, or a
+            Python underscore-private helper that is not in
+            ``__all__`` and that nobody imports by name. (If some
+            file DOES import the name from here, it is importable
+            in fact, whatever the convention says.)"""
+            if importers_by_name.get(name, {}).get(def_file):
+                return True
+            if _is_js(def_file):
+                return name in table.exported_by_file.get(def_file, set())
+            if name.startswith("_"):
+                return name in table.dunder_all_by_file.get(def_file, set())
+            return True
+
+        def undecorated(def_file: str) -> bool:
+            return any(not d.decorated for d in defs_by_file[def_file])
+
         # Direct, top-level local imports between defining files.
-        for file_a in def_files:
-            for file_b in neighbours.get(file_a, ()):
-                if file_b in def_set and file_b > file_a \
-                        and not wraps(file_a, file_b):
-                    union(file_a, file_b)
+        # The pair collides only when the imported-from definition
+        # is importable into the importer's namespace (where the
+        # same name is already defined) and neither definition is
+        # a decorated registry entry (route / task / command).
+        for importer in def_files:
+            for target in imports_from.get(importer, ()):
+                if target not in def_set or target == importer:
+                    continue
+                if wraps(importer, target):
+                    continue
+                if not importable(target):
+                    continue
+                if not (undecorated(importer) and undecorated(target)):
+                    continue
+                union(importer, target)
         # Shared importers: group the defining files each importer
         # imports the name from, and union each group (minus wrappers).
         # A group is the set of targets one importer file imports the
@@ -612,33 +691,45 @@ def rule_r3_duplicate_definition(table: SymbolTable,
                 "R3", "warning", "Medium", extra.file, extra.line,
                 f"Function '{name}' is defined in more than one file "
                 f"connected by an import: {', '.join(files_involved)}. "
-                f"One definition hides the other.",
+                f"Importing '{name}' into a file that also defines it "
+                f"would shadow one of the definitions.",
                 fix=f"Keep one definition of '{name}' and import it "
                     f"where it is needed.",
             ))
     return findings
 
 
-def _direct_import_pairs(table: SymbolTable,
+def _direct_import_edges(table: SymbolTable,
                          files: list[str],
                          resolver: ImportResolver | None = None,
-                         ) -> set[frozenset]:
-    """Pairs of files with a direct, top-level (unguarded) local
-    import between them, in either direction. A guarded import
+                         ) -> set[tuple[str, str]]:
+    """Directed (importer, imported-from) pairs for direct,
+    top-level (unguarded) local imports. A guarded import
     (``TYPE_CHECKING``, a function body, an ``if`` branch) does not
     bind a name at module scope, so it cannot hide a definition."""
     if resolver is None:
         resolver = ImportResolver(files)
     file_set = set(files)
-    pairs: set[frozenset] = set()
+    edges: set[tuple[str, str]] = set()
     for file in files:
         for imp in table.imports.get(file, []):
             if imp.guarded:
                 continue
             target = _resolved_local_target(file, imp, table, resolver, files)
             if target is not None and target in file_set and target != file:
-                pairs.add(frozenset((file, target)))
-    return pairs
+                edges.add((file, target))
+    return edges
+
+
+def _direct_import_pairs(table: SymbolTable,
+                         files: list[str],
+                         resolver: ImportResolver | None = None,
+                         ) -> set[frozenset]:
+    """Undirected version of _direct_import_edges."""
+    return {
+        frozenset(edge)
+        for edge in _direct_import_edges(table, files, resolver=resolver)
+    }
 
 
 def _name_import_targets(table: SymbolTable, files: list[str],
@@ -783,7 +874,9 @@ def rule_r5_dead_function(table: SymbolTable) -> list[Finding]:
       (a ``vendor/`` directory),
     - loaded anywhere without being called: passed as a callback
       (``callback=validate_count``), stored in a dict
-      (``"stderr": get_binary_stderr``), assigned to a variable, or
+      (``"stderr": get_binary_stderr``), assigned to a variable,
+      used as a default parameter value
+      (``function f(cb = helper)``), put in an array, exported, or
       read as ``module.func`` — a reference is a use, not just a call.
 
     Severity is Low, not Medium: after the checks above, what is
@@ -951,14 +1044,29 @@ def rule_r9_deprecated_package(table: SymbolTable) -> list[Finding]:
 
 
 def rule_r10_old_api_version(table: SymbolTable) -> list[Finding]:
-    """R10: a string literal uses the old v1 API version."""
+    """R10: code consumes an external API through a /v1/ URL.
+
+    Only an absolute URL (scheme + host) with a /v1/ path segment
+    counts — that is a call to somebody's versioned API. A relative
+    path ('/api/v1', '/v1') is the project's own route definition,
+    a request to its own app, or test data; claiming an invented
+    v1 sunset for it was false (express's multi-router example,
+    axios's buildFullPath test data — 2026-12-12 medium/low
+    audit). Collection already filters to absolute URLs
+    (symbol_table.is_old_api_url); the check is repeated here so a
+    cached record from before that fix cannot revive the finding.
+    Test/example/docs context caps at Low via _finding, as for
+    every own rule.
+    """
     findings: list[Finding] = []
     for use in table.api_uses:
+        if not is_old_api_url(use.url):
+            continue
         findings.append(_finding(
             "R10", "future-error", "Medium", use.file, use.line,
-            f"Old API version in URL: {use.url!r}. The v1 API will shut "
-            f"down; use v2.",
-            fix="Change the URL from /v1/ to /v2/.",
+            f"Old API version in URL: {use.url!r}. This calls the v1 "
+            f"API; check for a v2 replacement before v1 is retired.",
+            fix="Change the URL from /v1/ to /v2/, if the API offers v2.",
         ))
     return findings
 

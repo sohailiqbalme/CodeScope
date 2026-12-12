@@ -584,7 +584,27 @@ _SQL_NON_TABLE_WORDS = {
     "a", "an", "the", "this", "that", "these", "those", "it", "its",
     "your", "our", "their", "his", "her", "my", "all", "any", "each",
 }
-_API_V1_RE = re.compile(r"/v1(/|$)")
+# An old-API (R10) use is a string that CONSUMES an external
+# versioned API: an absolute URL (scheme + host, or protocol-relative
+# //host) whose path carries a /v1/ segment. A bare relative path
+# such as '/api/v1' or '/v1' is not evidence of consuming an old
+# external API — it is just as likely the project's OWN route
+# definition (app.use('/api/v1', ...)), a request to its own app in
+# a test, or plain test data — and reporting an invented "v1 will
+# shut down" sunset for it was false (2026-12-12 medium/low audit:
+# express examples/multi-router, axios buildFullPath.test.js).
+# Only the absolute-URL shape is recorded; R10 re-checks the same
+# predicate so a cached record from before this fix cannot revive
+# a relative-path finding.
+_API_V1_URL_RE = re.compile(
+    r"(?:https?://|//)[^\s/'\"`]+(?:/[^\s/'\"`?#]*)*/v1(?:/|\?|#|$|[\s'\"`])"
+)
+
+
+def is_old_api_url(text_value: str) -> bool:
+    """True when *text_value* contains an absolute URL with a /v1/
+    path segment (see _API_V1_URL_RE). Relative paths never count."""
+    return bool(_API_V1_URL_RE.search(text_value))
 _CREATE_TABLE_RE = re.compile(
     r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"
     r"(?:\"?`?\[?([A-Za-z_][\w$]*)\"?`?\]?\.)?"
@@ -631,9 +651,7 @@ def _scan_string_for_sql_and_api(text_value: str, file: str, line: int, table: S
             table.sql_uses.append(
                 SqlUse(table=name, file=file, line=line, statement=statement)
             )
-    if _API_V1_RE.search(text_value) and (
-        "http" in text_value or text_value.startswith("/")
-    ):
+    if is_old_api_url(text_value):
         table.api_uses.append(ApiUse(url=text_value, file=file, line=line))
 
 
@@ -1299,10 +1317,22 @@ _JS_GLOBALS = {
 }
 JS_GLOBALS = frozenset(_JS_GLOBALS)
 
-# Parent node types under which a JS `identifier` is a DEFINITION
-# (binding) rather than a use — see the identifier branch of the
-# Tree-sitter walk in _collect_js_tree_sitter. Recording a definition
-# name as a use would make every function look used (R5 never fires).
+# Parent node types under which a JS `identifier` CAN be a
+# DEFINITION (binding) rather than a use — see the identifier branch
+# of the Tree-sitter walk in _collect_js_tree_sitter. Recording a
+# definition name as a use would make every function look used
+# (R5 never fires).
+#
+# The parent type alone is NOT enough: several of these parents hold
+# a binding AND a use side by side, and the old parent-type-only
+# check skipped both — so a function used as a default parameter
+# value (``function f(cb = helper)``, axios's readCookie, false R5
+# in the 2026-12-12 medium/low audit), as a variable value
+# (``const alias = helper``) or as a destructuring default was
+# never recorded as used. _js_identifier_is_binding therefore
+# checks WHICH FIELD of the parent the identifier sits in: the
+# binding field (name / left / pattern) is a definition, every
+# other field (value / right) is a use.
 _JS_DEF_PARENT_TYPES = {
     "function_declaration", "generator_function_declaration",
     "function_signature", "variable_declarator", "formal_parameters",
@@ -1310,7 +1340,46 @@ _JS_DEF_PARENT_TYPES = {
     "rest_pattern", "assignment_pattern", "import_specifier",
     "export_specifier", "class_declaration",
     "abstract_class_declaration", "object_pattern", "array_pattern",
+    "pair_pattern", "object_assignment_pattern",
 }
+
+# For parents that hold a binding next to a use, the field that
+# holds the binding. An identifier in any other field of such a
+# parent is a use (default value, assigned value, ...).
+_JS_BINDING_FIELD = {
+    "function_declaration": "name",
+    "generator_function_declaration": "name",
+    "function_signature": "name",
+    "class_declaration": "name",
+    "abstract_class_declaration": "name",
+    "variable_declarator": "name",
+    "assignment_pattern": "left",
+    "required_parameter": "pattern",
+    "optional_parameter": "pattern",
+    "pair_pattern": "value",
+    "object_assignment_pattern": "left",
+}
+
+
+def _js_identifier_is_binding(parent, node) -> bool:
+    """True when JS *node* (an identifier) is bound by *parent*,
+    rather than read there. See _JS_DEF_PARENT_TYPES above."""
+    if parent is None or parent.type not in _JS_DEF_PARENT_TYPES:
+        return False
+    field = _JS_BINDING_FIELD.get(parent.type)
+    if field is None:
+        # formal_parameters / parameters / rest_pattern /
+        # object_pattern / array_pattern: a direct identifier child
+        # is the binding itself (a default inside one of these sits
+        # under its own assignment_pattern, handled above).
+        return True
+    bound = parent.child_by_field_name(field)
+    if bound is not None:
+        return bound.id == node.id
+    # No such field on this grammar version: fall back to position —
+    # the binding is the first named child, a use follows it.
+    named = [c for c in parent.children if c.is_named]
+    return bool(named) and named[0].id == node.id
 
 
 def _regex_destructure_names(body: str) -> list[str]:
@@ -1455,6 +1524,32 @@ def _collect_js_regex(table: SymbolTable, file: str, text: str,
                      arg_count=None, is_attribute=True)
         )
         _note_name_use(table, file, name)
+    # Reference positions that are not calls: a function used as a
+    # default parameter value (``function f(cb = helper)``), assigned
+    # to a variable, stored in an object/array, passed as a callback
+    # argument, returned, or exported is USED — R5 must not call it
+    # dead (same fix as the Tree-sitter walk; the fallback only ever
+    # recorded call sites). Targeted shapes only, so a mere mention
+    # in a comment or a property key does not count.
+    for func_name in {
+        d.name for defs in table.functions.values() for d in defs
+        if d.file == file
+    }:
+        esc = re.escape(func_name)
+        use_patterns = (
+            rf"=\s*{esc}\b",                    # default / assignment value
+            rf":\s*{esc}\s*[,}}]",              # object value
+            rf"[\[(,]\s*{esc}\s*[\]),]",        # array element / callback arg
+            rf"\breturn\s+{esc}\b",             # returned
+            rf"\bexport\s*(?:default\s+{esc}\b|\{{[^}}]*\b{esc}\b)",
+        )
+        if any(re.search(p, text) for p in use_patterns):
+            _note_name_use(table, file, func_name)
+    for match in re.finditer(r"\bexport\s*\{([^}]*)\}", text):
+        for part in match.group(1).split(","):
+            exported_name = part.strip().split(" as ")[0].strip()
+            if re.fullmatch(r"[A-Za-z_$][\w$]*", exported_name):
+                _note_exported(table, file, exported_name)
     _collect_js_imports_and_strings(table, file, text)
     for imp in table.imports.get(file, []):
         defined.update(imp.names)
@@ -1777,8 +1872,9 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str,
             min_args, params, _jsdoc_optional_params(prefix, len(prefix)))
 
     def walk(node, current_func: FunctionDef | None = None,
-             parent_type: str | None = None):
+             parent=None):
         ntype = node.type
+        parent_type = parent.type if parent is not None else None
         if ntype in ("function_declaration",
                      "generator_function_declaration",
                      "function_signature"):
@@ -1942,11 +2038,27 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str,
         elif ntype == "identifier":
             # A name being READ (not defined): a call callee, a value
             # passed to another function, a callback stored in a
-            # variable. Definition names are skipped via parent_type:
-            # the name of a function, variable, parameter or import is
-            # a binding, not a use — recording it would make every
-            # function look used and R5 would never fire.
-            if parent_type not in _JS_DEF_PARENT_TYPES:
+            # variable, a default parameter value
+            # (``function f(cb = helper)``), an object/array element,
+            # a JSX component. Definition names are skipped via
+            # _js_identifier_is_binding (parent type + field): the
+            # name of a function, variable or parameter is a binding,
+            # not a use — recording it would make every function look
+            # used and R5 would never fire. But the VALUE next to a
+            # binding (the right of ``cb = helper``, the value of
+            # ``const alias = helper``) is a real use.
+            if parent_type == "import_specifier":
+                pass  # both the source name and its alias bind here
+            elif parent_type == "export_specifier":
+                # ``export {helper}`` / ``export {helper as h}``: the
+                # name field is this module's own binding being
+                # exported (a use + public surface, so R5 must not
+                # call it dead); the alias is just the external name.
+                name_node = parent.child_by_field_name("name")
+                if name_node is not None and name_node.id == node.id:
+                    _note_name_use(table, file, node_text(node))
+                    _note_exported(table, file, node_text(node))
+            elif not _js_identifier_is_binding(parent, node):
                 _note_name_use(table, file, node_text(node))
         elif ntype == "shorthand_property_identifier":
             # `{detect}` in an object literal reads `detect`; in a
@@ -1970,16 +2082,42 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str,
                     source_names=_js_import_source_names(node_text(node)))
                 defined.update(names)
         elif ntype == "export_statement":
-            text_of = node_text(node)
-            for m in re.finditer(r"function\s+([A-Za-z_$][\w$]*)", text_of):
-                _note_exported(table, file, m.group(1))
-        elif ntype == "string":
+            # Every name this statement exports is public surface:
+            # ``export function f``, ``export const f = () => ...``,
+            # ``export class C``, ``export {f}`` (the specifier branch
+            # above) and ``export default f`` (the identifier branch
+            # records the use). The old code only saw exported
+            # function declarations, so an exported const arrow that
+            # nothing inside the project called read as dead (R5).
+            for child in node.children:
+                if child.type in (
+                    "function_declaration",
+                    "generator_function_declaration",
+                    "class_declaration",
+                    "abstract_class_declaration",
+                ):
+                    name_node = child.child_by_field_name("name")
+                    if name_node is not None:
+                        _note_exported(table, file, node_text(name_node))
+                elif child.type in ("lexical_declaration",
+                                    "variable_declaration"):
+                    for declarator in child.children:
+                        if declarator.type != "variable_declarator":
+                            continue
+                        name_node = declarator.child_by_field_name("name")
+                        if name_node is not None \
+                                and name_node.type == "identifier":
+                            _note_exported(
+                                table, file, node_text(name_node))
+        elif ntype in ("string", "template_string"):
+            # Template literals too: ``fetch(`https://host/v1/${id}`)``
+            # consumes the same old API as the quoted form.
             raw = node_text(node).strip("\"'`")
             _scan_string_for_sql_and_api(
                 raw, file, node.start_point[0] + 1, table
             )
         for child in node.children:
-            walk(child, current_func, ntype)
+            walk(child, current_func, node)
 
     t0 = time.monotonic()
     walk(tree.root_node)
