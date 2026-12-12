@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import re
 import sys
 import time
@@ -222,6 +223,19 @@ class SymbolTable:
     # revalidates its callers. Rebuilt by ``rebuild_derived``.
     reverse_imports: dict[str, set[str]] = field(default_factory=dict)
     name_callers: dict[str, set[str]] = field(default_factory=dict)
+    # --- Declared Python dependencies (B4 manifest awareness) ---
+    # Normalised (PEP 503) package names declared by ANY dependency
+    # manifest in the project: pyproject.toml (project, optional and
+    # dependency-group deps, at any depth — examples/*/pyproject.toml
+    # included), requirements*.txt, Pipfile / setup.cfg, and the
+    # resolved package lists of uv.lock / poetry.lock / Pipfile.lock
+    # (which also cover transitive deps). An import of a declared
+    # package is installed by the project's own setup, so B4 must
+    # not call it a missing module. Per-file attribution keeps the
+    # cache records lossless, like config_keys_by_file above.
+    declared_dependencies: set[str] = field(default_factory=set)
+    declared_dependencies_by_file: dict[str, set[str]] = field(
+        default_factory=dict)
 
     # -- per-file records (Phase 6, compact + serialisable) --------
     def file_record(self, rel: str) -> dict:
@@ -282,6 +296,8 @@ class SymbolTable:
             },
             "config_keys": sorted(self.config_keys_by_file.get(rel, set())),
             "db_tables": sorted(self.db_tables_by_file.get(rel, set())),
+            "declared_dependencies": sorted(
+                self.declared_dependencies_by_file.get(rel, set())),
             "js_fallback": rel in self.js_fallback_files,
         }
 
@@ -327,6 +343,9 @@ class SymbolTable:
             self.config_keys_by_file[rel] = set(record["config_keys"])
         if record.get("db_tables"):
             self.db_tables_by_file[rel] = set(record["db_tables"])
+        if record.get("declared_dependencies"):
+            self.declared_dependencies_by_file[rel] = set(
+                record["declared_dependencies"])
         if record.get("js_fallback") and rel not in self.js_fallback_files:
             self.js_fallback_files.append(rel)
         if rel not in self.files:
@@ -372,6 +391,7 @@ class SymbolTable:
         self.package_imports_by_file.pop(rel, None)
         self.config_keys_by_file.pop(rel, None)
         self.db_tables_by_file.pop(rel, None)
+        self.declared_dependencies_by_file.pop(rel, None)
         if rel in self.js_fallback_files:
             self.js_fallback_files.remove(rel)
         # Package-import entries are (file, line) pairs.
@@ -433,6 +453,9 @@ class SymbolTable:
             if self.config_keys_by_file else set()
         self.db_tables = set().union(*self.db_tables_by_file.values()) \
             if self.db_tables_by_file else set()
+        self.declared_dependencies = set().union(
+            *self.declared_dependencies_by_file.values()) \
+            if self.declared_dependencies_by_file else set()
         if self.package_imports_by_file:
             rebuilt_pkg: dict[str, list[tuple[str, int]]] = {}
             for rel, per_pkg in self.package_imports_by_file.items():
@@ -517,17 +540,50 @@ def _dataclass_dict(obj) -> dict:
 # Shared helpers
 # ---------------------------------------------------------------------------
 
-_SQL_RE = re.compile(
-    r"\b(SELECT|INSERT\s+INTO|UPDATE|DELETE\s+FROM)\b[^;]*?"
-    r"\bFROM\s+\"?`?\[?([A-Za-z_][\w$]*)\"?`?\]?",
+# A string is only treated as SQL when it has a real SQL shape.
+# The old patterns matched any "UPDATE <word>" / "... FROM <word>",
+# so the English docstring "Update a post if the current user is
+# the author." was read as UPDATE on table ``a`` (false R8).
+# Each statement kind now needs its defining clause:
+#   SELECT <cols> FROM <table>
+#   INSERT INTO <table> [(cols)] VALUES|SELECT|SET|DEFAULT ...
+#   UPDATE <table> SET <col> = ...
+#   DELETE FROM <table> [WHERE|RETURNING|USING|;|end]
+# and the table name may not be an English article/pronoun
+# ("delete from the list", "insert into a ..."). Docstrings are
+# additionally skipped at collection time (see _PythonCollector),
+# so prose never reaches these patterns from Python at all.
+_SQL_TABLE = (
+    r"(?:\"?`?\[?[A-Za-z_][\w$]*\"?`?\]?\.)?"
+    r"\"?`?\[?([A-Za-z_][\w$]*)\"?`?\]?"
+)
+_SQL_SELECT_RE = re.compile(
+    r"\bSELECT\s+(?:DISTINCT\s+|ALL\s+)?[^;]*?\bFROM\s+" + _SQL_TABLE,
+    re.IGNORECASE | re.DOTALL,
+)
+_SQL_INSERT_RE = re.compile(
+    r"\bINSERT\s+INTO\s+" + _SQL_TABLE
+    + r"\s*(?:\([^)]*\)\s*)?(?:VALUES|SELECT|SET|DEFAULT\s+VALUES|ON\s+CONFLICT)\b",
     re.IGNORECASE | re.DOTALL,
 )
 _SQL_UPDATE_RE = re.compile(
-    r"\bUPDATE\s+\"?`?\[?([A-Za-z_][\w$]*)", re.IGNORECASE
+    r"\bUPDATE\s+(?:OR\s+(?:IGNORE|REPLACE|ABORT|FAIL|ROLLBACK)\s+)?"
+    + _SQL_TABLE
+    + r"(?:\s+(?:AS\s+)?[A-Za-z_][\w$]*)?\s+SET\s+"
+    r"(?:\"?`?\[?[A-Za-z_][\w$]*\"?`?\]?\s*=|\()",
+    re.IGNORECASE | re.DOTALL,
 )
-_SQL_INSERT_RE = re.compile(
-    r"\bINSERT\s+INTO\s+\"?`?\[?([A-Za-z_][\w$]*)", re.IGNORECASE
+_SQL_DELETE_RE = re.compile(
+    r"\bDELETE\s+FROM\s+" + _SQL_TABLE
+    + r"(?:\s+(?:WHERE|RETURNING|USING)\b|\s*;|\s*$)",
+    re.IGNORECASE | re.DOTALL,
 )
+# Words that are never a table name in a real query but are exactly
+# what English prose puts after "from" / "into" / "update".
+_SQL_NON_TABLE_WORDS = {
+    "a", "an", "the", "this", "that", "these", "those", "it", "its",
+    "your", "our", "their", "his", "her", "my", "all", "any", "each",
+}
 _API_V1_RE = re.compile(r"/v1(/|$)")
 _CREATE_TABLE_RE = re.compile(
     r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"
@@ -550,21 +606,31 @@ def _note_exported(table: SymbolTable, file: str, name: str) -> None:
 
 
 def _scan_string_for_sql_and_api(text_value: str, file: str, line: int, table: SymbolTable):
-    """Record SQL-table and old-API uses found inside one string literal."""
-    for match in _SQL_RE.finditer(text_value):
-        statement = match.group(1).split()[0].upper()
-        table.sql_uses.append(
-            SqlUse(table=match.group(2), file=file, line=line, statement=statement)
-        )
-    for match in _SQL_UPDATE_RE.finditer(text_value):
-        if "UPDATE" in text_value.upper():
+    """Record SQL-table and old-API uses found inside one string literal.
+
+    Only real SQL shapes count (see the ``_SQL_*_RE`` patterns):
+    English prose that merely contains update / delete / select /
+    from is not a query. Each (statement, table) pair is recorded
+    once per string, however many patterns could see it.
+    """
+    seen: set[tuple[str, str]] = set()
+    for statement, pattern in (
+        ("SELECT", _SQL_SELECT_RE),
+        ("INSERT", _SQL_INSERT_RE),
+        ("UPDATE", _SQL_UPDATE_RE),
+        ("DELETE", _SQL_DELETE_RE),
+    ):
+        for match in pattern.finditer(text_value):
+            name = match.group(1)
+            if name.lower() in _SQL_NON_TABLE_WORDS:
+                continue
+            key = (statement, name.lower())
+            if key in seen:
+                continue
+            seen.add(key)
             table.sql_uses.append(
-                SqlUse(table=match.group(1), file=file, line=line, statement="UPDATE")
+                SqlUse(table=name, file=file, line=line, statement=statement)
             )
-    for match in _SQL_INSERT_RE.finditer(text_value):
-        table.sql_uses.append(
-            SqlUse(table=match.group(1), file=file, line=line, statement="INSERT")
-        )
     if _API_V1_RE.search(text_value) and (
         "http" in text_value or text_value.startswith("/")
     ):
@@ -768,9 +834,24 @@ def _is_overload_decorator(decorator_list) -> bool:
 class _PythonCollector(ast.NodeVisitor):
     """Walk one Python file and fill the shared SymbolTable."""
 
-    def __init__(self, table: SymbolTable, file: str):
+    def __init__(self, table: SymbolTable, file: str,
+                 tree: ast.Module | None = None):
         self.table = table
         self.file = file
+        # id()s of docstring constants (module / class / function):
+        # prose, never code — a docstring saying "Update a post if
+        # ..." must not be scanned for SQL or API URLs (false R8).
+        self._docstring_ids: set[int] = set()
+        if tree is not None:
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.Module, ast.ClassDef,
+                                     ast.FunctionDef,
+                                     ast.AsyncFunctionDef)):
+                    body = getattr(node, "body", [])
+                    if body and isinstance(body[0], ast.Expr) \
+                            and isinstance(body[0].value, ast.Constant) \
+                            and isinstance(body[0].value.value, str):
+                        self._docstring_ids.add(id(body[0].value))
         self._function_stack: list[FunctionDef] = []
         self._defined: set[str] = set()
         self._class_depth = 0  # >0 while visiting inside a class body
@@ -1095,7 +1176,7 @@ class _PythonCollector(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Constant(self, node: ast.Constant):
-        if isinstance(node.value, str):
+        if isinstance(node.value, str) and id(node) not in self._docstring_ids:
             _scan_string_for_sql_and_api(node.value, self.file, node.lineno, self.table)
 
     def finish(self):
@@ -1113,7 +1194,7 @@ def _collect_python_tree(table: SymbolTable, file: str, tree: ast.Module,
     twice.
     """
     t0 = time.monotonic()
-    collector = _PythonCollector(table, file)
+    collector = _PythonCollector(table, file, tree=tree)
     collector.visit(tree)
     collector.finish()
     if profiler is not None:
@@ -1139,33 +1220,96 @@ def _collect_python(table: SymbolTable, file: str, text: str, profiler=None):
 # JavaScript / TypeScript collection
 # ---------------------------------------------------------------------------
 
+# Reserved words are never identifiers: a "call" named await / yield /
+# typeof / new is the keyword, misparsed (e.g. Tree-sitter reads
+# ``await (await fetch(u))`` as a call to ``await``). Contextual
+# names that ARE valid identifiers (of, get, set, async, static as a
+# plain name) are deliberately absent.
 _JS_KEYWORDS = {
-    "if", "for", "while", "switch", "catch", "return", "function",
-    "typeof", "new", "delete", "void", "in", "of", "else", "do", "try",
-    "finally", "throw", "await", "yield", "class", "extends", "super",
+    "break", "case", "catch", "class", "const", "continue", "debugger",
+    "default", "delete", "do", "else", "export", "extends", "finally",
+    "for", "function", "if", "import", "in", "instanceof", "new",
+    "return", "super", "switch", "this", "throw", "try", "typeof",
+    "var", "void", "while", "with", "yield", "await", "enum",
+    "implements", "interface", "package", "private", "protected",
+    "public", "abstract", "boolean", "byte", "char", "double",
+    "final", "float", "goto", "int", "long", "native", "short",
+    "synchronized", "transient", "volatile",
 }
+JS_KEYWORDS = frozenset(_JS_KEYWORDS)
 
+# Names the platform provides without any import or definition.
+# Calling one is never an undefined function (R1) and its arity is
+# never the project's to check (R2). The old set missed most of
+# these — Mocha's before/after hooks, Node's setImmediate /
+# queueMicrotask, btoa/atob, encodeURI — which produced 99 false
+# R1 findings across two audited repos. Groups: ECMAScript
+# built-ins, Node globals, Web platform globals, and the globals
+# test runners inject (Mocha BDD/TDD, Jest, Jasmine, Vitest,
+# Cypress). rules.py imports this same set (JS_GLOBALS) so the
+# collector and the rules can never drift apart again.
 _JS_GLOBALS = {
-    "console", "document", "window", "fetch", "setTimeout", "setInterval",
-    "clearTimeout", "clearInterval", "require", "module", "exports",
-    "process", "Buffer", "JSON", "Math", "Object", "Array", "String",
-    "Number", "Boolean", "Promise", "Symbol", "Map", "Set", "Date",
-    "RegExp", "Error", "parseInt", "parseFloat", "isNaN", "isFinite",
-    "alert", "localStorage", "sessionStorage", "navigator", "location",
-    "history", "globalThis", "__dirname", "__filename",
-    "structuredClone",
+    # ECMAScript built-ins
+    "globalThis", "Infinity", "NaN", "undefined", "eval", "isFinite",
+    "isNaN", "parseFloat", "parseInt", "decodeURI", "decodeURIComponent",
+    "encodeURI", "encodeURIComponent", "escape", "unescape",
+    "Object", "Function", "Boolean", "Symbol", "Error",
+    "AggregateError", "EvalError", "RangeError", "ReferenceError",
+    "SyntaxError", "TypeError", "URIError", "Number", "BigInt",
+    "Math", "Date", "String", "RegExp", "Array", "Int8Array",
+    "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array",
+    "Int32Array", "Uint32Array", "Float16Array", "Float32Array",
+    "Float64Array", "BigInt64Array", "BigUint64Array", "ArrayBuffer",
+    "SharedArrayBuffer", "Atomics", "DataView", "JSON", "Promise",
+    "Map", "Set", "WeakMap", "WeakSet", "WeakRef",
+    "FinalizationRegistry", "Reflect", "Proxy", "Intl", "WebAssembly",
+    # Node.js globals
+    "Buffer", "process", "console", "setTimeout", "clearTimeout",
+    "setInterval", "clearInterval", "setImmediate", "clearImmediate",
+    "queueMicrotask", "structuredClone", "fetch", "Blob", "File",
+    "FormData", "Headers", "Request", "Response", "URL",
+    "URLSearchParams", "TextEncoder", "TextDecoder", "atob", "btoa",
+    "crypto", "performance", "Event", "EventTarget", "MessageChannel",
+    "MessagePort", "BroadcastChannel", "global", "__dirname",
+    "__filename", "require", "module", "exports",
+    # Web platform globals
+    "window", "self", "document", "navigator", "location", "history",
+    "localStorage", "sessionStorage", "alert", "confirm", "prompt",
+    "XMLHttpRequest", "HTMLElement", "Element", "Node", "CustomEvent",
+    "MutationObserver", "IntersectionObserver", "ResizeObserver",
+    "getComputedStyle", "matchMedia", "requestAnimationFrame",
+    "cancelAnimationFrame", "requestIdleCallback",
+    "cancelIdleCallback", "Image", "Audio", "Option", "Worker",
+    "WebSocket", "EventSource", "Notification", "DOMParser",
+    "XMLSerializer", "FileReader", "ReadableStream", "WritableStream",
+    "TransformStream", "AbortController", "AbortSignal",
+    "getSelection", "scrollTo", "scrollBy",
+    "postMessage", "addEventListener", "removeEventListener",
+    "dispatchEvent",
+    # Test-runner injected globals (Mocha BDD + TDD, Jest, Jasmine,
+    # Vitest, Cypress): the runner provides them, files never import
+    # them, so calling one is not an undefined function.
+    "describe", "xdescribe", "fdescribe", "context", "it", "xit",
+    "fit", "specify", "test", "xtest", "expect", "before", "after",
+    "beforeEach", "afterEach", "beforeAll", "afterAll", "suite",
+    "setup", "teardown", "suiteSetup", "suiteTeardown", "jest", "vi",
+    "spyOn", "jasmine", "pending", "fail", "cy", "Cypress", "QUnit",
+    # Module-system / runtime globals
+    "define", "requirejs", "Deno", "Bun",
 }
+JS_GLOBALS = frozenset(_JS_GLOBALS)
 
 # Parent node types under which a JS `identifier` is a DEFINITION
 # (binding) rather than a use — see the identifier branch of the
 # Tree-sitter walk in _collect_js_tree_sitter. Recording a definition
 # name as a use would make every function look used (R5 never fires).
 _JS_DEF_PARENT_TYPES = {
-    "function_declaration", "variable_declarator", "formal_parameters",
+    "function_declaration", "generator_function_declaration",
+    "function_signature", "variable_declarator", "formal_parameters",
     "parameters", "required_parameter", "optional_parameter",
     "rest_pattern", "assignment_pattern", "import_specifier",
-    "export_specifier", "class_declaration", "object_pattern",
-    "array_pattern",
+    "export_specifier", "class_declaration",
+    "abstract_class_declaration", "object_pattern", "array_pattern",
 }
 
 
@@ -1204,7 +1348,12 @@ def _collect_js_regex(table: SymbolTable, file: str, text: str,
     """
     _regex_t0 = time.monotonic() if profiler is not None else None
     defined: set[str] = set()
-    for match in re.finditer(r"\bfunction\s*\*?\s+([A-Za-z_$][\w$]*)\s*\(", text):
+    # ``function name(``, ``function* name(`` / ``function*name(``
+    # (generators — the old pattern required whitespace after the
+    # ``*``), ``async function`` and TS ``declare function`` ambient
+    # declarations all define the name.
+    for match in re.finditer(
+            r"\bfunction(?:\s*\*\s*|\s+)([A-Za-z_$][\w$]*)\s*\(", text):
         name = match.group(1)
         line = text.count("\n", 0, match.start()) + 1
         params, after_paren = _add_js_function(
@@ -1213,7 +1362,11 @@ def _collect_js_regex(table: SymbolTable, file: str, text: str,
         # parameter list (and return-type annotation) comes ``;``,
         # not ``{``.
         is_overload = _js_signature_has_no_body(text, after_paren)
-        table.functions[name][-1].is_overload = is_overload
+        funcdef = table.functions[name][-1]
+        funcdef.is_overload = is_overload
+        funcdef.min_args = _apply_jsdoc_optionality(
+            funcdef.min_args, params,
+            _jsdoc_optional_params(text, match.start()))
         defined.add(name)
         defined.update(params)
     for match in re.finditer(
@@ -1236,6 +1389,8 @@ def _collect_js_regex(table: SymbolTable, file: str, text: str,
             raw_params = []
         params, min_args, has_varargs, positional_count = _js_param_info(
             raw_params)
+        min_args = _apply_jsdoc_optionality(
+            min_args, params, _jsdoc_optional_params(text, match.start()))
         table.functions.setdefault(name, []).append(
             FunctionDef(name=name, file=file, line=line, params=params,
                         calls=[], has_varargs=has_varargs,
@@ -1245,6 +1400,15 @@ def _collect_js_regex(table: SymbolTable, file: str, text: str,
         defined.add(name)
         defined.update(params)
     for match in re.finditer(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\b", text):
+        defined.add(match.group(1))
+    # Class declarations and TS ambient declarations
+    # (``declare const x``, ``declare class Foo``) bind their name.
+    for match in re.finditer(
+            r"\bclass\s+([A-Za-z_$][\w$]*)", text):
+        defined.add(match.group(1))
+    for match in re.finditer(
+            r"\bdeclare\s+(?:const|let|var|class|namespace|module)\s+"
+            r"([A-Za-z_$][\w$]*)", text):
         defined.add(match.group(1))
     # Destructuring: `const {a, b: c} = x` / `const [x, y] = arr`
     # bind the listed names (same false-R1 fix as the Tree-sitter
@@ -1267,9 +1431,10 @@ def _collect_js_regex(table: SymbolTable, file: str, text: str,
         if name in _JS_KEYWORDS:
             continue
         start = match.start()
-        # Skip "function name(" — that is a definition, not a call.
-        before = text[max(0, start - 12):start]
-        if re.search(r"\bfunction\s*$", before):
+        # Skip "function name(" / "function* name(" — a definition,
+        # not a call.
+        before = text[max(0, start - 16):start]
+        if re.search(r"\bfunction\s*\*?\s*$", before):
             continue
         stripped_before = text[:start].rstrip()
         if stripped_before.endswith("."):
@@ -1377,6 +1542,52 @@ def _js_param_info(raw_params: list[str]) -> tuple[list[str], int, bool, int]:
         if not p.startswith("...") and "=" not in p
     )
     return names, min_args, has_varargs, positional_count
+
+
+def _jsdoc_optional_params(text: str, def_offset: int) -> set[str]:
+    """Parameter names a JSDoc block right before a definition marks
+    optional: ``@param {string} [fieldName]`` (also
+    ``[fieldName=default]`` and the Closure form ``@param {string=}
+    fieldName``). Such a parameter is not required, however the
+    signature is written — counting it as required made R2 flag
+    correct calls that omit it. Only the comment block immediately
+    preceding the definition counts: anything but declaration
+    keywords (``export`` / ``const`` / ``async`` ...) between the
+    comment and the definition means the comment belongs to
+    something else."""
+    prefix = text[:def_offset]
+    end = prefix.rfind("*/")
+    if end < 0:
+        return set()
+    start = prefix.rfind("/**", 0, end)
+    if start < 0:
+        return set()
+    gap = prefix[end + 2:]
+    if len(gap) > 160 or any(ch in gap for ch in ";{}()"):
+        return set()
+    block = prefix[start:end]
+    optional: set[str] = set()
+    for match in re.finditer(
+        r"@(?:param|arg|argument)\s+"
+        r"(?:\{([^}]*)\}\s*)?"
+        r"(\[[A-Za-z_$][\w$]*(?:=[^\]]*)?\]|[A-Za-z_$][\w$]*)",
+        block,
+    ):
+        type_part = (match.group(1) or "").strip()
+        name_part = match.group(2)
+        if name_part.startswith("["):
+            optional.add(name_part[1:].split("=")[0].rstrip("]").strip())
+        elif type_part.endswith("="):
+            optional.add(name_part)
+    return optional
+
+
+def _apply_jsdoc_optionality(min_args: int, params: list[str],
+                             optional: set[str]) -> int:
+    """Reduce a required-argument count by JSDoc-optional params."""
+    if not optional or min_args <= 0:
+        return min_args
+    return max(0, min_args - len(optional & set(params)))
 
 
 def _add_js_function(table, file, name, line, text, after_paren):
@@ -1555,15 +1766,37 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str,
             "utf-8", errors="replace"
         )
 
+    def jsdoc_min_args(node, params, min_args):
+        """min_args reduced by JSDoc-optional params (see
+        _jsdoc_optional_params). Only the last few KB before the
+        definition are decoded — the comment block sits there."""
+        start = node.start_byte
+        prefix = text_bytes[max(0, start - 8192):start].decode(
+            "utf-8", errors="replace")
+        return _apply_jsdoc_optionality(
+            min_args, params, _jsdoc_optional_params(prefix, len(prefix)))
+
     def walk(node, current_func: FunctionDef | None = None,
              parent_type: str | None = None):
         ntype = node.type
-        if ntype == "function_declaration":
+        if ntype in ("function_declaration",
+                     "generator_function_declaration",
+                     "function_signature"):
+            # generator_function_declaration: ``async function*
+            # name()`` — the old walk only knew function_declaration,
+            # so a generator's name read as undefined at every call
+            # (false R1). function_signature: a TS ambient
+            # declaration (``declare function name(...): void;``) or
+            # overload signature — it declares the name just the
+            # same. Both are hoisted/same-scope definitions: the
+            # defined set is whole-file, so a call textually before
+            # the definition resolves too.
             name_node = node.child_by_field_name("name")
             if name_node is not None:
                 name = node_text(name_node)
                 params, min_args, has_varargs, positional_count = _ts_params(
                     node, text_bytes)
+                min_args = jsdoc_min_args(node, params, min_args)
                 # A TypeScript overload signature has no body (no
                 # statement_block): it is one signature of the function,
                 # not a separate definition.
@@ -1588,11 +1821,13 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str,
             if name_node is not None and name_node.type == "identifier":
                 defined.add(node_text(name_node))
                 if value_node is not None and value_node.type in (
-                    "arrow_function", "function_expression", "function"
+                    "arrow_function", "function_expression", "function",
+                    "generator_function",
                 ):
                     name = node_text(name_node)
                     params, min_args, has_varargs, positional_count = _ts_params(
                         value_node, text_bytes)
+                    min_args = jsdoc_min_args(node, params, min_args)
                     funcdef = FunctionDef(
                         name=name, file=file,
                         line=node.start_point[0] + 1, params=params, calls=[],
@@ -1611,6 +1846,13 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str,
                 # read as undefined (false R1, e.g. meow `isRequired`).
                 defined.update(
                     _ts_pattern_bindings(name_node, text_bytes))
+        elif ntype in ("class_declaration", "abstract_class_declaration"):
+            # ``class Foo {}`` / ``declare class Foo {}`` binds Foo.
+            # Only the name is recorded (not a FunctionDef): a class
+            # is not a dead function when uncalled.
+            name_node = node.child_by_field_name("name")
+            if name_node is not None:
+                defined.add(node_text(name_node))
         elif ntype == "method_definition":
             # Class/object methods: `async race(createBodyPromise) {}`
             # — the walk had no method branch at all, so a method's
@@ -1656,7 +1898,11 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str,
             if func_node is not None:
                 if func_node.type == "identifier":
                     name = node_text(func_node)
-                    if name == "require" and args_node is not None:
+                    if name in _JS_KEYWORDS:
+                        # ``await (await fetch(u))`` parses as a call
+                        # to ``await``; a keyword is never a callee.
+                        pass
+                    elif name == "require" and args_node is not None:
                         for arg in args_node.children:
                             if arg.type == "string":
                                 _record_js_import(
@@ -1664,14 +1910,15 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str,
                                     node_text(arg).strip("\"'"),
                                     node.start_point[0] + 1,
                                 )
-                    table.calls.setdefault(file, []).append(CallSite(
-                        name=name, file=file,
-                        line=node.start_point[0] + 1,
-                        col=node.start_point[1], arg_count=arg_count,
-                        is_attribute=False,
-                    ))
-                    if current_func is not None:
-                        current_func.calls.append(name)
+                    if name not in _JS_KEYWORDS:
+                        table.calls.setdefault(file, []).append(CallSite(
+                            name=name, file=file,
+                            line=node.start_point[0] + 1,
+                            col=node.start_point[1], arg_count=arg_count,
+                            is_attribute=False,
+                        ))
+                        if current_func is not None:
+                            current_func.calls.append(name)
                 elif func_node.type == "member_expression":
                     prop = func_node.child_by_field_name("property")
                     if prop is not None:
@@ -1684,7 +1931,8 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str,
                         ))
                         if current_func is not None:
                             current_func.calls.append(name)
-        elif ntype in ("arrow_function", "function_expression", "function"):
+        elif ntype in ("arrow_function", "function_expression", "function",
+                       "generator_function"):
             # A bare callback (e.g. arr.every(x => x(v))): its parameters
             # are defined names, even though the function itself has no
             # name and is not the value of a variable declarator. (The
@@ -1716,8 +1964,10 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str,
             if src is not None:
                 module = node_text(src).strip("\"'")
                 names = _js_import_binding_names(node_text(node))
-                _record_js_import(table, file, module,
-                                  node.start_point[0] + 1, names=names)
+                _record_js_import(
+                    table, file, module, node.start_point[0] + 1,
+                    names=names,
+                    source_names=_js_import_source_names(node_text(node)))
                 defined.update(names)
         elif ntype == "export_statement":
             text_of = node_text(node)
@@ -1900,6 +2150,471 @@ def _ts_params(func_node, text_bytes: bytes) -> tuple[list[str], int, bool, int]
 
 
 # ---------------------------------------------------------------------------
+# Declared dependencies — dependency manifests (B4)
+# ---------------------------------------------------------------------------
+#
+# B4 used to flag every import that was neither stdlib, nor a project
+# file, nor installed in the scanner's own environment. That made a
+# project's declared third-party dependencies look like missing
+# modules (81 false findings in the 2026-12-12 audit: werkzeug /
+# blinker / celery declared in pyproject.toml, chardet / trio /
+# trustme in requirements.txt, zstandard in optional-dependencies).
+# The manifests are now parsed into the table: an import satisfied
+# by a declared package is installed by the project's own setup and
+# is not missing. Manifests are collected from the discovered file
+# list AND by a bounded walk of the root, because discovery only
+# lists exact manifest names (requirements.txt / pyproject.toml) —
+# requirements-dev.txt, requirements/base.txt and nested example
+# manifests must count too. Vendored trees are excluded: a vendored
+# package's manifest does not declare anything for this project.
+
+_MANIFEST_NAMES = {
+    "pyproject.toml", "Pipfile", "Pipfile.lock", "uv.lock",
+    "poetry.lock", "setup.cfg", "setup.py",
+}
+_MANIFEST_PRUNE_DIRS = {
+    ".git", ".hg", ".svn", "node_modules", ".venv", "venv",
+    "__pycache__", ".tox", ".mypy_cache", ".pytest_cache", ".eggs",
+    "vendor", "vendors", "third_party", "third-party", ".idea",
+}
+
+
+def _normalize_package_name(name: str) -> str:
+    """PEP 503 normalisation: lower-case, runs of -_. become -."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _requirement_name(spec: str) -> str | None:
+    """Package name from one requirement spec, or None.
+
+    ``werkzeug>=3.1``, ``celery[redis]==5.2.7``, ``name @ https://…``
+    and ``name; python_version < "3.12"`` all yield the name.
+    Editable / path / URL specs without an ``#egg=`` fragment name
+    no package and yield None.
+    """
+    spec = spec.strip().strip(",")
+    if not spec or spec.startswith((".", "/", "-")):
+        return None
+    egg = re.search(r"[#&]egg=([A-Za-z0-9._-]+)", spec)
+    if egg:
+        return _normalize_package_name(egg.group(1))
+    if "://" in spec or spec.startswith(("git+", "hg+", "svn+", "bzr+")):
+        return None
+    match = re.match(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?", spec)
+    if not match:
+        return None
+    return _normalize_package_name(match.group(0))
+
+
+def _is_manifest_rel(rel: str) -> bool:
+    path = Path(rel)
+    if any(part in _MANIFEST_PRUNE_DIRS for part in path.parts[:-1]):
+        return False
+    name = path.name
+    if name in _MANIFEST_NAMES:
+        return True
+    if (name.startswith(("requirements", "constraints"))
+            and name.endswith(".txt")):
+        return True
+    # requirements/base.txt, requirements/dev.txt, ...
+    return path.parent.name == "requirements" and name.endswith(".txt")
+
+
+def _discover_manifests(root: Path, listed: list[str]) -> list[str]:
+    """Manifest paths (relative POSIX) from the file list + a walk."""
+    found = {Path(f).as_posix() for f in listed if _is_manifest_rel(f)}
+    if root.is_dir():
+        def walk(directory: Path, depth: int) -> None:
+            if depth > 8 or len(found) > 500:
+                return
+            try:
+                entries = sorted(os.scandir(directory),
+                                 key=lambda e: e.name)
+            except OSError:
+                return
+            for entry in entries:
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        if entry.name not in _MANIFEST_PRUNE_DIRS:
+                            walk(Path(entry.path), depth + 1)
+                    elif entry.is_file(follow_symlinks=False):
+                        rel = Path(entry.path).relative_to(root).as_posix()
+                        if _is_manifest_rel(rel):
+                            found.add(rel)
+                except OSError:
+                    continue
+        walk(root, 0)
+    return sorted(found)
+
+
+def _parse_requirements_text(text: str) -> tuple[set[str], list[str]]:
+    """(declared names, -r/-c include paths) from a requirements file."""
+    names: set[str] = set()
+    includes: list[str] = []
+    # Join backslash continuations (hash-pinned files wrap lines).
+    text = re.sub(r"\\\n\s*", " ", text)
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        line = line.split(" #", 1)[0].strip()
+        if not line:
+            continue
+        include = re.match(
+            r"(?:-r|--requirement|-c|--constraint)(?:\s+|=)(\S+)", line)
+        if include:
+            includes.append(include.group(1))
+            continue
+        if line.startswith("-"):
+            # -e <path-or-url>, --index-url ..., --hash=... : only an
+            # #egg= fragment names a package here.
+            egg = re.search(r"[#&]egg=([A-Za-z0-9._-]+)", line)
+            if egg:
+                names.add(_normalize_package_name(egg.group(1)))
+            continue
+        name = _requirement_name(line)
+        if name:
+            names.add(name)
+    return names, includes
+
+
+def _toml_loads(text: str):
+    """Parsed TOML dict, or None when no TOML parser is available."""
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # Python < 3.11
+        try:
+            import tomli as tomllib  # type: ignore[no-redef]
+        except ModuleNotFoundError:
+            return None
+    try:
+        return tomllib.loads(text)
+    except Exception:
+        return None
+
+
+def _names_from_specs(specs) -> set[str]:
+    names: set[str] = set()
+    if isinstance(specs, (list, tuple)):
+        for spec in specs:
+            if isinstance(spec, str):
+                name = _requirement_name(spec)
+                if name:
+                    names.add(name)
+    return names
+
+
+def _parse_pyproject_text(text: str) -> set[str]:
+    """Declared names from pyproject.toml (PEP 621 + poetry/uv/pdm)."""
+    data = _toml_loads(text)
+    if data is None:
+        # No TOML parser: dependency arrays only — quoted requirement
+        # specs inside a ``dependencies = [...]`` block.
+        names: set[str] = set()
+        for block in re.finditer(
+                r"dependencies\s*=\s*\[(.*?)\]", text, re.DOTALL):
+            for spec in re.findall(r"""["']([^"']+)["']""", block.group(1)):
+                name = _requirement_name(spec)
+                if name:
+                    names.add(name)
+        return names
+    names = set()
+    project = data.get("project") or {}
+    if isinstance(project.get("name"), str):
+        # The project itself: examples importing the package by name
+        # are importing something the project provides.
+        names.add(_normalize_package_name(project["name"]))
+    names |= _names_from_specs(project.get("dependencies"))
+    optional = project.get("optional-dependencies") or {}
+    if isinstance(optional, dict):
+        for specs in optional.values():
+            names |= _names_from_specs(specs)
+    groups = data.get("dependency-groups") or {}
+    if isinstance(groups, dict):
+        for specs in groups.values():
+            names |= _names_from_specs(specs)
+    build = data.get("build-system") or {}
+    names |= _names_from_specs(build.get("requires"))
+    tool = data.get("tool") or {}
+    poetry = tool.get("poetry") or {}
+    for section in (poetry.get("dependencies"),
+                    poetry.get("dev-dependencies")):
+        if isinstance(section, dict):
+            names |= {_normalize_package_name(k) for k in section
+                      if k.lower() != "python"}
+    poetry_groups = poetry.get("group") or {}
+    if isinstance(poetry_groups, dict):
+        for group in poetry_groups.values():
+            section = (group or {}).get("dependencies")
+            if isinstance(section, dict):
+                names |= {_normalize_package_name(k) for k in section
+                          if k.lower() != "python"}
+    uv = tool.get("uv") or {}
+    names |= _names_from_specs(uv.get("dev-dependencies"))
+    pdm = tool.get("pdm") or {}
+    pdm_dev = pdm.get("dev-dependencies") or {}
+    if isinstance(pdm_dev, dict):
+        for specs in pdm_dev.values():
+            names |= _names_from_specs(specs)
+    return names
+
+
+def _parse_lockfile_text(name: str, text: str) -> set[str]:
+    """Resolved package names from uv.lock / poetry.lock /
+    Pipfile.lock — the full resolved set, transitive deps included."""
+    if name == "Pipfile.lock":
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return set()
+        names: set[str] = set()
+        for section in ("default", "develop"):
+            entries = data.get(section)
+            if isinstance(entries, dict):
+                names |= {_normalize_package_name(k) for k in entries}
+        return names
+    data = _toml_loads(text)
+    if data is not None:
+        names = set()
+        for package in data.get("package") or []:
+            if isinstance(package, dict) \
+                    and isinstance(package.get("name"), str):
+                names.add(_normalize_package_name(package["name"]))
+        return names
+    return {_normalize_package_name(m.group(1)) for m in re.finditer(
+        r"^name\s*=\s*\"([^\"]+)\"", text, re.MULTILINE)}
+
+
+def _parse_pipfile_text(text: str) -> set[str]:
+    data = _toml_loads(text)
+    if data is None:
+        return set()
+    names: set[str] = set()
+    for section in ("packages", "dev-packages"):
+        entries = data.get(section)
+        if isinstance(entries, dict):
+            names |= {_normalize_package_name(k) for k in entries}
+    return names
+
+
+def _parse_setup_cfg_text(text: str) -> set[str]:
+    import configparser
+
+    parser = configparser.ConfigParser(interpolation=None, strict=False)
+    try:
+        parser.read_string(text)
+    except configparser.Error:
+        return set()
+    names: set[str] = set()
+    for section, option in (("options", "install_requires"),
+                            ("options.extras_require", None)):
+        if not parser.has_section(section):
+            continue
+        values = [parser.get(section, option)] if option else [
+            value for _key, value in parser.items(section)]
+        for value in values:
+            for line in value.splitlines():
+                name = _requirement_name(line)
+                if name:
+                    names.add(name)
+    metadata_name = parser.get("metadata", "name", fallback=None)
+    if metadata_name:
+        names.add(_normalize_package_name(metadata_name.strip()))
+    return names
+
+
+def _parse_setup_py_text(text: str) -> set[str]:
+    """Requirement specs inside install_requires / extras_require
+    literals in setup.py. The file is read, never executed."""
+    names: set[str] = set()
+    for block in re.finditer(
+            r"(?:install_requires|extras_require|tests_require)\s*=\s*"
+            r"(\[.*?\]|\{.*?\})", text, re.DOTALL):
+        for spec in re.findall(r"""["']([^"']+)["']""", block.group(1)):
+            name = _requirement_name(spec)
+            if name:
+                names.add(name)
+    return names
+
+
+def _collect_declared_dependencies(table: SymbolTable, root: Path,
+                                   listed: list[str]) -> None:
+    """Parse every dependency manifest under *root* into the table.
+
+    Fills ``declared_dependencies_by_file`` (the union is rebuilt by
+    ``rebuild_derived``). Requirements ``-r`` includes are followed
+    (bounded, cycle-safe, never escaping the root).
+    """
+    queue = _discover_manifests(root, listed)
+    seen: set[str] = set()
+    while queue and len(seen) <= 500:
+        rel = queue.pop(0)
+        if rel in seen:
+            continue
+        seen.add(rel)
+        try:
+            path = root / rel
+            if path.stat().st_size > 32 * 1024 * 1024:
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        name = Path(rel).name
+        if name == "pyproject.toml":
+            declared = _parse_pyproject_text(text)
+        elif name in ("uv.lock", "poetry.lock", "Pipfile.lock"):
+            declared = _parse_lockfile_text(name, text)
+        elif name == "Pipfile":
+            declared = _parse_pipfile_text(text)
+        elif name == "setup.cfg":
+            declared = _parse_setup_cfg_text(text)
+        elif name == "setup.py":
+            declared = _parse_setup_py_text(text)
+        else:  # requirements*.txt and anything they include
+            declared, includes = _parse_requirements_text(text)
+            for include in includes:
+                target = (Path(rel).parent / include).as_posix()
+                # Normalise ./ and ../ without leaving the root.
+                parts: list[str] = []
+                escaped = False
+                for part in target.split("/"):
+                    if part in ("", "."):
+                        continue
+                    if part == "..":
+                        if parts:
+                            parts.pop()
+                        else:
+                            escaped = True
+                    else:
+                        parts.append(part)
+                if not escaped and parts:
+                    queue.append("/".join(parts))
+        if declared:
+            table.declared_dependencies_by_file[rel] = declared
+
+
+# Import name -> package(s) that provide it, where they differ.
+# The mechanism is general (normalised-name match first); this map
+# covers the well-known mismatches a name match cannot see.
+_IMPORT_PACKAGE_ALIASES: dict[str, set[str]] = {
+    "PIL": {"pillow"}, "yaml": {"pyyaml"}, "bs4": {"beautifulsoup4"},
+    "sklearn": {"scikit-learn"}, "cv2": {
+        "opencv-python", "opencv-python-headless",
+        "opencv-contrib-python"},
+    "Crypto": {"pycryptodome", "pycrypto"},
+    "Cryptodome": {"pycryptodomex"}, "dateutil": {"python-dateutil"},
+    "attr": {"attrs"}, "dotenv": {"python-dotenv"}, "jwt": {"pyjwt"},
+    "magic": {"python-magic"}, "serial": {"pyserial"},
+    "usb": {"pyusb"}, "OpenGL": {"pyopengl"}, "gi": {"pygobject"},
+    "cairo": {"pycairo"}, "wx": {"wxpython"},
+    "slugify": {"python-slugify"},
+    "Levenshtein": {"python-levenshtein", "levenshtein"},
+    "MySQLdb": {"mysqlclient"},
+    "psycopg2": {"psycopg2", "psycopg2-binary"},
+    "fitz": {"pymupdf"}, "docx": {"python-docx"},
+    "pptx": {"python-pptx"}, "telegram": {"python-telegram-bot"},
+    "discord": {"discord-py"}, "github": {"pygithub"},
+    "gitlab": {"python-gitlab"}, "jose": {"python-jose"},
+    "nacl": {"pynacl"}, "OpenSSL": {"pyopenssl"},
+    "ldap": {"python-ldap"}, "snappy": {"python-snappy"},
+    "bson": {"pymongo"}, "gridfs": {"pymongo"}, "dns": {"dnspython"},
+    "whois": {"python-whois"}, "socks": {"pysocks"},
+    "pkg_resources": {"setuptools"}, "google": {"protobuf"},
+    "mpl_toolkits": {"matplotlib"}, "skimage": {"scikit-image"},
+    "imageio": {"imageio"}, "win32api": {"pywin32"},
+    "win32con": {"pywin32"}, "pythoncom": {"pywin32"},
+    "pywintypes": {"pywin32"}, "et_xmlfile": {"et-xmlfile"},
+    "flask_cors": {"flask-cors"}, "rest_framework": {
+        "djangorestframework"},
+}
+
+# Namespace-package roots: a declared ``google-cloud-storage`` /
+# ``azure-identity`` / ``zope.interface`` provides the ``google`` /
+# ``azure`` / ``zope`` top-level import.
+_NAMESPACE_ROOTS = {
+    "google", "azure", "zope", "repoze", "backports", "jaraco",
+    "sphinxcontrib", "ruamel",
+}
+
+# Well-known transitive dependencies, used only when no lockfile
+# resolved the full set: declaring the parent installs these, so
+# importing one is not a missing module (sniffio via anyio was an
+# audited false B4). Lockfiles, when present, are exact and make
+# this map redundant.
+_KNOWN_TRANSITIVE_DEPS: dict[str, set[str]] = {
+    "anyio": {"sniffio", "idna", "typing-extensions"},
+    "trio": {"sniffio", "attrs", "outcome", "sortedcontainers", "idna"},
+    "flask": {"werkzeug", "jinja2", "itsdangerous", "click",
+              "blinker", "markupsafe"},
+    "django": {"asgiref", "sqlparse"},
+    "requests": {"urllib3", "certifi", "charset-normalizer", "idna"},
+    "httpx": {"anyio", "certifi", "httpcore", "idna"},
+    "httpcore": {"certifi", "h11"},
+    "celery": {"kombu", "billiard", "vine", "click",
+               "python-dateutil", "tzdata"},
+    "kombu": {"amqp", "vine", "tzdata"},
+    "pytest": {"iniconfig", "packaging", "pluggy", "pygments"},
+    "fastapi": {"starlette", "pydantic", "typing-extensions"},
+    "starlette": {"anyio"},
+    "pydantic": {"annotated-types", "pydantic-core",
+                 "typing-extensions"},
+    "sqlalchemy": {"greenlet", "typing-extensions"},
+    "pandas": {"numpy", "python-dateutil", "pytz", "tzdata"},
+    "scikit-learn": {"numpy", "scipy", "joblib", "threadpoolctl"},
+    "matplotlib": {"numpy", "pillow", "pyparsing", "python-dateutil",
+                   "fonttools", "cycler", "contourpy", "kiwisolver",
+                   "packaging"},
+    "beautifulsoup4": {"soupsieve"},
+    "uvicorn": {"click", "h11"},
+    "cryptography": {"cffi"},
+    "paramiko": {"cryptography", "bcrypt", "pynacl"},
+    "boto3": {"botocore", "s3transfer"},
+    "botocore": {"urllib3", "python-dateutil", "jmespath"},
+    "aiohttp": {"aiohappyeyeballs", "aiosignal", "attrs",
+                "frozenlist", "multidict", "propcache", "yarl"},
+    "yarl": {"idna", "multidict", "propcache"},
+    "gunicorn": {"packaging"},
+    "jinja2": {"markupsafe"},
+    "werkzeug": {"markupsafe"},
+    "click": set(),
+    "scrapy": {"twisted", "cssselect", "parsel", "w3lib", "cryptography"},
+    "twisted": {"attrs", "automat", "constantly", "hyperlink",
+                "incremental", "typing-extensions", "zope-interface"},
+}
+
+
+def declared_import_names(declared: set[str]) -> set[str]:
+    """Normalised top-level import names satisfied by *declared*.
+
+    Expands the declared package set with well-known transitive
+    dependencies, then maps each package to the import name(s) it
+    provides (its own normalised name, alias-map entries, and
+    namespace roots). B4 checks an import's normalised top level
+    against this set.
+    """
+    expanded = set(declared)
+    frontier = set(declared)
+    for _ in range(3):
+        nxt: set[str] = set()
+        for package in frontier:
+            nxt |= _KNOWN_TRANSITIVE_DEPS.get(package, set())
+        nxt -= expanded
+        if not nxt:
+            break
+        expanded |= nxt
+        frontier = nxt
+    names = set(expanded)
+    for import_name, packages in _IMPORT_PACKAGE_ALIASES.items():
+        if packages & expanded:
+            names.add(_normalize_package_name(import_name))
+    for package in expanded:
+        for root_name in _NAMESPACE_ROOTS:
+            if package.startswith(root_name + "-"):
+                names.add(root_name)
+    return names
+
+
+# ---------------------------------------------------------------------------
 # Config keys and DB tables
 # ---------------------------------------------------------------------------
 
@@ -2067,6 +2782,13 @@ def build(root: str | Path, files, all_files=None, profiler=None,
         profiler.add("config_tables", (time.monotonic() - t0) * 1000.0,
                      files=len(rel_files))
 
+    # Declared dependencies from every manifest in the project
+    # (B4): parsed from disk on every build — manifests are few,
+    # and an incremental build (changed files only) must still see
+    # the whole project's declarations.
+    _collect_declared_dependencies(
+        table, root, rel_files + list(table.all_files))
+
     # Resolve is_local for every recorded import now that all files known.
     for rel, imports in table.imports.items():
         for imp in imports:
@@ -2101,5 +2823,8 @@ __all__ = [
     "resolve_local_import",
     "js_local_target",
     "resolved_local_target",
+    "declared_import_names",
+    "JS_GLOBALS",
+    "JS_KEYWORDS",
     "build",
 ]

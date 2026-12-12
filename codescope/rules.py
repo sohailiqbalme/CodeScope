@@ -35,11 +35,15 @@ from .config import BANNED_FUNCTIONS, DEPRECATED_PACKAGES
 from .models import Finding, dedup_findings
 from .parser import parse_js, parse_python
 from .symbol_table import (
+    JS_GLOBALS as _JS_GLOBALS,
+    JS_KEYWORDS as _JS_KEYWORDS,
     ImportResolver,
+    declared_import_names as _declared_import_names,
     js_local_target as _js_local_target,
     resolve_local_import as _resolve_local_import,
     resolved_local_target as _resolved_local_target,
 )
+from .symbol_table import _normalize_package_name
 
 if TYPE_CHECKING:
     from .symbol_table import SymbolTable
@@ -70,19 +74,12 @@ _MODULE_DUNDERS = {
 
 _PYTHON_BUILTINS |= _MODULE_DUNDERS
 
-_JS_GLOBALS = {
-    "console", "document", "window", "fetch", "setTimeout", "setInterval",
-    "clearTimeout", "clearInterval", "require", "module", "exports",
-    "process", "Buffer", "JSON", "Math", "Object", "Array", "String",
-    "Number", "Boolean", "Promise", "Symbol", "Map", "Set", "WeakMap",
-    "WeakSet", "Date", "RegExp", "Error", "parseInt", "parseFloat",
-    "isNaN", "isFinite", "encodeURIComponent", "decodeURIComponent",
-    "alert", "localStorage", "sessionStorage", "navigator", "location",
-    "history", "globalThis", "__dirname", "__filename",
-    # Test-framework globals (entry points, not project functions).
-    "describe", "it", "test", "expect", "beforeEach", "afterEach",
-    "beforeAll", "afterAll", "jest",
-}
+# _JS_GLOBALS / _JS_KEYWORDS come from symbol_table (single source):
+# ECMAScript + Node + Web built-ins and test-runner globals
+# (Mocha's before/after/describe/it, Jest, ...). The incomplete
+# copy that used to live here produced 99 false R1 findings in the
+# 2026-12-12 audit. Keywords (await, yield, ...) are never callees,
+# so R1/R2 skip them even if a cached record holds such a call site.
 
 # Function names that are entry points, not dead code even if uncalled.
 _ENTRY_POINT_NAMES = {
@@ -288,6 +285,8 @@ def rule_r1_undefined_function(table: SymbolTable) -> list[Finding]:
             if site.is_attribute:
                 continue
             name = site.name
+            if name in _JS_KEYWORDS:
+                continue  # await/yield/... misparsed as a call
             if name in allowed or name in _PYTHON_BUILTINS or name in _JS_GLOBALS:
                 continue
             if name.startswith("__") and name.endswith("__"):
@@ -357,7 +356,14 @@ def rule_r2_wrong_arg_count(table: SymbolTable,
     - the defining file and the calling file are in the same
       connected component of the local-import graph (as R3): a call
       in ``src/`` cannot resolve to a same-named helper in an
-      ``examples/`` program that nothing imports, and vice versa.
+      ``examples/`` program that nothing imports, and vice versa;
+    - there is no same-file definition of the name (nested ones
+      included): a bare call resolves to the local definition
+      first, never to a same-named function in another file (a
+      local ``const done = (value, isRejected) => ...`` is not the
+      0-argument ``done`` in a sibling adapter). When the calling
+      file imports the name from a specific project file, that
+      file's definition is the one checked.
 
     Same-file mismatches are B3's job. Arity must be unambiguous
     (no *args/**kwargs, defaults handled via min/max args).
@@ -365,26 +371,55 @@ def rule_r2_wrong_arg_count(table: SymbolTable,
     findings: list[Finding] = []
     files = list(table.files)
     component = _import_components(table, files, resolver=resolver)
+    # {calling file: {binding name: defining file}} for names the
+    # file imports from another project file — that definition, not
+    # a same-named one elsewhere, is what the call resolves to.
+    imported_from: dict[str, dict[str, tuple[str, str]]] = {}
+    for file in files:
+        for imp in table.imports.get(file, []):
+            target = _resolved_local_target(file, imp, table, resolver, files)
+            if target is None or target == file:
+                continue
+            for index, binding in enumerate(imp.names):
+                original = imp.source_names[index] \
+                    if index < len(imp.source_names) else binding
+                imported_from.setdefault(file, {})[binding] = (
+                    target, original)
     for file, sites in table.calls.items():
         for site in sites:
             if site.is_attribute or site.arg_count is None:
+                continue
+            if site.name in _JS_KEYWORDS:
                 continue
             if site.name in _PYTHON_BUILTINS or site.name in _JS_GLOBALS:
                 continue
             if site.locally_bound:
                 continue
+            imported = imported_from.get(file, {}).get(site.name)
+            def_name = imported[1] if imported else site.name
+            all_defs = table.functions.get(def_name, [])
+            # Prefer the local definition: any same-file definition
+            # that a bare call could resolve to (top-level or
+            # nested, not a method) shadows every same-named
+            # definition in other files.
+            if any(d.file == file and not d.is_method for d in all_defs):
+                continue  # same-file definition: B3 handles it
             defs = [
-                d for d in table.functions.get(site.name, [])
+                d for d in all_defs
                 if not d.is_method and not d.is_nested
             ]
             if not defs:
                 continue
-            if any(d.file == file for d in defs):
-                continue  # same-file definition: B3 handles it
-            reachable = [
-                d for d in defs
-                if component.get(d.file, -1) == component.get(file, -2)
-            ]
+            source_file = imported[0] if imported else None
+            if source_file is not None:
+                reachable = [d for d in defs if d.file == source_file]
+                if not reachable:
+                    continue  # imported, but defined elsewhere/externally
+            else:
+                reachable = [
+                    d for d in defs
+                    if component.get(d.file, -1) == component.get(file, -2)
+                ]
             if not reachable:
                 continue  # no import path: cannot be this definition
             arities = {(d.min_args, _max_args(d), d.has_varargs) for d in reachable}
@@ -786,6 +821,11 @@ def rule_r5_dead_function(table: SymbolTable) -> list[Finding]:
             continue
         for funcdef in defs:
             if funcdef.is_method or funcdef.is_nested or funcdef.decorated:
+                continue
+            if funcdef.is_overload:
+                # A TS ambient/overload signature (declare function
+                # ...) has no body to be dead; the implementation
+                # or the platform provides it.
                 continue
             if Path(funcdef.file).name.startswith("test_") or funcdef.file.endswith("_test.py"):
                 continue
@@ -1355,8 +1395,16 @@ def rule_b4_missing_import(table: SymbolTable,
     Stdlib modules, modules installed in this environment, files that
     exist in the project, and modules whose dotted path matches a
     project file by suffix (``complex.cli`` -> ``.../complex/cli.py``)
-    are fine. Relative imports are resolved against the importing
-    file's folder.
+    are fine. So are packages the project declares in a dependency
+    manifest (pyproject.toml incl. optional / dependency-group deps
+    and nested example manifests, requirements*.txt, Pipfile,
+    setup.cfg, lockfiles — see symbol_table's manifest parsing):
+    declaring a package is how it gets installed, so it is not a
+    missing module. Import-name/package-name mismatches (PIL for
+    pillow, yaml for pyyaml) and known transitive deps (sniffio via
+    anyio) are honoured. Relative imports are resolved against the
+    importing file's folder. A truly undeclared, uninstalled import
+    still fires.
 
     Speed (Phase 3, Hot Fix 3): the old code scanned every file per
     import (``any(... for f in file_set)`` — O(imports x files)) and
@@ -1367,6 +1415,10 @@ def rule_b4_missing_import(table: SymbolTable,
     """
     findings: list[Finding] = []
     stdlib = set(getattr(sys, "stdlib_module_names", set()))
+    # Import names satisfied by the project's declared dependencies
+    # (manifests parsed into the table; see declared_import_names).
+    declared_imports = _declared_import_names(
+        getattr(table, "declared_dependencies", set()) or set())
     # Existence is judged against every file on disk, vendored files
     # included: a module that exists in the working copy (e.g. fmt's
     # vendored support/docopt.py) is not missing just because no
@@ -1446,6 +1498,8 @@ def rule_b4_missing_import(table: SymbolTable,
             top = imp.module.split(".")[0]
             if top in stdlib:
                 continue
+            if _normalize_package_name(top) in declared_imports:
+                continue  # declared in a manifest: installed, not missing
             # A dotted path that matches a project file by suffix is a
             # package import that works when its parent is on sys.path:
             # 'complex.cli' -> 'examples/complex/complex/cli.py',
