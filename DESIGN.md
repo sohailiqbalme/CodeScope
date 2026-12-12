@@ -452,19 +452,30 @@ in the normalizer, still universal rules only.
   __table_args__/StyleSheet.create arguments), hook/framework
   binding lines, dunder config, listener registration, bare
   JSX boolean attributes are declaration; super()/t()/
-  active-guard lines are idiom. Cluster drops are by
+  active-guard lines are idiom. Round 4c: multi-line named
+  imports parse for the stable-capture proof; a block
+  comment inside a declaration continuation no longer
+  desyncs the classifier; config/data and arrow-handler
+  openers are declaration; fetch-effect frame, retry/reset,
+  generic error-construction and bare member-return lines
+  are idiom. Cluster drops are by
   substance, not ratio: no identical logic line,
   field-declaration-dominated ORM/type surface, or a small
   idiom fragment (≤1 effective code line in ≤6 identical
-  lines, one pair) — with exemptions that keep real units:
-  JSX form-field/button clones (≥4 identical JSX lines in ≥6;
-  also exempt from the generic-shape pair bars that silently
-  ate verified-true JSX clones), mirrored-API methods,
-  error-class boilerplate clusters (≥4 regions, once at Low),
-  large declaration surfaces (zero identical code), and
-  config/data surfaces (dict mapping, theme tokens).
-- **jscpd severity scale (round 4b, pinned at the boundaries
-  in `tests/test_round4b_jscpd.py`)**: Medium is earned by
+  lines, one pair, or ≤1 identical executable line in any
+  number of regions) — with exemptions that keep real
+  units: JSX form-field/button clones (≥4 identical JSX
+  lines incl. ≥2 opening/attribute lines in ≥6, dense and
+  near-identical at cluster level; closing-tags-only
+  fragments drop), config/style surface units (≥6 identical
+  config lines in ≥8 at ratio ≥0.7), mirrored-API methods
+  (≥2 signature lines — a kwargs call tail is not one),
+  error-class boilerplate clusters (≥4 regions with ≥2
+  identical executable lines, once at Low), and large
+  declaration surfaces (below).
+- **jscpd severity scale (rounds 4b–4c, pinned at the
+  boundaries in `tests/test_round4b_jscpd.py` and
+  `tests/test_round4c_residuals.py`)**: Medium is earned by
   exact-common substance AND density together, by any one
   path — (A) substantive: ≥8 identical effective code lines
   (identifier-normalised counts at token ratio ≥0.8), ratio
@@ -473,14 +484,19 @@ in the normalizer, still universal rules only.
   (A') absolute: ≥15 identical effective code lines at ratio
   ≥0.35, Medium even inside a longer span; (B) dense unit:
   ≥15 identical non-comment lines forming one unit at ratio
-  ≥0.7, ≥half identical, ≥3 code lines, not field-declaration
+  ≥0.7, ≥half identical, ≥4 code lines or a JSX unit (a
+  fetch-effect frame / simple API wrappers carry ≤3 once
+  frame idiom is excluded and are Low), not field-declaration
   scaffold unless a JSX unit (a copied error class or
   pill-row is Medium although its frame lines are
   declaration-shaped); (C) small logic: ≥5 code lines
   dominating a ≥9-line identical span at ratio ≥0.75; or a
   large declaration surface (≥16 identical declaration lines
-  in ≥20 identical lines at ratio ≥0.75, zero identical
-  code). Everything else is Low — in particular scaffold-heavy
+  in ≥20 identical lines at ratio ≥0.75, identical code at
+  most max(2, declaration/8) — a ~96-line token/style
+  surface is Medium even with a few code-shaped lines,
+  while a single-button style or small type/ORM surface
+  stays Low/dropped). Everything else is Low — in particular scaffold-heavy
   spans whose identical lines are a minority of the span
   (screen scaffold is Low however long the claimed span), and
   exact clones of ≤10 lines with fewer than 5 dominating code

@@ -3,6 +3,42 @@
 History of the build, the test rounds, and the fixes. The README describes
 the project as it is now; this file records how it got there.
 
+## 2026-12-12 — Audit round 4c: final siftly residuals fixed
+
+Final re-scan after round 4b (same tree): 292 → 281 findings,
+Critical 0, High 0, Medium 63, Low 218, no warnings. The
+remaining residuals fixed by universal mechanism, each pinned
+both directions in `tests/test_round4c_residuals.py` (19 new
+tests), no check deleted: Biome missing-dependency now parses
+multi-line named imports, so a local function capturing only
+imports + useState setters drops (capturing state/prop still
+fires); jscpd classifier no longer desyncs on a block comment
+inside a declaration continuation (the rest of the file read
+as comment), config/data and arrow-handler openers are
+declaration, and fetch-effect frame / retry-reset / generic
+error-construction / bare member-return lines are idiom.
+Stats gain jsx_open/config_decl/signature subcounts: a JSX
+unit needs opening/attribute lines (closing-tags-only
+fragments drop) and exempts the no-code-present cluster
+clause when dense/near-identical, restoring pure-JSX token
+field/button and retry-button clones at Low; a config/style
+surface unit restores at Low; mirrored-API requires signature
+lines, so a kwargs call tail drops; a small fragment with at
+most one identical executable line drops in any number of
+regions (import + `_utc_now`), while the error-class unit
+with ≥2 keeps once at Low. Severity: a large identical
+declaration/config surface stays Medium with a few code-shaped
+lines (code ≤ max(2, declaration/8) — theme tokens and a
+verbatim ~46-line StyleSheet block Medium, single-button
+style and small type/ORM surfaces Low/dropped), and the
+dense-unit path requires ≥4 code lines or a JSX unit, so
+fetch-effect frame clusters and simple API wrappers are Low
+while error class, pill-row, mirrored constants+effect and
+submit logic stay Medium. Full suite **763 passed** (was
+744); samples Standard **13/8/15** unchanged. Local commits
+only — not pushed; re-scan of the audited repo is Sohail's
+call after the report.
+
 ## 2026-12-12 — Audit round 4b: siftly re-scan residuals fixed
 
 Re-scan after round 4 (same tree): 360 → 292 findings,
