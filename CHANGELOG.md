@@ -3,6 +3,28 @@
 History of the build, the test rounds, and the fixes. The README describes
 the project as it is now; this file records how it got there.
 
+## 2026-12-12 — 10-repo audit round 3: fresh repos, false Criticals fixed
+
+Same method on 10 never-tuned repos (starlette, attrs, koa, lodash,
+got, chi, rack, guzzle, serilog, jackson-core): every finding at
+every severity verified at its real file:line. Before: 5,984
+findings including **8 false Criticals and 1 wrong-severity High**
+(rack fixture SYNTAX + Rails rules on non-models, got
+`export type *` parser rejection, chi `path.Clean` routing,
+guzzle dev Dockerfile), plus false Medium/Low from vendored/
+fixture linting, jscpd docstring clones, `_examples/` context,
+own-rule scope gaps, F1 location/usage errors — and a silent
+Biome OOM on lodash reported as a clean scan. After universal
+root-cause fixes and re-verification: **zero false findings on
+all 10 repos except 11 documented-class Low test writes on chi**;
+Biome now completes on lodash; tool failures surface as warnings
++ skipped checks, never silent; Trivy offline fallback on
+registry 429. Original 6 audit repos re-scanned with no
+regression (Critical/High 0 false, documented leftovers
+unchanged). Full suite **677 passed** (was 534); samples 13/8/15.
+Full audit: `codescope-10-repo-audit-2026-12-12.md` in the goal
+files; raw evidence under `~/workspace/audit-2026-12-12/ten-repo*/`.
+
 ## 2026-12-12 — Medium/Low audit round 2: 6,115 findings verified, flat Medium fixed
 
 Same 6 repos, same method as the Critical/High round, applied to
