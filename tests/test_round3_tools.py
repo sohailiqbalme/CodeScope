@@ -683,7 +683,9 @@ def test_trivy_dockerfile_dev_image_caps(tmp_path):
             {"ID": "DS-0026", "Severity": "LOW", "Title": "no healthcheck"},
         ]}])
     by_id = {f.rule_id: f for f in kept}
-    assert by_id["DS-0002"].severity == "High"
+    # Round 4: DS-0002 (root user) is container hardening,
+    # capped at Medium even for a service image — still reported.
+    assert by_id["DS-0002"].severity == "Medium"
     assert "DS-0026" in by_id
 
 

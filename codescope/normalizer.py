@@ -1695,6 +1695,60 @@ def _semgrep_mechanism(check_id: str, rel_path: str, line: int,
             return True, None, ""
         return False, None, ""
 
+    # --- round 4 mechanism checks ----------------------------------
+    # Logger credential disclosure matched the WORD token, not a
+    # logged secret (round 4): a log line saying the token is
+    # redacted (with ``del token`` just above), and an LLM
+    # token COUNT formatted ``tokens=%d``. Drop only when the
+    # mechanism is proven absent: redaction/deletion wording or
+    # a numeric count format, AND no credential-named value is
+    # actually passed to the logger (bare/attribute argument or
+    # f-string interpolation). Logging the credential itself
+    # keeps full severity however the message is worded.
+    if "credential" in cid and (
+            "logger" in cid or "logging" in cid
+            or "disclosure" in cid or "leak" in cid):
+        zone = "\n".join(lines[line - 1:line + 7]) if line else ""
+        before = "\n".join(lines[max(0, line - 4):line - 1])
+        credential = (r"(?:access_token|refresh_token|auth_token"
+                      r"|api_key|apikey|private_key|password"
+                      r"|passwd|secret|credentials?|token)")
+        interpolated = any(
+            re.search(rf"\b{credential}\b", expr)
+            for expr in re.findall(r"\{([^{}]*)\}", zone))
+        code_only = re.sub(
+            r"\"\"\"(?:.|\n)*?\"\"\"|'''(?:.|\n)*?'''"
+            r"|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'",
+            '""', zone)
+        passed = re.search(rf"\b{credential}\b", code_only)
+        redacted = re.search(
+            r"(?i)\bredact(?:ed|ion|s)?\b|\bmasked\b"
+            r"|\bnot logged\b|\bnever log\b", zone + "\n" + before)
+        deleted = re.search(rf"(?m)^\s*del\s+{credential}\b", before)
+        numeric_count = re.search(
+            r"\btokens?\s*[:=]\s*%[-+0-9.]*[dif]\b", zone) or (
+            re.search(r"\btokens?\b", zone)
+            and re.search(r"\btokens?_(?:used|count|total)\b",
+                          code_only))
+        if (redacted or deleted or numeric_count) \
+                and not passed and not interpolated:
+            return True, None, ""
+        return False, None, ""
+
+    # len(QUERY.all()) -> QUERY.count() advice does not apply to
+    # INSERT/UPDATE/DELETE ... RETURNING: there is no query
+    # object to count with, and the returned ids are the point
+    # (round 4: counting rows actually inserted). A plain
+    # SELECT .all() keeps the finding.
+    if "len-all-count" in cid or (
+            "len" in cid and "count" in cid
+            and "sqlalchemy" in cid):
+        zone = "\n".join(lines[max(0, line - 3):line + 5])
+        if ".returning(" in zone and ".all()" in zone \
+                and re.search(r"\blen\s*\(", zone):
+            return True, None, ""
+        return False, None, ""
+
     return False, None, ""
 
 
@@ -2607,6 +2661,18 @@ def _parse_trivy(data: dict, root: Path) -> list[Finding]:
                 raw_severity, "Low" if context else None)
             message = mis.get("Title") or mis.get("Description") \
                 or "Misconfiguration"
+            # DS-0002 (image runs as root) is container
+            # hardening, not an exploitable defect on its own:
+            # High overstates it (round 4: three real root
+            # Dockerfiles, honest Medium). Capped at Medium
+            # universally — still reported, and the dev-image /
+            # context Low caps below still apply on top.
+            if rule_id == "DS-0002" \
+                    and _SEVERITY_RANK[severity] \
+                    > _SEVERITY_RANK["Medium"]:
+                severity = "Medium"
+                message += (" [container-hardening: severity "
+                            "capped at Medium]")
             if context:
                 message += _context_label(context, "Low", raw_severity)
             fix = mis.get("Resolution") or ""
@@ -2682,6 +2748,49 @@ def _parse_gitleaks(data, root: Path) -> list[Finding]:
     return findings
 
 
+# Ruff severity by rule-code family (round 4: I001 import-sort
+# and E501 line-length reported Medium, the same flat-mapping
+# failure Biome's category caps fixed). Style/format families
+# are Low: pycodestyle E/W (except E9 runtime/syntax), isort I,
+# pydocstyle D, naming N, pyupgrade UP, comprehension C4,
+# simplify SIM, and the other convention families below, plus
+# pylint convention/refactor (PLC/PLR/PLW) and pyflakes-style
+# unused import/variable/placeholder (F401/F841/F541).
+# Correctness and security families keep Medium or above:
+# pyflakes F (undefined names F82x/F63x High, as before),
+# bugbear B, bandit S, pylint error PLE, E9, and every family
+# not listed as style — an unknown code is never assumed style.
+_RUFF_STYLE_FAMILIES = frozenset({
+    "E", "W", "I", "D", "N", "UP", "C4", "SIM", "COM", "Q",
+    "ISC", "ICN", "PIE", "RET", "TD", "FIX", "ERA", "ARG",
+    "PERF", "EM", "PLC", "PLR", "PLW", "A", "TID", "TCH",
+    "PTH", "DTZ", "FA", "FLY", "FURB", "INT", "LOG", "G",
+    "INP", "SLOT",
+})
+_RUFF_STYLE_CODES = frozenset({"F401", "F841", "F541"})
+
+
+def _ruff_severity(code: str) -> tuple[str, str]:
+    """(severity, category) for one Ruff rule code."""
+    if code == "E999":
+        return "Critical", "error"
+    if code.startswith(("F82", "F63")):
+        return "High", "error"  # undefined name / assertion tuple
+    if code in _RUFF_STYLE_CODES:
+        return "Low", "warning"
+    # Family = leading letters (C4, flake8-comprehensions, is
+    # the one family whose name carries its digit).
+    family = "C4" if (code or "").startswith("C4") else (
+        re.match(r"[A-Z]+", code or "").group(0)
+        if re.match(r"[A-Z]+", code or "") else "")
+    # E9xx is pycodestyle's runtime/syntax band, not style.
+    if family in _RUFF_STYLE_FAMILIES and not code.startswith("E9"):
+        return "Low", "warning"
+    if code.startswith(("F", "E9")):
+        return "Medium", "error"
+    return "Medium", "warning"
+
+
 def _parse_ruff(data, root: Path) -> list[Finding]:
     findings: list[Finding] = []
     items = data if isinstance(data, list) else []
@@ -2692,14 +2801,7 @@ def _parse_ruff(data, root: Path) -> list[Finding]:
         rel_path = _rel(item.get("filename"), root)
         if code == "E999" and is_fixture_data_path(rel_path):
             continue  # intentionally-invalid fixture data, not a defect
-        if code == "E999":
-            severity, category = "Critical", "error"
-        elif code.startswith("F82") or code.startswith("F63"):
-            severity, category = "High", "error"
-        elif code.startswith(("F", "E9")):
-            severity, category = "Medium", "error"
-        else:
-            severity, category = "Medium", "warning"
+        severity, category = _ruff_severity(code)
         line = int(loc.get("row") or 0)
         message = item.get("message") or code
         if code == "E999":
@@ -2750,7 +2852,12 @@ _BIOME_CATEGORY_CAPS = {
     "assist": "Low",            # organizeImports etc: mechanical
     "lint/style": "Low",        # (dropped earlier; cap kept for clarity)
     "lint/a11y": "Low",         # accessibility, not a runtime bug
-    "lint/complexity": "Medium",
+    # Complexity rules are simplification/style suggestions
+    # (noImportantStyles, noForEach, useless-*): round 4 found
+    # noImportantStyles at Medium while every sibling complexity
+    # rule was individually capped Low — the category cap is
+    # Low, so no complexity rule escapes it again.
+    "lint/complexity": "Low",
     "lint/performance": "Medium",
     "lint/suspicious": "Medium",
     "lint/correctness": "Medium",
@@ -3333,6 +3440,127 @@ def _biome_false_idiom(rule_id: str, message: str, rel_path: str,
                     continue
                 if tag_re.search(text):
                     return True  # framework root element in use
+        return False
+    # --- round 4 proven-false idioms -------------------------------
+    if rule_name == "useExhaustiveDependencies":
+        # Extra trigger dependencies are a legitimate idiom: a
+        # dep listed precisely so the effect re-runs when it
+        # changes (attempt / reloadNonce / view counters) is not
+        # a bug, however unnecessary Biome finds it (round 4:
+        # 17/17 false). The missing-dependency variant is the
+        # real bug class and keeps firing — unless the developer
+        # already suppressed it with the standard ESLint comment
+        # (12 intentional omissions carried
+        # ``eslint-disable react-hooks/exhaustive-deps`` plus an
+        # explanation; CodeScope must honour in-code suppressions
+        # for the corresponding rule, next-line, same-line,
+        # inside-the-hook, and file-level forms).
+        if "more dependencies than necessary" in (message or ""):
+            return True
+        lines = _file_lines(root, rel_path)
+        if not lines or line < 1:
+            return False
+        suppression = re.compile(
+            r"eslint-disable(?:-next-line|-line)?\b[^*\n]*"
+            r"react-hooks/exhaustive-deps")
+        # File-level disable above the hook, not re-enabled.
+        above = lines[:line - 1]
+        disabled_at = [i for i, text in enumerate(above)
+                       if suppression.search(text)
+                       and "eslint-disable-next-line" not in text
+                       and "eslint-disable-line" not in text]
+        if disabled_at and not any(
+                "eslint-enable" in text
+                and "react-hooks/exhaustive-deps" in text
+                for text in above[disabled_at[-1]:]):
+            return True
+        # Same line, the line above (disable-next-line), and
+        # anywhere inside the hook up to its dependency array
+        # closing — bounded by the next hook call so a later
+        # hook's suppression cannot silence this one.
+        if line >= 2 and suppression.search(lines[line - 2]):
+            return True  # eslint-disable-next-line above the hook
+        # Scan the hook call itself: parenthesis balance from
+        # the flagged line bounds it, so a neighbouring hook's
+        # suppression (or its disable-next-line comment) cannot
+        # silence this one.
+        depth = 0
+        seen_open = False
+        for index in range(line - 1, min(len(lines), line + 200)):
+            text = lines[index]
+            if suppression.search(text):
+                return True
+            depth += text.count("(") - text.count(")")
+            seen_open = seen_open or "(" in text
+            if seen_open and depth <= 0:
+                break  # hook call closed
+        return False
+    if rule_name in ("useValidAnchor", "noNoninteractiveTabindex",
+                     "useAriaPropsSupportedByRole",
+                     "noReactNativeRawText"):
+        lines = _file_lines(root, rel_path)
+        if not lines or line < 1:
+            return False
+        # The flagged element's opening tag, which may span
+        # lines: from the flagged line through its closing ">".
+        tag_lines = []
+        for text in lines[line - 1:line + 8]:
+            tag_lines.append(text)
+            if ">" in text:
+                break
+        tag = "\n".join(tag_lines)
+        if rule_name == "useValidAnchor":
+            # A skip link href="#main-content" whose target id
+            # exists in the same file is canonical anchor use,
+            # not a button substitute (round 4). An anchor with
+            # no href, a bare "#", or a missing target keeps
+            # firing.
+            href = re.search(
+                r"""href\s*=\s*(?:\{\s*)?["']#([\w-]+)["']""", tag)
+            if href:
+                target = re.escape(href.group(1))
+                text = "\n".join(lines)
+                return bool(re.search(
+                    rf"""id\s*=\s*(?:\{{\s*)?["']{target}["']""",
+                    text))
+            return False
+        if rule_name == "noNoninteractiveTabindex":
+            # tabIndex={0} + role="region" + an accessible name
+            # is the keyboard-focusable scroll-region pattern —
+            # correct a11y, not a tab-stop on a static element
+            # (round 4). Without the region role or the name it
+            # keeps firing.
+            return bool(
+                re.search(r"tabIndex\s*=\s*(?:\{\s*0\s*\}|[\"']0[\"'])",
+                          tag)
+                and re.search(
+                    r"""role\s*=\s*(?:\{\s*)?["']region["']""", tag)
+                and re.search(r"aria-(?:label|labelledby)\s*=", tag))
+        if rule_name == "useAriaPropsSupportedByRole":
+            # Biome judged the aria prop against the element's
+            # IMPLICIT role, but a dynamic role={...} (a prop
+            # defaulting to "region", a header->heading mapping)
+            # means the rendered role is not statically the one
+            # Biome assumed (round 4). A static role, or no role
+            # at all, keeps firing.
+            return bool(re.search(r"\brole\s*=\s*\{", tag))
+        # noReactNativeRawText: text inside a custom wrapper
+        # component whose name ends in Text (ThemedText renders
+        # RN Text) is not raw text outside a Text tag — Biome
+        # only recognises the literal <Text> (round 4). Text in
+        # a View/other component keeps firing.
+        wrapper = re.compile(r"<([A-Z][A-Za-z0-9]*Text)\b")
+        flagged_text = lines[line - 1] if line <= len(lines) else ""
+        named = wrapper.search(flagged_text)
+        if named and named.group(1) != "Text":
+            return True
+        for text in reversed(lines[max(0, line - 5):line - 1]):
+            named = wrapper.search(text)
+            if named and named.group(1) != "Text" \
+                    and f"</{named.group(1)}>" not in text:
+                return True
+            if re.search(r"</[A-Z][A-Za-z0-9]*>", text):
+                break
         return False
     # --- round 2 proven-false idioms -------------------------------
     flagged = _flagged_line(root, rel_path, line)

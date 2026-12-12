@@ -61,16 +61,21 @@ def test_biome_assist_is_low_not_critical(tmp_path):
 
 
 def test_biome_lint_categories_capped_at_medium(tmp_path):
-    """correctness/suspicious/complexity/performance: Medium at most,
-    even when Biome reports severity=error (was Critical)."""
+    """correctness/suspicious/performance: Medium at most, even
+    when Biome reports severity=error (was Critical). Complexity
+    is Low at most (round 4: noImportantStyles escaped the Low
+    its sibling complexity rules already had)."""
     _write(tmp_path, "lib/util.js", "var x = 1;\n")
     for category in ("lint/correctness/noUnusedVariables",
                      "lint/suspicious/noExplicitAny",
-                     "lint/complexity/noForEach",
                      "lint/performance/noDelete"):
         findings = _biome(tmp_path, "lib/util.js", category)
         assert len(findings) == 1, category
         assert findings[0].severity == "Medium", category
+    findings = _biome(tmp_path, "lib/util.js",
+                      "lint/complexity/noForEach")
+    assert len(findings) == 1
+    assert findings[0].severity == "Low"
 
 
 def test_biome_style_like_rules_are_low(tmp_path):
