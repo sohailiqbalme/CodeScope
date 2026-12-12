@@ -3,6 +3,43 @@
 History of the build, the test rounds, and the fixes. The README describes
 the project as it is now; this file records how it got there.
 
+## 2026-12-12 — Audit round 4d: siftly jscpd churn fixed
+
+Re-scan after round 4c (same tree): 281 → 278 findings,
+Critical 0, High 0, Medium 59, Low 219, no warnings; the
+named 4c residuals resolved, but 4c side effects needed one
+narrow pass, each change pinned both directions in
+`tests/test_round4d_jscpd.py` (26 new tests) against the
+target shape and the shapes resolved in rounds 4/4b/4c.
+Classifier desyncs were the root of the understated
+Mediums: bare quoted string-list entries read as import
+paths (mirrored known-ids data ate the constants+effect
+unit), call chains/openers read as bare signatures and an
+arrow-IIFE opener started a declaration continuation over
+its body (in-flight-cache and submit-handler bodies read
+as declaration). Small argument/prop units (≥2 identical
+argument lines carrying real values in a 4–8-line clone at
+ratio ≥0.85) restore at Low — a create_user call, a
+QualityFlag construction, an ErrorState prop block — while
+the same-name passthrough kwargs tail and import+`_utc_now`
+still drop; a JSX button unit with an asymmetric style
+prop restores at Low, closing-tags-only still drops.
+Severity: the dense-unit path no longer earns Medium
+spread over ≥7 regions (the resurfaced effect-cleanup
+frame cluster is Low once; pill-row pair stays Medium),
+and small-logic density counts identical executable lines
+(dense unavailable-branch/error-handler clones Medium;
+simple wrappers and the request helper stay Low).
+Clustering: tiling is near-contiguous only and containment
+is textual, so a distinct-text submit handler inside a
+style cluster's spans survives while same-text fragments
+dedup; a cluster anchored on a small fragment re-anchors
+to its substantive unit pair (verbatim StyleSheet Medium
+at its own pair, fragment locations pruned). Full suite
+**789 passed** (was 763); samples Standard **13/8/15**
+unchanged. Local commits only — not pushed; re-scan of the
+audited repo is Sohail's call after the report.
+
 ## 2026-12-12 — Audit round 4c: final siftly residuals fixed
 
 Final re-scan after round 4b (same tree): 292 → 281 findings,

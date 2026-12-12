@@ -458,7 +458,17 @@ in the normalizer, still universal rules only.
   desyncs the classifier; config/data and arrow-handler
   openers are declaration; fetch-effect frame, retry/reset,
   generic error-construction and bare member-return lines
-  are idiom. Cluster drops are by
+  are idiom. Round 4d classifier desyncs fixed: a bare
+  quoted line is an import path only in the leading
+  boilerplate/import block (string-list entries are
+  duplicated data); call chains/openers (`void foo().then(`,
+  `void foo(id, {`) are not bare signatures; an arrow-IIFE
+  opener does not start a declaration continuation over its
+  body. Cluster tiling is near-contiguous only (deep span
+  overlap is containment, decided by duplicated text, so a
+  distinct-text clone inside a larger cluster's spans
+  survives), and a cluster anchored on a small fragment
+  re-anchors to its substantive unit pair. Cluster drops are by
   substance, not ratio: no identical logic line,
   field-declaration-dominated ORM/type surface, or a small
   idiom fragment (≤1 effective code line in ≤6 identical
@@ -466,16 +476,23 @@ in the normalizer, still universal rules only.
   number of regions) — with exemptions that keep real
   units: JSX form-field/button clones (≥4 identical JSX
   lines incl. ≥2 opening/attribute lines in ≥6, dense and
-  near-identical at cluster level; closing-tags-only
-  fragments drop), config/style surface units (≥6 identical
-  config lines in ≥8 at ratio ≥0.7), mirrored-API methods
+  near-identical at cluster level, or ≥6 JSX lines incl. ≥3
+  opening/attribute lines in ≥8 at ratio ≥0.6 when one side
+  carries extra style lines; closing-tags-only fragments
+  drop), config/style surface units (≥6 identical config
+  lines in ≥8 at ratio ≥0.7), small argument/prop units
+  (≥2 identical argument lines carrying real values in a
+  4–8-line clone at ratio ≥0.85, Low; a same-name
+  passthrough kwargs tail carries none and drops),
+  mirrored-API methods
   (≥2 signature lines — a kwargs call tail is not one),
   error-class boilerplate clusters (≥4 regions with ≥2
   identical executable lines, once at Low), and large
   declaration surfaces (below).
-- **jscpd severity scale (rounds 4b–4c, pinned at the
-  boundaries in `tests/test_round4b_jscpd.py` and
-  `tests/test_round4c_residuals.py`)**: Medium is earned by
+- **jscpd severity scale (rounds 4b–4d, pinned at the
+  boundaries in `tests/test_round4b_jscpd.py`,
+  `tests/test_round4c_residuals.py` and
+  `tests/test_round4d_jscpd.py`)**: Medium is earned by
   exact-common substance AND density together, by any one
   path — (A) substantive: ≥8 identical effective code lines
   (identifier-normalised counts at token ratio ≥0.8), ratio
@@ -489,8 +506,14 @@ in the normalizer, still universal rules only.
   frame idiom is excluded and are Low), not field-declaration
   scaffold unless a JSX unit (a copied error class or
   pill-row is Medium although its frame lines are
-  declaration-shaped); (C) small logic: ≥5 code lines
-  dominating a ≥9-line identical span at ratio ≥0.75; or a
+  declaration-shaped), and not spread over ≥7 regions (the
+  same frame/JSX boilerplate in many places reports once at
+  Low; paths A/A' and large declaration surfaces are exempt
+  from that cap); (C) small logic: ≥5 effective code lines
+  dominating a ≥9-line identical span at ratio ≥0.75, with
+  density counted in identical executable lines (a verbatim
+  small unit's frame lines are part of the copy; ≤4-code
+  wrappers/request helpers stay Low); or a
   large declaration surface (≥16 identical declaration lines
   in ≥20 identical lines at ratio ≥0.75, identical code at
   most max(2, declaration/8) — a ~96-line token/style
