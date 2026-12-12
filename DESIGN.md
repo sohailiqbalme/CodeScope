@@ -286,6 +286,153 @@ production-code detection is undiminished. Universal rules only:
   synthetic, both directions for every fix (false/test-context
   must not fire Critical/High; true/production MUST still fire).
 
+Medium/Low round 2 (same 6 repos, every Medium/Low verified;
+root cause was flat Medium): severity now scales with substance
+in the normalizer, still universal rules only.
+- jscpd: Medium only for substantial duplication (≥8 substantive
+  executable lines, or ≥10 lines with ≥5 substantive; blank/
+  comment/docstring/import/brace/annotation/signature-param/
+  kwarg lines are not substantive). Comment-dominated clones
+  with no logic (shared Javadoc) and trivial token clones drop;
+  signature/docstring parity stays Low. Overlapping fragments
+  (same file pair) and pairwise reports of one clone class
+  (near-identical anchor) cluster into ONE finding listing the
+  other locations. Example/benchmark/sandbox/docs context caps
+  Low labelled; test files still drop entirely.
+- Lizard: CCN 16–19 Low, ≥20 Medium (CCN 16 no longer equals
+  CCN 53); test/example/docs context caps Low labelled, incl.
+  Go test-helper packages (import "testing", not *_test.go).
+  `sandbox/`/`playground/`/`benchmarks/` dirs and
+  `*Benchmark.*` files count as example context everywhere.
+- Biome: named style/idiom rules cap Low regardless of category
+  (useOptionalChain, useArrowFunction, noArguments,
+  noThisInStatic, noGlobalIsFinite/IsNan, useRegexLiterals,
+  noDocumentCookie, noRedundantUseStrict, unused parameters,
+  noThenProperty, noUseless* simplifications — full list with
+  reasons in `_BIOME_RULE_CAPS`); noExplicitAny/noBannedTypes
+  Low only in `.d.ts` declaration files (Medium in
+  implementation TS); unused catch bindings Low (unused
+  variables stay Medium). Proven-false idioms drop: 'use
+  strict' in CommonJS (module type from extension, ESM syntax,
+  nearest package.json "type"; ESM keeps it Low), safe
+  `Object.prototype.<m>.call(...)` form, destructured/parameter
+  Object.prototype members (not globals), chained
+  `var x = module.exports = …` export, documented enum aliases,
+  and the var-redeclaration scope bug (unused / used-before-
+  declaration on a redeclared or parameter+var binding that is
+  actually used). Intentional thenables cannot be distinguished
+  from accidental ones generally: kept at Low.
+- Semgrep: same-mechanism insecure-HTTP rules canonicalise to
+  one `insecure-http-request` finding per location; cooldown /
+  minimum-release-age hardening rules cap Low; mechanism checks
+  drop proven-safe shapes — cookie flags assigned from config,
+  request cookies (AddCookie), express-session/cookie-session
+  safe defaults (no-domain/no-expires/no-httponly/no-path;
+  no-secure still fires for express-session), escaped or
+  JSON/object response writes, readdir-name / literal-filename /
+  startsWith-guarded path joins, assertion-only TLS bypass,
+  http.Agent (not a server), literal-first-arg console format
+  strings, read-only prototype-pollution traversals, bidi
+  characters as data/escaped form, and developer `#nosec`
+  suppression (incl. math/rand use sites). Weak-hash (HMAC/
+  nonce/checksum role), eval/exec of a developer-named file,
+  and deserialisation unescape cap Low; the unsafe shapes keep
+  full severity. Known limitations, stated plainly: wildcard
+  postMessage to self (token polyfill) and static-identifier
+  response writes cannot be proven safe generally and stay
+  reported; math/rand without suppression stays Medium.
+- Truthfulness: reported paths keep leading-dot segments
+  (`.github/workflows/…`, `.npmrc` — `_rel` stripped them), and
+  cap labels say "severity capped at X" only when the cap
+  actually lowered the severity, else "severity ceiling X".
+- Regression tests: `tests/test_medium_low_tools.py`, synthetic,
+  both directions (false/shape case drops or caps; true
+  production case MUST still fire at full severity).
+- F1 future-error (future.py): a declared version spec is parsed
+  as what it is — exact pin, range, or non-registry — per
+  ecosystem (PEP 440, npm semver, Cargo caret-default, Ruby ~>,
+  Composer ^/~, Maven intervals, Go exact). Only exact pins say
+  "pinned at"; a range that already allows the latest release
+  produces NO finding (nothing to upgrade), a range excluding
+  latest is Low worded with the constraint; sibling lockfiles
+  resolve ranges to "locked at X" (ambiguous multi-version
+  resolutions are left unresolved, never guessed). Outdatedness
+  is weaker than vulnerability, so F1 caps one step below the
+  advisory model: deprecated/yanked+used High runtime / Medium
+  dev / Low test-docs-example; exact pin a major behind Medium
+  runtime, Low in every non-runtime scope; within-major Low;
+  stale (>2y, no release) Low on its own, and stale-at-latest
+  wording says no newer version exists. Scope is read from the
+  manifests themselves (requirements.txt section comments and
+  filename, pyproject extras, package.json/composer/Cargo dev
+  sections, Gemfile groups, pom scope, path context) and capped
+  findings carry truthful labels. Regression tests:
+  `tests/test_medium_low_future.py`.
+- Own rules (rules.py): the same path-context cap now applies
+  at the single `_finding` choke point — R1–R10 + B1–B6 in
+  test/fixture/example/docs paths cap Low with the round-1
+  label, sharing `normalizer.path_context` so the definitions
+  cannot drift; label only when severity is actually lowered;
+  SYNTAX exempt (Critical anywhere). R3 only fires when a
+  definition can actually enter a common namespace (JS/TS:
+  exported from its module; Python: not underscore-private
+  outside `__all__`/imports; decorated registry entries reached
+  qualified do not collide; shared-importer/star shapes still
+  fire). R10 requires an absolute URL (scheme+host or //host)
+  with a /v1/ segment — own relative routes and test strings
+  never fire — and no longer asserts a shutdown date. R5
+  reference tracking is field-aware in the JS Tree-sitter walk
+  (default-parameter values, assignment values, destructuring
+  defaults are uses; `export {x}`/export const/class recorded
+  as exported). Regression tests:
+  `tests/test_medium_low_own_rules.py`.
+- Re-verification fixes (stream D, same round): OSV/Trivy dedup
+  identity is advisory+package+version+manifest — the scope
+  label in a vulnerability message is always "severity ceiling
+  X" (truthful whether or not the cap bound that tool's native
+  rating), never severity-dependent wording that breaks dedup.
+  An unrecognised requirements section header ("# Packaging"
+  after "# Documentation") resets scope to the file default
+  instead of inheriting the previous section (both the
+  normalizer and F1 read sections identically; a long
+  explanatory note under a header keeps its scope). F1 labels
+  say "severity ceiling X" when the base severity was already
+  at/below the cap, "capped at X" only when actually lowered.
+  jscpd scaffold clones drop: at most one substantive line
+  present, none of it actually identical between the sides,
+  the rest comment/import frame plus at most a mandated
+  signature (import block/tail and Javadoc+signature clones
+  that reach into the following declaration); real idiom
+  clones keep an identical logic line and stay Low. Fragment
+  chains tiling one copy (same file pair, same order, gaps
+  ≤8 lines on both sides) cluster into one finding measured
+  on the merged span; a smaller fragment overlapping a larger
+  same-pair clone on one side only is absorbed without
+  extending the measured span. Clustered location lists are
+  deduped by (file, start) and never list the anchor block
+  itself. Semgrep missing-integrity drops inline `<script>`
+  and same-origin relative resources (SRI applies only to
+  external script/link URLs, which still fire).
+- Final re-verification fixes (stream E, same round): jscpd
+  trivial token clones drop — no identical logic line, at most
+  one identical declaration/comment line, and no aligned
+  identical line is token-shape coincidence, not duplication
+  (real small clones keep an identical logic line, several
+  identical declaration/comment lines, or aligned identical
+  lines). Fragment tiling also merges a signature fragment
+  with its docstring-parameter fragment when one copy's extra
+  docstring lines push the gap past 8 on one side (near-
+  contiguous on the other, gap ≤32, comment-dominated small
+  fragment); code-heavy neighbouring copied methods stay
+  separate. Clone severity measures effective substantive
+  lines: guard/delegation idiom lines (null check, bare/null
+  return, null-sink call, delegate-forwarded call) do not
+  count, so a clustered idiom span is Low however long
+  clustering stretches it, while logic clones keep Medium.
+  Clustered location lists collapse sub-fragment starts
+  inside the same copy to the earliest start; separate copies
+  in one file stay listed.
+
 ## Language coverage (measured 2026-12-01, 12 real projects)
 - Own rules (R1–R10, B1–B6, F1-deprecated-list) cover Python and
   JS/TS only. Every other language is covered by the external

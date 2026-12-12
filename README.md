@@ -288,7 +288,7 @@ and sample-deps 3, because it skips the security and dependency checks):
 
 | Sample | Files | Findings | Critical | High | Medium | Low |
 |---|---:|---:|---:|---:|---:|---:|
-| sample-python | 7 | 13 | 0 | 7 | 5 | 1 |
+| sample-python | 7 | 13 | 0 | 7 | 4 | 2 |
 | sample-js | 4 | 8 | 0 | 2 | 5 | 1 |
 | sample-deps | 5 | 15 | 1 | 8 | 5 | 1 |
 
@@ -350,7 +350,7 @@ lookups — cold numbers only compare on the same machine and network.
 
 ```bash
 .venv/bin/python -m pytest tests/ -q
-# 361 passed, 0 failed (16 of them are the export tests)
+# 534 passed, 0 failed (16 of them are the export tests)
 ```
 
 ## Limits

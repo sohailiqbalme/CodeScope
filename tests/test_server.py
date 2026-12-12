@@ -277,7 +277,7 @@ def test_full_sample_python_end_to_end(done_job):
     assert len(body["findings"]) == 13
     assert [f["index"] for f in body["findings"]] == list(range(13))
     assert body["by_severity"] == {
-        "Critical": 0, "High": 7, "Medium": 5, "Low": 1}, body["by_severity"]
+        "Critical": 0, "High": 7, "Medium": 4, "Low": 2}, body["by_severity"]
     assert body["files_with_findings"] == 4
     f401 = [f for f in body["findings"] if f["rule_id"] == "F401"]
     assert len(f401) == 1

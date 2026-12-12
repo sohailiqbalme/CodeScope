@@ -3,6 +3,49 @@
 History of the build, the test rounds, and the fixes. The README describes
 the project as it is now; this file records how it got there.
 
+## 2026-12-12 — Medium/Low audit round 2: 6,115 findings verified, flat Medium fixed
+
+Same 6 repos, same method as the Critical/High round, applied to
+Medium + Low: every one of the **6,115 Medium/Low findings**
+(788 Medium, 5,327 Low) was verified at its real file:line.
+Only **5,177 were true at the stated severity — 291 false, 525
+real-but-overstated, 122 duplicate**; just 130 of 788 Mediums
+were honestly Medium. Critical/High stayed **0** on all six
+throughout. Full audit:
+`codescope-medium-low-audit-2026-12-12.md` in the goal files;
+raw evidence under `~/workspace/audit-2026-12-12/medium-low*/`.
+
+Root causes: Biome style/idiom rules at Medium plus proven-false
+idioms ('use strict' in CommonJS, safe
+`Object.prototype.hasOwnProperty.call`, CJS export assignment);
+jscpd flat Medium with pairwise/fragment re-reporting and
+comment-only clones; Lizard flat Medium for any CCN > 15 with
+no test-context cap; F1 reading version ranges as exact pins
+("jinja2 pinned at 2" for `>=3.1.2`), ignoring dev/test/docs
+scope, and stale-at-latest Mediums; Semgrep cookie/response-
+write/path-traversal mechanism false positives and duplicate
+insecure-HTTP rules; own rules R3 (module namespaces), R10
+(own /api/v1 routes), R5 (default-parameter use), B5 (no
+context cap); leading-dot paths mangled (`.github` → `github`)
+and untruthful cap labels.
+
+Fixes (universal rules only; severity now scales with
+substance — jscpd substantive/identical lines + clustering,
+Lizard CCN 16–19 Low / ≥20 Medium, Biome named style rules
+Low, F1 spec/scope/stale honesty, own-rule context caps;
+design in DESIGN.md, both-direction regression tests in
+`tests/test_medium_low_*.py`).
+
+After (final re-scan + re-verification): flask 190 all TRUE,
+httpx 55 all TRUE, gson 68 all TRUE, echo 65 all TRUE, express
+3,832 with 3 documented Low leftovers, axios 1,468 with 4 false
+(3 documented; final confirmation scan blocked by a system
+check, two later fixes verified on real files + tests).
+Medium counts: flask 90→39, httpx 41→5, express 137→1, axios
+338→14, gson 120→18, echo 62→26. Full suite **534 passed**
+(was 361). Samples unchanged 13/8/15 (sample-python split
+Medium 5/Low 1 → 4/2 under the Lizard scale).
+
 ## 2026-12-12 — False-positive audit: 694 Critical/High on 6 fresh repos, 0 true
 
 Six fresh, well-known open-source repos were scanned in Standard mode
