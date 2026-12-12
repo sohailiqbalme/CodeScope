@@ -280,21 +280,26 @@ def test_quick_then_standard_cache_isolation(tmp_path, require_all_tools):
     Standard finding set — the Quick scan's missing tool findings
     never read as 'no findings', and its warm-reuse row never
     satisfies a Standard scan. sample-deps is the sharp case:
-    Standard is 59 (OSV 42 + Trivy 7 + own rules 10), Quick is 5."""
+    Standard is 15, Quick is 3 (2026-12-12 false-positive audit:
+    dependency findings 49 -> 7 — OSV's 42 were 21 advisories x 2
+    alias ids, 12 of them phantom scanner-resolved versions pinned
+    nowhere in the sample, and the 7 real pinned advisories are
+    reported by both OSV and Trivy and now dedup to one each;
+    own rules 10 -> 8 from the own-rule false-positive fixes)."""
     db = str(tmp_path / "iso.db")
     sample = str(SAMPLES / "sample-deps")
     quick = scanner.scan(sample, db_path=db, mode="quick")
     assert quick["mode"] == "quick"
-    assert len(quick["findings"]) == 5, len(quick["findings"])
+    assert len(quick["findings"]) == 3, len(quick["findings"])
     assert {s["check"] for s in quick["skipped_checks"]} == QUICK_SKIPPED_IDS
     standard = scanner.scan(sample, db_path=db, mode="standard")
     assert standard["mode"] == "standard"
     assert standard["cache"]["warm_reuse"] is False
-    assert len(standard["findings"]) == 59, len(standard["findings"])
+    assert len(standard["findings"]) == 15, len(standard["findings"])
     # Control: a Standard scan on a fresh database gives the same set.
     control_db = str(tmp_path / "control.db")
     control = scanner.scan(sample, db_path=control_db, mode="standard")
-    assert len(control["findings"]) == 59
+    assert len(control["findings"]) == 15
     key = lambda f: (f.tool, f.rule_id, f.file, f.line, f.message)
     assert {key(f) for f in standard["findings"]} == \
         {key(f) for f in control["findings"]}

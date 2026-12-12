@@ -211,6 +211,81 @@ Plus: syntax errors SYNTAX (file, line, message), and future-error rules F1
   paths, same Ruff isort first-party detection). Flat ZIPs and
   multi-top-level ZIPs are untouched.
 
+## External-tool severity & context (2026-12-12 false-positive audit)
+Six fresh repos scanned, 694 Critical/High findings verified
+line-by-line, ZERO true at stated severity. Root causes were all
+severity/context mapping in the normalizer, not the tools: Biome
+"error" mapped to Critical (import sorting = Critical), Semgrep
+security rules firing on test data and other languages' files,
+secret scanners flagging test fixtures/docs examples/RFC sample
+values, and dependency advisories ignoring dependency scope,
+duplicating across OSV/Trivy (and within OSV: PYSEC+GHSA alias
+ids), and reporting scanner-resolved versions pinned nowhere.
+Fixes live in `normalizer.py` (the single choke point), NOT in
+shipped tool configs — a `--config-path` Biome/Gitleaks config
+would override the scanned project's own config, and Semgrep's
+auto ruleset cannot be scoped per rule. Tools run unmodified;
+production-code detection is undiminished. Universal rules only:
+- Biome severity by rule category: assist/a11y → Low,
+  correctness/suspicious/complexity/performance/nursery → Medium
+  at most, security → High at most, parse errors Critical; named
+  idiom rules (noInnerDeclarations, noAssignInExpressions, …)
+  capped Low with reasons in code. Proven-false idioms dropped:
+  noDuplicateTestHooks when the hook name is locally bound
+  (`var after = require('after')`), noGlobalAssign on CommonJS
+  `exports`/`module` in .js/.cjs. `lint/style/*` and `format`
+  remain dropped (2026-12-01 rounds).
+- Path context (`normalizer.path_context`): test / fixture /
+  example / docs directories and test/doc filenames. Semgrep,
+  secret, Biome and Trivy-misconfig findings there cap at Low
+  and are labelled `[test-context: severity capped at Low]`
+  (etc.). Production paths keep full severity.
+- Semgrep language-scoped rules only fire on that language's
+  files (JS rule on JSON test vectors or a Go test = dropped);
+  generic/unknown prefixes fail open. Insecure-transport
+  findings whose only URL targets are example/loopback hosts
+  cap at Low.
+- Secrets: published sample values (RFC 6455 nonce, AWS/Stripe
+  docs examples) dropped; placeholder-marked values cap Low;
+  private-key/AWS-key findings canonicalised (rule id, message,
+  header line) across Semgrep/Gitleaks/Trivy so dedup merges
+  the same secret reported by several tools into one.
+- Dependencies (OSV/Trivy, and F1 in future.py): scope read from
+  the repo's own manifests — runtime pins full severity,
+  dev-only → Medium, test/docs/example manifest or section →
+  Low, Go indirect/test-only-import → Medium, unknown → full
+  (fail open). Manifest formats understood: requirements*.txt
+  (section headers + filename scope), pyproject.toml (deps /
+  optional extras / dependency-groups / Poetry / uv dev-deps),
+  uv.lock (reachability from the root package through runtime
+  vs dev groups), poetry.lock, Pipfile(.lock), package.json,
+  package-lock.json (`dev:true`), yarn.lock, pnpm-lock.yaml,
+  go.mod (`// indirect` + import scan), Cargo.toml/.lock,
+  Gemfile(.lock), composer.json/.lock, pom.xml (`<scope>`).
+  Yarn/pnpm/Gemfile scope is path-context only (no dev flag in
+  those lockfiles) — documented limitation.
+- Phantom versions: an OSV finding whose claimed package
+  version is exact-pinned in NO manifest/lockfile of that
+  ecosystem in the repo is dropped (scanner-resolved unpinned/
+  transitive version; the declared range allows a fixed one).
+  Trade-off, stated plainly: a transitive version forced by a
+  pinned parent's metadata but absent from every repo manifest
+  also drops — without a lockfile the repo does not pin it, and
+  committing a lockfile makes it reportable again. Parse
+  failures fail open (finding kept).
+- OSV advisory groups collapse to one finding (CVE id
+  preferred, group max_severity); OSV and Trivy reports of the
+  same package+advisory in the same manifest are canonicalised
+  identically so dedup merges them. Sample-deps Standard:
+  59 → 15 (dependency findings 49 → 7: 42 OSV = 21 advisories
+  × 2 alias ids, 12 phantom groups dropped, 7 real pinned
+  advisories deduped with Trivy's 7; own rules 10 → 8 from the
+  own-rule fixes). sample-python 13 and sample-js 8 unchanged
+  in count (organizeImports Critical → Low).
+- Regression tests: `tests/test_tool_false_positives.py`,
+  synthetic, both directions for every fix (false/test-context
+  must not fire Critical/High; true/production MUST still fire).
+
 ## Language coverage (measured 2026-12-01, 12 real projects)
 - Own rules (R1–R10, B1–B6, F1-deprecated-list) cover Python and
   JS/TS only. Every other language is covered by the external
