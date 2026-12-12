@@ -203,6 +203,30 @@ def test_semgrep_example_host_production_capped_real_host_not(tmp_path):
     assert _semgrep(tmp_path, "src/real.js", REACT_RULE)[0].severity == "Critical"
 
 
+EJS_RULE = ("javascript.express.security.audit.xss.ejs.explicit-unescape"
+            ".template-explicit-unescape")
+
+
+def test_semgrep_js_template_rule_not_dropped(tmp_path):
+    """JS template files embed JS: a javascript.* rule on .ejs/.hbs/
+    .pug is a real finding — capped in example context, full
+    severity in production views, never silently dropped by the
+    language scope (regression: express examples/auth/views/
+    login.ejs vanished at every severity after the audit fixes)."""
+    _write(tmp_path, "examples/auth/views/login.ejs",
+           "<%- message %>\n")
+    example = _semgrep(tmp_path, "examples/auth/views/login.ejs",
+                       EJS_RULE, severity="WARNING")
+    assert len(example) == 1
+    assert example[0].severity == "Low"
+    assert "example-context" in example[0].message
+    for rel in ("views/login.ejs", "views/page.hbs", "views/page.pug"):
+        _write(tmp_path, rel, "<%- message %>\n")
+        prod = _semgrep(tmp_path, rel, EJS_RULE, severity="WARNING")
+        assert len(prod) == 1, rel
+        assert prod[0].severity == "Medium", rel
+
+
 def test_semgrep_python_rule_on_python_still_fires(tmp_path):
     _write(tmp_path, "src/app.py", "eval(user_input)\n")
     findings = _semgrep(

@@ -347,21 +347,29 @@ def _secret_finding(tool: str, rule_id: str, severity: str, rel_path: str,
 # Origin table) is a misapplication: the pattern matched text, not
 # code in that language. Such findings are dropped. "generic" rules
 # (secrets) and unknown prefixes apply anywhere (fail open), as do
-# extensionless files. Embedded JS in HTML/Vue/Svelte counts as JS.
+# extensionless files. Embedded JS in HTML/Vue/Svelte counts as JS,
+# and so do server-side templates that embed the language (EJS /
+# Handlebars / Pug / Nunjucks embed JS expressions — Semgrep's own
+# javascript.*.ejs.* rules target .ejs files by design, so scoping
+# them out silently dropped real findings instead of capping them;
+# likewise Jinja for Python, JSP for Java, Razor for C#, PHTML for
+# PHP). Template findings still get the context cap below.
 _JS_EXTS = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts",
-            ".html", ".htm", ".vue", ".svelte", ".astro"}
+            ".html", ".htm", ".vue", ".svelte", ".astro",
+            ".ejs", ".hbs", ".handlebars", ".pug", ".jade",
+            ".njk", ".nunjucks"}
 _SEMGREP_LANG_EXTS = {
     "javascript": _JS_EXTS,
     "typescript": _JS_EXTS,
-    "python": {".py", ".pyi", ".ipynb"},
+    "python": {".py", ".pyi", ".ipynb", ".j2", ".jinja", ".jinja2"},
     "go": {".go"},
-    "java": {".java"},
+    "java": {".java", ".jsp"},
     "kotlin": {".kt", ".kts"},
     "ruby": {".rb", ".rake", ".gemspec", ".erb"},
-    "php": {".php"},
+    "php": {".php", ".phtml"},
     "c": {".c", ".h"},
     "cpp": {".cpp", ".cc", ".cxx", ".hpp", ".hh", ".h"},
-    "csharp": {".cs"},
+    "csharp": {".cs", ".cshtml", ".razor"},
     "rust": {".rs"},
     "swift": {".swift"},
     "scala": {".scala", ".sc"},
