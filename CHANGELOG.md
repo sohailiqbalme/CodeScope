@@ -3,6 +3,43 @@
 History of the build, the test rounds, and the fixes. The README describes
 the project as it is now; this file records how it got there.
 
+## 2026-12-12 — Audit round 4b: siftly re-scan residuals fixed
+
+Re-scan after round 4 (same tree): 360 → 292 findings,
+Critical 0, High 0, Medium 61, Low 231. Residual
+false/wrong-severity findings fixed by universal mechanism,
+each pinned both directions in `tests/test_round4b_*.py`
+(32 new tests), no check deleted: Semgrep len-all-count now
+scans the full parenthesised `len(...)` expression by paren
+balance (multi-line INSERT…RETURNING counting drops; plain
+`len(query.all())` and a neighbouring `.returning(` still
+fire); Biome missing-dependency drops only when proven —
+unmemoized local function capturing only stable bindings
+(imports/module scope/setters/refs; capturing state/prop/
+derived or useCallback still fires) and i18n `t` with
+`i18n.language` already in deps (prop `t` still fires);
+dynamic `role={...}` suppresses an aria finding only when
+the expression evidences a supporting role, so a bare
+passthrough with aria-selected fires again. jscpd:
+declaration-call continuations (mapped_column/Column/
+__table_args__/StyleSheet.create arguments), hook/framework
+bindings, dunder config, listener registration and bare JSX
+attributes classify as declaration, super()/t()/active-guard
+as idiom; cluster drops by substance not ratio (no identical
+logic, field-declaration-dominated ORM/type surface, small
+idiom fragment) with exemptions keeping JSX form-field/
+button units, mirrored-API methods, error-class boilerplate
+clusters (once at Low), large declaration and config/data
+surfaces; severity recalibrated to exact-common substance +
+density (substantive ≥8 code at ratio ≥0.4 and ≥half
+identical, absolute ≥15 code, dense ≥15-line unit at ratio
+≥0.7, small-logic and large-declaration paths — full scale
+in DESIGN.md), so scaffold-heavy spans are Low and dense
+copied units Medium. Full suite **744 passed** (was 712);
+samples Standard **13/8/15** unchanged. Local commits only —
+not pushed; re-scan of the audited repo is Sohail's call
+after the report.
+
 ## 2026-12-12 — Audit round 4: own-project (siftly) false positives fixed
 
 Same method on Sohail's own FYP repo (read-only; 360 findings
