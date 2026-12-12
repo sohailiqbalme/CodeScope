@@ -276,8 +276,11 @@ def test_full_sample_python_end_to_end(done_job):
     assert body["files_scanned"] == 7, body
     assert len(body["findings"]) == 13
     assert [f["index"] for f in body["findings"]] == list(range(13))
+    # Round 4: Ruff style families (F401 unused import, SIM115)
+    # are Low, so the split is Medium 2 / Low 4 (was 4/2); the
+    # total is unchanged at 13.
     assert body["by_severity"] == {
-        "Critical": 0, "High": 7, "Medium": 4, "Low": 2}, body["by_severity"]
+        "Critical": 0, "High": 7, "Medium": 2, "Low": 4}, body["by_severity"]
     assert body["files_with_findings"] == 4
     f401 = [f for f in body["findings"] if f["rule_id"] == "F401"]
     assert len(f401) == 1

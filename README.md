@@ -350,7 +350,7 @@ lookups — cold numbers only compare on the same machine and network.
 
 ```bash
 .venv/bin/python -m pytest tests/ -q
-# 677 passed, 0 failed (16 of them are the export tests)
+# 712 passed, 0 failed (16 of them are the export tests)
 ```
 
 ## Limits

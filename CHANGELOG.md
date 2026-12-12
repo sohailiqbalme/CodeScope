@@ -3,6 +3,48 @@
 History of the build, the test rounds, and the fixes. The README describes
 the project as it is now; this file records how it got there.
 
+## 2026-12-12 — Audit round 4: own-project (siftly) false positives fixed
+
+Same method on Sohail's own FYP repo (read-only; 360 findings
+verified line by line: 264 true, 76 false, 16 wrong-severity,
+4 duplicate; all 5 High false or overstated). Universal
+root-cause fixes only, each pinned both directions in
+`tests/test_round4_*.py` (35 new tests): B4 distribution→import
+alias gap (argon2-cffi provides `argon2`, submodules included);
+valid TS `importOriginal<typeof import(...)>()` generic calls
+no longer false SYNTAX (bundled grammar limitation, blanked
+length-preservingly like `export type *`); Semgrep mechanism
+checks (redacted/deleted credential and numeric token-count
+logs are not disclosure — logging the credential itself still
+fires; INSERT…RETURNING row counting is not `len(QUERY.all())`);
+Ruff severity by rule-code family (style/format families Low,
+correctness/security keep Medium/High); Trivy DS-0002 root-user
+capped Medium (container hardening, still reported; DS-0026
+unchanged Low); Biome `useExhaustiveDependencies` extra-trigger
+deps dropped and `eslint-disable react-hooks/exhaustive-deps`
+suppressions honoured (missing deps still fire), a11y context
+mechanisms (skip link with in-file target, labelled
+`role="region"` scroll region, dynamic `role={...}`, raw text
+inside a `*Text` wrapper), and the complexity category capped
+Low so `noImportantStyles` cannot escape its siblings; jscpd
+substantive-line classifier now excludes declaration/config/
+signature/JSX-frame/import lines (large identical
+declaration/config surfaces still report at Medium), severity
+scales by exact-common lines with a minimum exact-overlap
+ratio for Medium and honest exact line counts, and
+boilerplate-shape duplicates cluster instead of pairwise
+re-reporting; F1 recognises workspace-internal packages
+(workspaces field, pnpm-workspace, `packages/*/package.json`)
+and skips registry checks for them without the misleading
+offline warning (external deps still checked; a spec excluding
+the local version stays registry-checked). Untouched as
+verified true: Biome organizeImports Low, Lizard, F1 findings.
+Full suite **712 passed** (was 677); samples Standard
+**13/8/15** unchanged (sample-python severity split Medium
+4/Low 2 → 2/4 from the Ruff style-family Low mapping: F401,
+SIM115). Local commits only — not pushed; re-scan of the
+audited repo is Sohail's call after the report.
+
 ## 2026-12-12 — 10-repo audit round 3: fresh repos, false Criticals fixed
 
 Same method on 10 never-tuned repos (starlette, attrs, koa, lodash,
