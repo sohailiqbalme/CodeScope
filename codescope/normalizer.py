@@ -45,6 +45,25 @@ identifier special cases):
   collapse to one finding, canonicalised so OSV and Trivy reports
   of the same package+advisory dedup to one.
 
+Medium/Low round 2 (same 6 repos, every Medium/Low verified):
+flat Medium was the root cause — jscpd clones of any size, Lizard
+CCN 16 and CCN 53, Biome style rules via category flattening,
+Semgrep audit/hardening rules. Fixes: jscpd severity by
+substantive (executable) lines with clone-class clustering and
+comment/import-only clones dropped; Lizard CCN scale (16-19 Low,
+>=20 Medium) + context cap; named Biome style rules capped Low
+and proven-false idioms dropped (CommonJS 'use strict', safe
+Object.prototype.<m>.call form, chained module.exports export,
+destructured Object.prototype members, var-redeclaration scope
+bug); Semgrep same-mechanism dedup (insecure-HTTP rules),
+sandbox/benchmark context, cooldown/hardening rules Low, and
+mechanism checks for cookie flags set via config / request
+cookies / library defaults, escaped response writes, guarded or
+literal path joins, assertion-only TLS bypass, #nosec
+suppression. Reported paths keep leading-dot segments
+(.github/..., .npmrc) and cap labels state the ceiling actually
+applied. Production true findings keep full severity throughout.
+
 Gitleaks: only the REDACTED values are ever used — the secret itself is
 never included in a Finding (the runner always passes --redact). The
 flagged source LINE is read only to recognise published sample /
@@ -102,11 +121,17 @@ def _rel(path: str | None, root: Path) -> str:
     except ValueError:
         pass
     # Strip a leading "./" and any absolute prefix that ends at root's name.
+    # Leading-dot segments are REAL path segments (.github/workflows,
+    # .npmrc): an earlier lstrip("./") ate them, reporting paths that
+    # do not exist ("github/...", "npmrc" — round-2 audit). Only the
+    # exact "./" prefix and leading slashes of an absolute path go.
     text = str(path).replace("\\", "/")
     root_name = root.name
     if f"/{root_name}/" in text:
         return text.split(f"/{root_name}/", 1)[1]
-    return text.lstrip("./")
+    while text.startswith("./"):
+        text = text[2:]
+    return text.lstrip("/")
 
 
 def _load_json(raw_stdout: str):
@@ -156,7 +181,14 @@ _CONTEXT_DIRS = {
     "test": re.compile(
         r"^tests?$|^__tests__$|^testing$|^specs?$|^e2e$"
         r"|^test[-_].+|.+[-_]tests?$"),
-    "example": re.compile(r"^examples?$|^samples?$|^demos?$"),
+    # sandbox/playground are dev-only demo servers (round 2: a dev
+    # sandbox page reported at production Medium while examples/
+    # equivalents capped Low); benchmarks are measurement code, not
+    # shipped logic. Both count as example context downstream
+    # (dependency scope maps in future.py know "example").
+    "example": re.compile(
+        r"^examples?$|^samples?$|^demos?$|^sandbox$|^playground$"
+        r"|^benchmarks?$"),
     "docs": re.compile(r"^docs?$|^documentation$"),
 }
 # Priority when several contexts match (tests/fixtures -> fixture).
@@ -188,13 +220,36 @@ def path_context(rel_path: str) -> str | None:
         return "fixture"
     if name == "conftest.py" or _is_test_file(rel_path):
         return "test"
+    # Benchmark entry points by filename (FooBenchmark.java,
+    # foo_benchmark.go, benchmark_foo.py) wherever they live — a
+    # metrics/ module of benchmarks is measurement code (round 2),
+    # while a plain metrics/ production module is not capped.
+    stem = Path(name).stem.lower()
+    if stem.endswith("benchmark") or stem.startswith("benchmark_") \
+            or stem.endswith("_benchmark"):
+        return "example"
     if Path(name).suffix in _DOC_SUFFIXES:
         return "docs"
     return None
 
 
-def _context_label(context: str, cap: str = "Low") -> str:
+def _context_label(context: str, cap: str = "Low",
+                   severity: str | None = None) -> str:
+    """Truthful cap label: "capped at" only when the cap actually
+    lowered the severity; a finding already at/below the ceiling
+    says so instead of claiming a cap that never applied (round 2:
+    Low OSV findings labelled "severity capped at Medium")."""
+    if severity is not None and _SEVERITY_RANK.get(severity, 1) \
+            <= _SEVERITY_RANK[cap]:
+        return f" [{context}-context: severity ceiling {cap}]"
     return f" [{context}-context: severity capped at {cap}]"
+
+
+def _cap_label(reason: str, cap: str, severity: str) -> str:
+    """Same truthfulness rule for non-context caps."""
+    if _SEVERITY_RANK.get(severity, 1) <= _SEVERITY_RANK[cap]:
+        return f" [{reason}: severity ceiling {cap}]"
+    return f" [{reason}: severity capped at {cap}]"
 
 
 # Published sample values that are not credentials for anything: the
@@ -260,6 +315,27 @@ def _flagged_line(root: Path, rel_path: str, line: int) -> str:
     return ""
 
 
+def _file_context(root: Path, rel_path: str) -> str | None:
+    """path_context plus content-proven test-helper context.
+
+    A Go file that imports the standard "testing" package is test
+    code even when it is not named *_test.go (test-helper packages
+    like echotest/ — round 2: CCN 22 there at production Medium).
+    Production Go code cannot import "testing" and ship, so this
+    cannot cap real production findings.
+    """
+    context = path_context(rel_path)
+    if context is not None:
+        return context
+    if rel_path.lower().endswith(".go"):
+        for text in _file_lines(root, rel_path)[:60]:
+            if re.match(r'\s*(?:\w+\s+)?"testing"\s*$', text) \
+                    or re.match(r'\s*import\s+(?:\w+\s+)?"testing"\s*$',
+                                text):
+                return "test"
+    return None
+
+
 def _is_known_sample(line_text: str) -> bool:
     return any(value in line_text for value in _KNOWN_SAMPLE_VALUES)
 
@@ -313,11 +389,11 @@ def _secret_finding(tool: str, rule_id: str, severity: str, rel_path: str,
         return None  # published sample value, not a credential
     context = path_context(rel_path)
     cap = "Low" if context else None
-    label = _context_label(context) if context else ""
+    label = _context_label(context, "Low", severity) if context else ""
     if line_text and _is_placeholder(line_text):
         cap = "Low"
         if not label:
-            label = " [placeholder value: severity capped at Low]"
+            label = _cap_label("placeholder value", "Low", severity)
     kind = _secret_kind(rule_id)
     if kind is not None:
         if kind == "private-key":
@@ -419,6 +495,284 @@ def _only_example_or_loopback_targets(line_text: str) -> bool:
     )
 
 
+# ---------------------------------------------------------------------------
+# Semgrep mechanism checks (round 2)
+# ---------------------------------------------------------------------------
+# Pattern rules fire on shapes, not mechanisms: cookie flags set from
+# config two lines later, a request cookie flagged for missing
+# response attributes, an escaped payload flagged as XSS, a guarded
+# path join flagged as traversal, a TLS bypass that exists only
+# inside an assertion object. Each check below recognises the
+# proven-safe shape generally (no repo/file/identifier names) and
+# drops or caps ONLY that shape; the unsafe shape keeps full
+# severity. Unreadable file -> no drop (fail open).
+
+# Same mechanism, several rule ids: cleartext-HTTP client requests.
+# Canonicalised (rule id + message) so dedup merges them, like
+# secrets; the original message survives in the fix text.
+_INSECURE_HTTP_RULE_TAILS = {
+    "react-insecure-request", "rest-http-client-support",
+    "insecure-http-request", "insecure-request",
+}
+_BIDI_CHARS = "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+
+
+def _semgrep_mechanism(check_id: str, rel_path: str, line: int,
+                       root: Path) -> tuple[bool, str | None, str]:
+    """(drop, cap, cap_reason) for one Semgrep finding."""
+    cid = (check_id or "").lower()
+    tail = cid.rsplit(".", 1)[-1]
+    lines = _file_lines(root, rel_path)
+    flagged = lines[line - 1] if 1 <= line <= len(lines) else ""
+    near = "\n".join(lines[max(0, line - 6):line + 15])
+    wide = "\n".join(lines[max(0, line - 21):line + 20])
+
+    # Developer suppression on the flagged line is honoured
+    # (gosec #nosec, semgrep nosemgrep, ruff/flake8 noqa).
+    if re.search(r"#\s*(nosec|nosemgrep|noqa)\b|semgrep:\s*ignore",
+                 flagged):
+        return True, None, ""
+    # math/rand import finding whose use sites carry #nosec: the
+    # developer already audited the randomness as non-security.
+    if "math" in cid and "random" in cid:
+        if any("#nosec" in text for text in lines):
+            return True, None, ""
+        return False, None, ""  # use-context unknowable: keep, document
+
+    # Dependency-cooldown / minimum-release-age: supply-chain
+    # hardening suggestion, not a defect in the code (round 2:
+    # dependabot x4, uv x1, npm x1 at Medium).
+    if "cooldown" in cid or "minimum-release-age" in cid \
+            or "min-release-age" in cid:
+        return False, "Low", "hardening suggestion"
+
+    # --- missing SRI integrity: external resources only -------------
+    if "missing-integrity" in cid:
+        # Subresource Integrity applies to externally hosted
+        # <script src>/<link href> only. An inline <script> (no
+        # src) or a same-origin relative resource has nothing to
+        # pin a hash against — flagging it is false (round-2
+        # re-verification: inline script after a local
+        # <script src="/app.min.js">). The tag may span lines, so
+        # read through its closing ">". Unreadable/untagged line:
+        # fail open and keep the finding.
+        if re.search(r"<\s*(?:script|link)\b", flagged, re.IGNORECASE):
+            tag_zone = "\n".join(lines[line - 1:line + 4])
+            tag = re.search(r"<\s*(?:script|link)\b[^>]*>", tag_zone,
+                            re.IGNORECASE)
+            if tag:
+                attr = re.search(
+                    r"\b(?:src|href)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'"
+                    r"|([^\s>]+))", tag.group(0), re.IGNORECASE)
+                url = next((g for g in attr.groups() if g), "") \
+                    if attr else ""
+                if not re.match(r"(?:https?:)?//", url.strip(),
+                                re.IGNORECASE):
+                    return True, None, ""  # inline or same-origin
+        return False, None, ""
+
+    # --- cookies ---------------------------------------------------
+    if "cookie" in cid:
+        # No Domain = host-only cookie; no Expires/Max-Age =
+        # browser-session cookie. Both absences are the safer
+        # default in every framework, not a weakness.
+        if tail.endswith(("no-domain", "no-expires")):
+            return True, None, ""
+        # express-session / cookie-session set httpOnly:true and
+        # path:'/' by default; absence from the config object is
+        # not absence in effect. An explicit unsafe override in
+        # the config keeps the finding.
+        if "express-cookie" in cid and tail.endswith("no-httponly"):
+            if not re.search(r"httpOnly\s*:\s*false", near):
+                return True, None, ""
+        if "express-cookie" in cid and tail.endswith("no-path"):
+            if not re.search(r"path\s*:\s*(['\"])\1", near):
+                return True, None, ""
+        # cookie-session sets Secure automatically on HTTPS;
+        # express-session does not, so only the former drops.
+        if tail.endswith("no-secure") and re.search(
+                r"\bcookieSession\s*\(", flagged):
+            return True, None, ""
+        # Request cookie (AddCookie): Secure/HttpOnly are
+        # Set-Cookie response attributes, meaningless here.
+        following = "\n".join(lines[line - 1:line + 2]) if line else ""
+        if "AddCookie" in following:
+            return True, None, ""
+        # Flags assigned after construction (from config or
+        # literally) within the same function body region.
+        body = "\n".join(lines[line - 1:line + 40]) if line else ""
+        flag = None
+        if "httponly" in cid:
+            flag = "HttpOnly"
+        elif "secure" in cid:
+            flag = "Secure"
+        if flag and (
+                re.search(rf"\.{flag}\s*=\s*(?!false\b|0\b)\S", body)
+                or re.search(rf"\b{flag}\s*:\s*true\b", body)
+                or re.search(rf"\b{flag.lower()}\s*:\s*(?!false\b)"
+                             rf"[\w.]+\s*[,}}]", body)):
+            return True, None, ""
+        return False, None, ""
+
+    # --- direct response write (XSS audit) -------------------------
+    if "direct-response-write" in cid:
+        if re.search(r"\b(escapeHtml|escapeHTML|escape_html|"
+                     r"sanitizeHtml|sanitize_html)\s*\(", flagged) \
+                or "DOMPurify.sanitize" in flagged:
+            return True, None, ""  # payload already escaped
+        if re.search(r"\.json\s*\(", flagged) \
+                or re.search(r"\.(send|write|end)\s*\(\s*\{", flagged):
+            return True, None, ""  # JSON/object payload, not HTML
+        return False, None, ""
+
+    # --- path traversal ---------------------------------------------
+    if "traversal" in cid:
+        window = "\n".join(lines[max(0, line - 3):line + 2])
+        if not re.search(r"\bpath\s*\.\s*(join|resolve)\s*\("
+                         r"|\b(join|resolve)\s*\(", window):
+            # Rule claims a path join/resolve; the flagged code
+            # calls neither (e.g. a developer-configured socket
+            # path through a project helper).
+            return True, None, ""
+        # Literal filename joined onto a base: nothing to traverse.
+        join_args = re.search(
+            r"\b(?:path\s*\.\s*)?(?:join|resolve)\s*\(([^()]*)\)",
+            flagged)
+        if join_args:
+            args = [a.strip() for a in join_args.group(1).split(",")]
+            if len(args) >= 2 and all(
+                    re.fullmatch(r"(['\"`]).*\1", a) for a in args[1:]):
+                return True, None, ""
+        # Name taken from a directory listing: entries of readdir
+        # cannot contain a path separator.
+        text = "\n".join(lines)
+        join_vars = [a.strip() for a in join_args.group(1).split(",")
+                     if re.fullmatch(r"[A-Za-z_$][\w$]*", a.strip())] \
+            if join_args else []
+        for var in join_vars:
+            if re.search(rf"\bfor\s*\(\s*(?:const|let|var)\s+{var}\s+of\s+"
+                         rf"[^)]*readdir", text) \
+                    or re.search(rf"readdir\w*\s*\([^)]*\)\s*"
+                                 rf"\.(?:forEach|map|filter)\s*\(\s*"
+                                 rf"(?:async\s*)?\(?\s*{var}\b", text):
+                return True, None, ""
+            # Indexed out of a readdir result:
+            # const files = fs.readdirSync(root); const file = files[i];
+            indexed = re.search(
+                rf"\b(?:const|let|var)\s+{var}\s*=\s*"
+                rf"([A-Za-z_$][\w$]*)\s*\[", text)
+            if indexed and re.search(
+                    rf"\b(?:const|let|var)\s+{indexed.group(1)}\s*=\s*"
+                    rf"[^;]*readdir", text):
+                return True, None, ""
+        # Guarded resolution: the variable this join/resolve is
+        # assigned to is checked with startsWith against the
+        # allowed root shortly after (the guard must name THIS
+        # result, not merely exist somewhere in the file).
+        assigned = re.search(
+            r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=", flagged)
+        if assigned:
+            guard_zone = "\n".join(lines[line:line + 15])
+            if re.search(rf"\b{assigned.group(1)}\.startsWith\s*\(",
+                         guard_zone):
+                return True, None, ""
+        return False, None, ""
+
+    # --- TLS bypass only inside an assertion ------------------------
+    if "bypass-tls" in cid or "rejectUnauthorized" in flagged \
+            or "InsecureSkipVerify" in flagged:
+        # Assertion-only: the flagged construct IS the assertion
+        # (expect/assert on the flagged line, token inside its
+        # expected object), or the token line directly under an
+        # assertion start. A real agent/client construction with
+        # an assertion later in the test is NOT assertion-only.
+        assertion = re.compile(
+            r"\b(expect|assert|should)\b[^\n]*"
+            r"(\.to\.|\.deep\.|equal)", re.IGNORECASE)
+        zone = "\n".join(lines[line - 1:line + 10]) if line else ""
+        if assertion.search(flagged) and re.search(
+                r"rejectUnauthorized|InsecureSkipVerify", zone):
+            return True, None, ""
+        previous = lines[line - 2] if line >= 2 else ""
+        if re.search(r"rejectUnauthorized|InsecureSkipVerify",
+                     flagged) and assertion.search(previous):
+            return True, None, ""
+        return False, None, ""
+
+    # --- http.Agent is a client agent, not a server ------------------
+    if "using-http-server" in cid:
+        if re.search(r"\bAgent\s*\(", flagged) \
+                and "createServer" not in flagged:
+            return True, None, ""
+        return False, None, ""
+
+    # --- format string ----------------------------------------------
+    if "formatstring" in cid or "format-string" in cid:
+        call = re.search(r"\bconsole\.\w+\s*\(\s*(['\"`])", flagged)
+        if call and "${" not in flagged:
+            literal = flagged[call.end():]
+            if not re.search(r"%[sdifjoO%]", literal):
+                # First argument is a literal with no format
+                # specifiers; user data rides as separate args.
+                return True, None, ""
+        return False, None, ""
+
+    # --- prototype pollution: read-only traversal --------------------
+    if "prototype-pollution" in cid:
+        zone = "\n".join(lines[line - 1:line + 5]) if line else ""
+        if not re.search(r"\]\s*=[^=]|Object\.assign\s*\(", zone):
+            return True, None, ""  # reads only; nothing is polluted
+        return False, None, ""
+
+    # --- dangerous globals -------------------------------------------
+    if "dangerous-globals" in cid:
+        if re.search(r"\bsetattr\s*\([^,]+,\s*(['\"])[^'\"]*\1\s*,"
+                     r"\s*(['\"])[^'\"]*\2\s*\)", flagged):
+            return True, None, ""  # known attribute, known value
+        if "globals(" not in flagged:
+            return False, "Low", "audit pattern, no globals() call"
+        return False, None, ""
+
+    # --- weak hash in a non-security role ----------------------------
+    if "insecure-hash" in cid or "sha1" in cid or "md5" in cid:
+        if re.search(r"\b(hmac|nonce|cnonce|checksum|etag|"
+                     r"fingerprint)\b", wide, re.IGNORECASE):
+            # HMAC digest method / Digest-auth nonce / checksum:
+            # collision resistance is not the property in use.
+            return False, "Low", "non-security hash role"
+        return False, None, ""
+
+    # --- eval/exec of a developer-named file --------------------------
+    if "eval-detected" in cid or "exec-detected" in cid:
+        if ".read()" in flagged or "open(" in flagged \
+                or re.search(r"PYTHONSTARTUP|startup", near,
+                             re.IGNORECASE):
+            return False, "Low", "developer-named file execution"
+        return False, None, ""
+
+    # --- explicit unescape in deserialisation -------------------------
+    if "unescape" in cid or "markup" in cid:
+        if re.search(r"to_python|from_json|deserialize|loads\s*\(",
+                     near):
+            return False, "Low", "deserialisation of own markup"
+        return False, None, ""
+
+    # --- bidi characters: escaped form in data ------------------------
+    if "bidirectional" in cid or "bidi" in cid:
+        if flagged and not any(ch in flagged for ch in _BIDI_CHARS) \
+                and re.search(r"\\u202[0-9a-fA-F]|\\u206[6-9]",
+                              flagged):
+            return True, None, ""  # visible escape, not a raw char
+        if Path(rel_path).suffix.lower() in (".json", ".csv", ".tsv",
+                                              ".txt"):
+            # Bidi characters as DATA values (test vectors) are
+            # not trojan-source comment deception.
+            return True, None, ""
+        return False, None, ""
+
+    return False, None, ""
+
+
 def _parse_semgrep(data: dict, root: Path) -> list[Finding]:
     findings: list[Finding] = []
     for item in data.get("results") or []:
@@ -439,29 +793,63 @@ def _parse_semgrep(data: dict, root: Path) -> list[Finding]:
             if finding is not None:
                 findings.append(finding)
             continue
-        context = path_context(rel_path)
+        drop, mech_cap, mech_reason = _semgrep_mechanism(
+            check_id, rel_path, line, root)
+        if drop:
+            continue  # proven-safe shape (see _semgrep_mechanism)
+        context = _file_context(root, rel_path)
         cap = "Low" if context else None
-        label = _context_label(context) if context else ""
-        if cap is None and "insecure" in check_id.lower():
+        label = _context_label(context, "Low", severity) if context else ""
+        if mech_cap is not None and (cap is None or _SEVERITY_RANK[mech_cap]
+                                     < _SEVERITY_RANK[cap]):
+            cap = mech_cap
+            if not label:
+                label = _cap_label(mech_reason, mech_cap, severity)
+        if cap is None and ("insecure" in check_id.lower()
+                            or check_id.rsplit(".", 1)[-1].lower()
+                            in _INSECURE_HTTP_RULE_TAILS):
             line_text = _flagged_line(root, rel_path, line)
             if _only_example_or_loopback_targets(line_text):
                 cap = "Low"
-                label = " [example/loopback target: severity capped at Low]"
+                label = _cap_label("example/loopback target", "Low",
+                                   severity)
         severity = _cap_severity(severity, cap)
         category = "security" if ("security" in check_id.lower()
                                   or "audit" in check_id.lower()) \
             else ("error" if severity in ("Critical", "High") else "warning")
+        rule_id, fix = check_id, ""
+        if check_id.rsplit(".", 1)[-1].lower() in _INSECURE_HTTP_RULE_TAILS:
+            # One cleartext-HTTP request, several rule ids: report
+            # once (round 2: 42 duplicates in one repo).
+            rule_id = "insecure-http-request"
+            fix = message
+            message = "Insecure HTTP request (cleartext http:// URL)."
         findings.append(Finding(
-            tool="semgrep", rule_id=check_id, category=category,
+            tool="semgrep", rule_id=rule_id, category=category,
             severity=severity,
             file=rel_path,
             line=line,
             col=int((item.get("start") or {}).get("col") or 0),
             message=message + label,
-            fix="",
+            fix=fix,
             safe_fix=False,
         ))
-    return findings
+    # Collapse canonicalised same-location duplicates, keeping the
+    # highest severity report of the one mechanism.
+    deduped: list[Finding] = []
+    canonical_at: dict[tuple, int] = {}
+    for finding in findings:
+        if finding.rule_id != "insecure-http-request":
+            deduped.append(finding)
+            continue
+        key = (finding.file, finding.line)
+        if key not in canonical_at:
+            canonical_at[key] = len(deduped)
+            deduped.append(finding)
+        elif _SEVERITY_RANK[finding.severity] > _SEVERITY_RANK[
+                deduped[canonical_at[key]].severity]:
+            deduped[canonical_at[key]] = finding
+    return deduped
 
 
 # ---------------------------------------------------------------------------
@@ -738,12 +1126,40 @@ _SECTION_KEYWORDS = (
 )
 
 
-def _section_scope(comment: str, current: str) -> str:
+def _is_section_header(comment: str) -> bool:
+    """True for a short title-like comment ("# Packaging",
+    "# Release tools:"), as opposed to an explanatory sentence.
+    A header is at most four words with no sentence punctuation;
+    a colon inside the text ("# Note: pinned for now") or a URL
+    makes it a note, not a header."""
+    text = comment.strip().strip("#-=* ").rstrip(":").strip()
+    if not text or ":" in text or "/" in text:
+        return False
+    if any(mark in text for mark in ".,;()[]"):
+        return False
+    return 1 <= len(re.findall(r"[A-Za-z0-9]+", text)) <= 4
+
+
+def _section_scope(comment: str, current: str,
+                   default: str = "runtime") -> str:
+    """Scope after a requirements comment line.
+
+    A recognised keyword sets that scope (in a header or in an
+    explanatory comment — "# Used in our test cases"). An
+    UNRECOGNISED section header ("# Packaging" after
+    "# Documentation") resets to the file's default scope instead
+    of inheriting the previous section: inheriting labelled a
+    packaging tool docs-only (round-2 re-verification). A longer
+    explanatory comment with no keyword changes nothing, so a
+    note under a header does not lose the section's scope.
+    """
     lowered = comment.lower()
     for scope, keywords in _SECTION_KEYWORDS:
         if any(re.search(rf"\b{re.escape(word)}s?\b", lowered)
                for word in keywords):
             return scope
+    if _is_section_header(comment):
+        return default
     return current
 
 
@@ -790,11 +1206,13 @@ def _parse_manifest_for_index(path: Path, ecosystem: str) -> dict:
             pins.append((pkg, version))
 
     if ecosystem == "python" and name.endswith(".txt"):
-        scope = _filename_scope(name)
+        default_scope = _filename_scope(name)
+        scope = default_scope
         for raw in text.splitlines():
             line = raw.strip()
             if line.startswith("#"):
-                scope = _section_scope(line.lstrip("#"), scope)
+                scope = _section_scope(line.lstrip("#"), scope,
+                                       default_scope)
                 continue
             if not line or line.startswith(("-", "git+", "http")):
                 continue
@@ -1145,7 +1563,16 @@ def _vuln_finding(tool: str, advisory: str, pkg: str, version: str,
     message = (f"Vulnerable dependency {pkg.lower()} {display_version} "
                f"({advisory}).")
     if cap is not None:
-        message += f" [{label}: severity capped at {cap}]"
+        # The label wording must NOT depend on this tool's native
+        # severity: OSV rated one advisory above the scope cap
+        # ("severity capped at Low") while Trivy rated the same
+        # advisory Low ("severity ceiling Low"), and the differing
+        # messages broke dedup identity (advisory + package +
+        # version + manifest) — the same advisory reported twice
+        # (round-2 re-verification). "Severity ceiling" is truthful
+        # whether or not the cap actually lowered this tool's
+        # rating, and identical for every tool.
+        message += f" [{label}: severity ceiling {cap}]"
     fix = (f"Upgrade {pkg} to {fixed}." if fixed
            else f"Upgrade {pkg} to a fixed version.")
     if summary and summary != advisory:
@@ -1177,13 +1604,13 @@ def _parse_trivy(data: dict, root: Path) -> list[Finding]:
                 vuln.get("FixedVersion"), root, index))
         for mis in result.get("Misconfigurations") or []:
             context = path_context(target)
+            raw_severity = map_severity(mis.get("Severity"))
             severity = _cap_severity(
-                map_severity(mis.get("Severity")),
-                "Low" if context else None)
+                raw_severity, "Low" if context else None)
             message = mis.get("Title") or mis.get("Description") \
                 or "Misconfiguration"
             if context:
-                message += _context_label(context)
+                message += _context_label(context, "Low", raw_severity)
             findings.append(Finding(
                 tool="trivy", rule_id=mis.get("ID") or "misconfig",
                 category="security", severity=severity,
@@ -1292,13 +1719,92 @@ _BIOME_RULE_CAPS = {
     "noSwitchDeclarations": "Low",
     # A duplicated test hook is a test-quality issue, never Critical.
     "noDuplicateTestHooks": "Low",
+    # --- round 2: style/idiom rules flattened to Medium by category.
+    # Each is a rewrite suggestion or deliberate API shape, not a
+    # bug; correctness rules not listed keep Medium.
+    # Optional-chain rewrite of a correct && guard.
+    "useOptionalChain": "Low",
+    # Function expression vs arrow function.
+    "useArrowFunction": "Low",
+    # arguments forwarding (apply(this, arguments)) is the idiom.
+    "noArguments": "Low",
+    # Subclass-aware static idiom (instanceof this / new this).
+    "noThisInStatic": "Low",
+    # Global isFinite/isNaN vs Number.*: coercion style.
+    "noGlobalIsFinite": "Low",
+    "noGlobalIsNan": "Low",
+    # new RegExp(literal) vs /literal/: style.
+    "useRegexLiterals": "Low",
+    # Writing document.cookie is the cookie feature itself.
+    "noDocumentCookie": "Low",
+    # Redundant only in ESM (CommonJS case dropped as false);
+    # a harmless directive is style.
+    "noRedundantUseStrict": "Low",
+    # Unused positional parameters document callback/stream arity.
+    "noUnusedFunctionParameters": "Low",
+    # Defining `then` is how a thenable is built; accidental
+    # thenables are an API-shape risk, not a proven bug.
+    "noThenProperty": "Low",
+    # "Useless X" complexity rules: mechanical simplification.
+    "noUselessEscapeInRegex": "Low",
+    "noUselessEscapeInString": "Low",
+    "noUselessThisAlias": "Low",
+    "noUselessUndefinedInitialization": "Low",
+    "noUselessConstructor": "Low",
+    "noUselessSwitchCase": "Low",
+    "useLiteralKeys": "Low",
+    "useMathMinMax": "Low",
 }
 
 _HOOK_NAMES = ("before", "after", "beforeEach", "afterEach",
                "beforeAll", "afterAll")
 
+# Object.prototype members are not globals: binding one locally
+# (destructured or as a parameter) shadows nothing.
+_PROTOTYPE_MEMBERS = {
+    "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable",
+    "toString", "toLocaleString", "valueOf", "constructor",
+}
 
-def _biome_severity(rule_id: str, tool_severity) -> str:
+
+def _is_es_module(rel_path: str, root: Path) -> bool:
+    """True when a JS/TS file is an ES module (strict by default).
+
+    Extension first (.mjs/.mts ESM, .cjs/.cts CommonJS), then
+    top-level import/export syntax, then the nearest package.json
+    "type". Default .js with none of those is CommonJS under Node
+    semantics — where 'use strict' is what enables strict mode.
+    """
+    suffix = Path(rel_path).suffix.lower()
+    if suffix in (".mjs", ".mts"):
+        return True
+    if suffix in (".cjs", ".cts"):
+        return False
+    text = "\n".join(_file_lines(root, rel_path))
+    if re.search(r"(?m)^\s*(?:import\s+[^('\" ]|import\s*['\"]"
+                 r"|export\s+(?:default|const|let|var|function|class|\{))",
+                 text):
+        return True
+    directory = Path(rel_path).parent
+    while True:
+        package = root / directory / "package.json"
+        try:
+            data = json.loads(package.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            return data.get("type") == "module"
+        if str(directory) in (".", ""):
+            return False
+        directory = directory.parent
+
+
+def _is_declaration_file(rel_path: str) -> bool:
+    return bool(re.search(r"\.d\.(ts|mts|cts)$", rel_path.lower()))
+
+
+def _biome_severity(rule_id: str, tool_severity, rel_path: str = "",
+                    line: int = 0, root: Path | None = None) -> str:
     if rule_id.startswith("parse"):
         return "Critical"  # syntax error: the file does not parse
     cap = None
@@ -1311,6 +1817,20 @@ def _biome_severity(rule_id: str, tool_severity) -> str:
     rule_name = rule_id.rsplit("/", 1)[-1]
     if rule_name in _BIOME_RULE_CAPS:
         cap = _min_severity(cap, _BIOME_RULE_CAPS[rule_name])
+    # Type-precision rules in a public .d.ts are deliberate API
+    # typing (any / {} defaults in published signatures), honestly
+    # Low; the same rule in implementation .ts keeps Medium —
+    # there `any` defeats the project's own type checking.
+    if rule_name in ("noExplicitAny", "noBannedTypes") \
+            and _is_declaration_file(rel_path):
+        cap = _min_severity(cap, "Low")
+    # An unused catch binding is idiomatic (catch (e) { fallback });
+    # an unused declared variable can hide a real mistake and
+    # keeps Medium.
+    if rule_name == "noUnusedVariables" and root is not None:
+        flagged = _flagged_line(root, rel_path, line)
+        if re.search(r"\bcatch\s*\(\s*[A-Za-z_$][\w$]*\s*\)", flagged):
+            cap = _min_severity(cap, "Low")
     return _min_severity(map_severity(tool_severity), cap)
 
 
@@ -1324,6 +1844,12 @@ def _biome_false_idiom(rule_id: str, message: str, rel_path: str,
       (``var after = require('after')``): the calls are to the local
       function, not a test-framework hook. A real duplicate hook
       (name not bound anywhere in the file) is kept.
+    - Round 2: 'use strict' in CommonJS (it enables strict mode),
+      the safe Object.prototype.<m>.call form, destructured
+      Object.prototype members (not globals), the chained
+      module.exports export idiom, documented enum aliases, and
+      Biome's var-redeclaration scope bug (unused / used-before-
+      declaration on a redeclared, actually-used var).
     """
     rule_name = rule_id.rsplit("/", 1)[-1]
     if rule_name == "noGlobalAssign":
@@ -1355,6 +1881,96 @@ def _biome_false_idiom(rule_id: str, message: str, rel_path: str,
             rf"|\{{[^}}]*\b{hook}\b[^}}]*\}}\s*=\s*require\s*\(",
             text)
         return bound is not None
+    # --- round 2 proven-false idioms -------------------------------
+    flagged = _flagged_line(root, rel_path, line)
+    if rule_name == "noRedundantUseStrict":
+        # In CommonJS the directive ENABLES strict mode; only in
+        # ESM (strict by default) is it redundant (kept, Low).
+        return not _is_es_module(rel_path, root)
+    if rule_name == "noPrototypeBuiltins":
+        # Object.prototype.<m>.call(obj, ...) is the safe form the
+        # rule itself recommends; direct obj.<m> stays reported.
+        return bool(re.search(
+            r"Object\.prototype\.\w+\.(?:call|apply|bind)\s*\(",
+            flagged))
+    if rule_name == "noShadowRestrictedNames":
+        if "Object.prototype" in flagged:
+            return True  # destructured/aliased prototype member
+        named = re.search(r"`([A-Za-z_$][\w$]*)`", message or "")
+        if named:
+            return named.group(1) in _PROTOTYPE_MEMBERS
+        declared = re.search(
+            r"\b(?:const|let|var|function)\s+([A-Za-z_$][\w$]*)"
+            r"|\{\s*([A-Za-z_$][\w$]*)"
+            r"|\(\s*([A-Za-z_$][\w$]*)\s*[,)]", flagged)
+        if declared:
+            name = next(g for g in declared.groups() if g)
+            if name in _PROTOTYPE_MEMBERS:
+                return True
+        # A prototype member bound as a parameter later in the
+        # parameter list: (value, constructor, props) => ...
+        params = re.search(r"\(([^()]*)\)\s*=>|function\s*\w*\s*"
+                           r"\(([^()]*)\)", flagged)
+        if params:
+            names = re.findall(r"[A-Za-z_$][\w$]*",
+                               params.group(1) or params.group(2) or "")
+            return any(name in _PROTOTYPE_MEMBERS for name in names)
+        return False
+    if rule_name == "noAssignInExpressions":
+        # Canonical CommonJS chained export:
+        # var app = module.exports = express();
+        return bool(re.search(
+            r"\b(?:var|let|const)\s+[\w$]+\s*="
+            r"(?:\s*(?:module\.exports|exports(?:\.[\w$]+)?)\s*=)+"
+            r"|^\s*(?:module\.exports|exports\.[\w$]+)\s*=\s*"
+            r"[\w$]+\s*=[^=]", flagged))
+    if rule_name == "noDuplicateEnumValues":
+        # Documented alias (deprecated/renamed value kept for
+        # compatibility) is deliberate API, not a copy-paste bug.
+        lines = _file_lines(root, rel_path)
+        above = "\n".join(lines[max(0, line - 5):line - 1])
+        return bool(re.search(
+            r"//|/\*|\*", above) and re.search(
+                r"\b(alias|deprecated|renamed|formerly|compat)",
+                above, re.IGNORECASE))
+    if rule_name in ("noUnusedVariables",
+                     "noInvalidUseBeforeDeclaration"):
+        # Biome scope bug around var redeclaration (round 2):
+        # `var x = ...; use(x); ... var x = ...` reported x unused
+        # and used-before-declaration. Proven false when the name
+        # is var-redeclared (or parameter + var) AND actually used.
+        lines = _file_lines(root, rel_path)
+        if not lines:
+            return False
+        text = "\n".join(lines)
+        if rule_name == "noUnusedVariables":
+            declared = re.search(r"\bvar\s+([A-Za-z_$][\w$]*)", flagged)
+            if not declared:
+                return False
+            name = declared.group(1)
+            declarations = len(re.findall(rf"\bvar\s+{name}\b", text))
+            uses = len(re.findall(rf"\b{name}\b", text)) - declarations
+            return declarations >= 2 and uses >= 1
+        for name in set(re.findall(r"[A-Za-z_$][\w$]*", flagged)):
+            decl_lines = [i for i, text_line in enumerate(lines, 1)
+                          if re.search(rf"\bvar\s+{name}\b", text_line)]
+            if not decl_lines:
+                continue
+            param_lines = [i for i, text_line in enumerate(lines, 1)
+                           if re.search(
+                               rf"function\s*\w*\s*\([^)]*\b{name}\b"
+                               rf"|\([^)]*\b{name}\b[^)]*\)\s*=>",
+                               text_line)]
+            # Parameter + var of the same name is ONE binding,
+            # bound from function entry: uses before the var
+            # statement are not use-before-declaration.
+            if any(p < line and any(p <= d <= p + 40
+                                    for d in decl_lines)
+                   for p in param_lines):
+                return True
+            if min(decl_lines) < line and len(decl_lines) >= 2:
+                return True
+        return False
     return False
 
 
@@ -1446,11 +2062,12 @@ def _parse_biome(data: dict, root: Path) -> list[Finding]:
         message = diag.get("message") or diag.get("description") or rule_id
         if _biome_false_idiom(rule_id, message, rel_path, line, root):
             continue  # proven-false idiom (see _biome_false_idiom)
-        severity = _biome_severity(rule_id, diag.get("severity"))
+        severity = _biome_severity(rule_id, diag.get("severity"),
+                                   rel_path, line, root)
         context = path_context(rel_path)
         if context is not None:
+            message += _context_label(context, "Low", severity)
             severity = _cap_severity(severity, "Low")
-            message += _context_label(context)
         findings.append(Finding(
             tool="biome", rule_id=rule_id,
             category="security" if rule_id.startswith("lint/security/")
@@ -1464,6 +2081,32 @@ def _parse_biome(data: dict, root: Path) -> list[Finding]:
 
 
 _LIZARD_LOC_RE = re.compile(r"^(.*)@(\d+)-(\d+)@(.+)$")
+
+
+def _lizard_finding(func_name: str, ccn: float, rel_path: str,
+                    line: int, root: Path) -> Finding:
+    """Complexity finding with an honest severity scale (round 2).
+
+    Flat Medium made CCN 16 (a test closure) equal to CCN 53
+    (production parser): CCN 16-19 is Low (marginally over the
+    threshold — switch/character-class dispatch inflates it),
+    CCN >= 20 stays Medium, and test/example/docs context caps
+    at Low with a label like every other tool.
+    """
+    severity = "Medium" if ccn >= 20 else "Low"
+    context = _file_context(root, rel_path)
+    label = ""
+    if context is not None:
+        label = _context_label(context, "Low", severity)
+        severity = _cap_severity(severity, "Low")
+    return Finding(
+        tool="lizard", rule_id="CCN", category="complexity",
+        severity=severity, file=rel_path, line=line, col=0,
+        message=f"Function '{func_name}' has cyclomatic complexity "
+                f"{int(ccn)} (threshold 15).{label}",
+        fix=f"Split '{func_name}' into smaller functions.",
+        safe_fix=False,
+    )
 
 
 def _parse_lizard_csv(text: str, root: Path) -> list[Finding]:
@@ -1495,15 +2138,9 @@ def _parse_lizard_csv(text: str, root: Path) -> list[Finding]:
         else:
             func_name, start, file_path = row[7] if len(row) > 7 else loc, \
                 row[9] if len(row) > 9 else 0, row[6] if len(row) > 6 else loc
-        findings.append(Finding(
-            tool="lizard", rule_id="CCN", category="complexity",
-            severity="Medium", file=_rel(file_path, root),
-            line=int(start) if str(start).isdigit() else 0, col=0,
-            message=f"Function '{func_name}' has cyclomatic complexity "
-                    f"{int(ccn)} (threshold 15).",
-            fix=f"Split '{func_name}' into smaller functions.",
-            safe_fix=False,
-        ))
+        findings.append(_lizard_finding(
+            func_name, ccn, _rel(file_path, root),
+            int(start) if str(start).isdigit() else 0, root))
     return findings
 
 
@@ -1528,14 +2165,8 @@ def _parse_lizard_xml(text: str, root: Path) -> list[Finding]:
             m = re.search(r"at\s+(.+):(\d+)\s*$", name)
             file_path, line = (m.group(1), int(m.group(2))) if m else ("", 0)
             func_name = name.split("(")[0].strip()
-            findings.append(Finding(
-                tool="lizard", rule_id="CCN", category="complexity",
-                severity="Medium", file=_rel(file_path, root), line=line, col=0,
-                message=f"Function '{func_name}' has cyclomatic complexity "
-                        f"{int(ccn)} (threshold 15).",
-                fix=f"Split '{func_name}' into smaller functions.",
-                safe_fix=False,
-            ))
+            findings.append(_lizard_finding(
+                func_name, ccn, _rel(file_path, root), line, root))
     return findings
 
 
@@ -1684,6 +2315,192 @@ def _is_header_duplicate(first_rel: str, first_start: int, lines: int,
     )
 
 
+# Clone severity scale (round 2): Medium only for substantial
+# duplication — at least 8 SUBSTANTIVE (executable) lines, or a
+# >=10-line clone with at least 5 substantive lines (comment- or
+# signature-heavy logic clones). Calibration from the verified
+# repos: 6-7 line clones and 8-10 line middleware skeletons
+# (<=5 substantive) were honestly Low; >=10 line logic clones and
+# a 42-line copied method honestly Medium; docstring/signature
+# parity clones of any length Low (few substantive lines).
+_JSCPD_MEDIUM_SUBSTANTIVE = 8
+_JSCPD_MEDIUM_LINES = 10
+_JSCPD_MEDIUM_LINES_SUBSTANTIVE = 5
+
+_DECLARATION_RE = re.compile(
+    r"^(?:async\s+def|def|class|func|function|interface|enum|struct|"
+    r"trait|impl|type\s+\w+\s*=|"
+    r"(?:public|private|protected|internal|static|final|abstract|"
+    r"override|virtual|sealed|readonly|async|export|declare|"
+    r"pub(?:\([^)]*\))?)\b[^=;]*[({;:]?\s*$|"
+    r"export\s+(?:default\s+)?(?:class|function|const|let|var|"
+    r"interface|enum|type|abstract)\b)")
+# Signature parameters (with defaults), call kwargs and object
+# properties: API-shape lines, not executable logic.
+_SIGNATURE_PARAM_RE = re.compile(
+    r"^[A-Za-z_][\w]*\s*(?::\s*[^()]+|=[^=].*)?,\s*$"
+    r"|^[A-Za-z_][\w]*\s*=\s*[\w.]*"
+    r"(?:TypeVar|NewType|TypeAliasType)\s*\(")
+_BRACE_ONLY_RE = re.compile(r"^[\{\}\(\)\[\];,]+$")
+
+
+def _clone_line_kinds(root: Path, rel_path: str,
+                      start: int, end: int) -> list[tuple[str, str]] | None:
+    """[(kind, normalised text)] for lines start..end, or None when
+    the file is unreadable.
+
+    Kinds: "code" (substantive executable logic), "declaration"
+    (annotation/decorator, signature/field declaration, signature
+    parameter), "comment" (comment/docstring), "import"
+    (import/package/file-opening boilerplate), "blank", "brace".
+    Blank, comment/docstring, import/package, brace-only,
+    annotation/decorator and signature/field-declaration lines are
+    not substantive: duplicated Javadoc or parallel API signatures
+    cannot drift apart the way duplicated logic can. Block
+    comments and Python docstrings are tracked from the top of
+    the file so a clone starting inside one is classified
+    correctly.
+    """
+    lines = _file_lines(root, rel_path)
+    if not lines or start < 1:
+        return None
+    is_python = rel_path.lower().endswith((".py", ".pyi"))
+    kinds: list[tuple[str, str]] = []
+    in_block = False       # /* ... */
+    in_docstring = None    # python triple-quote delimiter
+    for index, raw in enumerate(lines, start=1):
+        stripped = raw.strip()
+        kind = "code"
+        if in_docstring:
+            kind = "comment"
+            if in_docstring in stripped:
+                in_docstring = None
+        elif in_block:
+            kind = "comment"
+            if "*/" in stripped:
+                in_block = False
+        elif not stripped:
+            kind = "blank"
+        elif is_python and stripped.startswith(('"""', "'''")):
+            kind = "comment"
+            delim = stripped[:3]
+            if stripped.count(delim) < 2:
+                in_docstring = delim
+        elif stripped.startswith("/*"):
+            kind = "comment"
+            if "*/" not in stripped[2:]:
+                in_block = True
+        elif stripped.startswith(("//", "#", "<!--")) \
+                or stripped == "*" or stripped.startswith("* "):
+            kind = "comment"
+        elif _is_boilerplate_line(stripped) \
+                or stripped in ("'use strict';", '"use strict";',
+                                "'use strict'", '"use strict"'):
+            kind = "import"
+        elif _BRACE_ONLY_RE.match(stripped):
+            kind = "brace"
+        elif re.match(r"^@[\w.]+(\(.*\))?$", stripped):
+            kind = "declaration"  # annotation / decorator
+        elif _DECLARATION_RE.match(stripped) \
+                or _SIGNATURE_PARAM_RE.match(stripped):
+            kind = "declaration"
+        if start <= index <= end:
+            kinds.append((kind, re.sub(r"\s+", " ", stripped)))
+        if index >= end and not in_block and not in_docstring:
+            break
+    return kinds
+
+
+# Guard/delegation idiom lines: a null check, a bare/null return,
+# a null-sink call, or a call forwarded to a delegate. Every
+# adapter/wrapper in a codebase carries the same few, so a span
+# made of them is boilerplate however long clustering stretches
+# it — they do not count toward clone severity (stream E: a
+# clustered null-guard/delegation idiom reached Medium on span
+# alone while its substantive content was the idiom itself).
+_IDIOM_LINE_RE = re.compile(
+    r"^(?:return\s*(?:null|nil|None|undefined)?\s*;?$"
+    r"|(?:if|else\s+if|while)\s*\(.*(?:==|!=|===|!==|\bis\b|\bis\s+not\b)"
+    r"\s*(?:null|nil|None|undefined)\b.*\)\s*\{?$"
+    r"|(?:return\s+)?(?:this\.|self\.)?delegate\w*(?:\(\))?\.\w+\(.*\)\s*;?$"
+    r"|[\w.]+\.\w*[Nn]ull\w*\([^)]*\)\s*;?$)")
+
+
+def _clone_line_counts(root: Path, rel_path: str,
+                       start: int, end: int) \
+        -> tuple[int, int, bool, int, int, int]:
+    """(substantive, declaration, readable, comment, scaffold,
+    effective) for start..end. Scaffold = comment + import
+    lines: the non-code frame a clone can be made of. Effective
+    = substantive lines that are not guard/delegation idiom
+    (_IDIOM_LINE_RE); severity scales by effective, not by raw
+    span. Unreadable file returns readable=False and the caller
+    falls back to raw size.
+    """
+    kinds = _clone_line_kinds(root, rel_path, start, end)
+    if kinds is None:
+        return 0, 0, False, 0, 0, 0
+    substantive = sum(1 for kind, _ in kinds if kind == "code")
+    effective = sum(1 for kind, text in kinds
+                    if kind == "code" and not _IDIOM_LINE_RE.match(text))
+    declaration = sum(1 for kind, _ in kinds if kind == "declaration")
+    comment = sum(1 for kind, _ in kinds if kind == "comment")
+    scaffold = comment + sum(1 for kind, _ in kinds if kind == "import")
+    return substantive, declaration, True, comment, scaffold, effective
+
+
+def _identical_substantive_lines(root: Path, regions) -> int:
+    """How many substantive lines are actually duplicated between
+    the two clone regions (normalised-text multiset intersection).
+
+    A token clone can reach one line into the following
+    declaration/body without that line being duplicated at all
+    (import block + class line, Javadoc tail + mandated signature
+    whose bodies differ); counting substantive lines merely
+    PRESENT in the span let that one line rescue a
+    comment/import-only clone (round-2 re-verification).
+    """
+    return _identical_clone_lines(root, regions)[0]
+
+
+def _identical_clone_lines(root: Path, regions) \
+        -> tuple[int, int, int, int] | None:
+    """(identical code, identical declaration, identical comment,
+    aligned identical non-blank) between the two clone regions,
+    or None when a side is unreadable.
+
+    Identical counts are normalised-text multiset intersections
+    per line kind; aligned counts lines that are textually equal
+    at the same offset in both regions. A trivial token clone —
+    token-shape coincidence between unrelated code — has no
+    identical logic line, at most one identical declaration/
+    comment line (a shared type-alias line at a shifted offset),
+    and no aligned identical line at all, while every real
+    small clone keeps identical lines in alignment or several
+    identical lines shifted by an inserted blank (stream E
+    calibration across the verified repos).
+    """
+    sides = []
+    for rel, start, end in regions:
+        kinds = _clone_line_kinds(root, rel, start, end)
+        if kinds is None:
+            return None
+        sides.append(kinds)
+    counts = []
+    for kind_wanted in ("code", "declaration", "comment"):
+        remaining = [text for kind, text in sides[1]
+                     if kind == kind_wanted and text]
+        identical = 0
+        for kind, text in sides[0]:
+            if kind == kind_wanted and text and text in remaining:
+                remaining.remove(text)
+                identical += 1
+        counts.append(identical)
+    aligned = sum(1 for (_ka, ta), (_kb, tb) in zip(*sides)
+                  if ta and ta == tb)
+    return counts[0], counts[1], counts[2], aligned
+
+
 def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
     """Parse jscpd duplicates, keeping only code-to-code duplication.
 
@@ -1700,8 +2517,18 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
     is what stops the flood. Duplicates that lie entirely inside the
     leading license/import header of both files are also dropped
     (_is_header_duplicate): every file carries the same header.
+
+    Round 2 (flat Medium + pairwise explosion were the root cause:
+    one boilerplate block reported 18 times, Javadoc-only clones at
+    Medium): clones whose duplicated lines are only comments /
+    imports / blanks / braces are dropped; severity scales by
+    substantive lines (_JSCPD_MEDIUM_SUBSTANTIVE); overlapping
+    fragments and pairwise reports of one clone class cluster into
+    ONE finding listing the other locations; example/benchmark/
+    sandbox/docs context caps at Low with a label.
     """
-    findings: list[Finding] = []
+    # region = (file, start, end); clone = (region, region, lines)
+    clones: list[tuple[tuple, tuple, int]] = []
     for dup in data.get("duplicates") or []:
         first = dup.get("firstFile") or {}
         second = dup.get("secondFile") or {}
@@ -1716,24 +2543,326 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
             or _is_test_file(second_rel)
         ):
             continue
-        lines = dup.get("lines")
-        if _is_header_duplicate(
-            first_rel, int(first.get("start") or 0), int(lines or 0),
-            second_rel, int(second.get("start") or 0), root,
-        ):
+        lines = int(dup.get("lines") or 0)
+        first_start = int(first.get("start") or 0)
+        second_start = int(second.get("start") or 0)
+        if _is_header_duplicate(first_rel, first_start, lines,
+                                second_rel, second_start, root):
             continue
+        regions = (
+            (first_rel, first_start, first_start + max(lines, 1) - 1),
+            (second_rel, second_start, second_start + max(lines, 1) - 1),
+        )
+        counts = [_clone_line_counts(root, rel, start, end)
+                  for rel, start, end in regions]
+        if all(c[2] for c in counts):
+            sub = max(c[0] for c in counts)
+            decl = max(c[1] for c in counts)
+            comment = max(c[3] for c in counts)
+            scaffold = max(c[4] for c in counts)
+            # Comment-dominated clones (shared Javadoc, author
+            # tags) with no logic, or a trivial token clone with
+            # at most one substantive line and no declaration:
+            # not duplicated code. Signature/docstring parity
+            # (declarations, no logic) is kept at Low instead —
+            # a full signature with parameters is many declaration
+            # lines, well above the decl<=3 bar below.
+            #
+            # Scaffold clones (re-verification): an import block /
+            # import tail / Javadoc tail + mandated signature that
+            # reaches one line into the following declaration or
+            # body. At most one substantive line is even present,
+            # NONE of it is actually duplicated between the sides,
+            # and the rest is comment/import frame plus at most a
+            # mandated signature (annotations + one line): no
+            # logic is duplicated, so no finding. Real small
+            # idiom clones keep at least one identical substantive
+            # line (delegation, null guard, catch-wrap) and stay.
+            if (sub == 0 and decl <= 3 and comment >= 3
+                    and lines < 10) \
+                    or (sub <= 1 and decl == 0 and lines < 10) \
+                    or (sub <= 1 and decl <= 3 and scaffold >= 2
+                        and lines < 10
+                        and _identical_substantive_lines(root, regions)
+                        == 0):
+                continue
+            # Trivial token clone (stream E): no identical logic
+            # line, at most one identical declaration/comment
+            # line, and no aligned identical line — token-shape
+            # coincidence between unrelated code, not duplicated
+            # code. Real small clones keep an identical logic
+            # line, several identical declaration/comment lines
+            # (signature/docstring parity), or aligned identical
+            # lines (mirrored API), and stay.
+            identical = _identical_clone_lines(root, regions)
+            if identical is not None and identical[0] == 0 \
+                    and identical[1] + identical[2] <= 1 \
+                    and identical[3] == 0:
+                continue
+        clones.append((regions[0], regions[1], lines))
+
+    # Cluster: fragment splits of one block pair (same file pair,
+    # regions overlap by at least half the smaller) and pairwise
+    # reports of one clone class (near-identical anchor region,
+    # >=80% overlap, against different counterparts). The stricter
+    # cross-pair bar stops transitive chains merging distinct
+    # neighbouring blocks into one finding.
+    #
+    # Re-verification: one copied method can also arrive as a
+    # chain of fragments that barely overlap — type-adapted lines
+    # break the token match, leaving gaps between fragments
+    # (same file pair, same order). Those tile one copy and
+    # merge when near-contiguous (gap <= 8) on at least one side
+    # and within 32 lines on the other (stream E widened the old
+    # both-sides <=8 window: one copy carrying extra docstring
+    # lines between fragments diverged further on that side).
+    # A smaller fragment that overlaps a larger clone of the same
+    # pair on ONE side only (straddling its edge, counterpart
+    # elsewhere) is absorbed into it: it is reported as part of
+    # the larger finding, not as its own, and does not extend
+    # the measured span (its other side is different code, so
+    # union-measuring it would inflate severity).
+    parent = list(range(len(clones)))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def overlap_lines(a: tuple, b: tuple) -> int:
+        if a[0] != b[0]:
+            return 0
+        return max(0, min(a[2], b[2]) - max(a[1], b[1]) + 1)
+
+    def overlap_ratio(a: tuple, b: tuple) -> float:
+        smaller = min(a[2] - a[1], b[2] - b[1]) + 1
+        shared = overlap_lines(a, b)
+        return shared / smaller if shared > 0 else 0.0
+
+    def gap_lines(a: tuple, b: tuple) -> int:
+        """Lines between two regions of one file (negative when
+        they overlap)."""
+        if a[1] <= b[1]:
+            return b[1] - a[2] - 1
+        return a[1] - b[2] - 1
+
+    _docstring_fragment_cache: dict[int, bool] = {}
+
+    def docstring_fragment(index: int) -> bool:
+        """True when clone *index* is a comment-dominated
+        fragment (>=4 identical comment lines, <=1 identical
+        logic line): the docstring part of a method pair."""
+        if index not in _docstring_fragment_cache:
+            identical = _identical_clone_lines(
+                root, clones[index][:2])
+            _docstring_fragment_cache[index] = bool(
+                identical and identical[2] >= 4
+                and identical[0] <= 1)
+        return _docstring_fragment_cache[index]
+
+    absorbed: set[int] = set()
+    for i in range(len(clones)):
+        for j in range(i + 1, len(clones)):
+            pair_i = tuple(sorted((clones[i][0][0], clones[i][1][0])))
+            pair_j = tuple(sorted((clones[j][0][0], clones[j][1][0])))
+            same_pair = pair_i == pair_j
+            ratio = max(overlap_ratio(a, b) for a in clones[i][:2]
+                        for b in clones[j][:2])
+            if ratio >= 0.8 or (same_pair and ratio >= 0.5):
+                parent[find(i)] = find(j)
+                continue
+            if not same_pair:
+                continue
+            # Align regions by file: (region in pair[0], pair[1]).
+            aligned = []
+            for clone in (clones[i], clones[j]):
+                by_file = {region[0]: region for region in clone[:2]}
+                aligned.append((by_file[pair_i[0]], by_file[pair_i[1]]))
+            (a1, b1), (a2, b2) = aligned
+            same_order = (a1[1] - a2[1]) * (b1[1] - b2[1]) >= 0
+            gaps = sorted((gap_lines(a1, a2), gap_lines(b1, b2)))
+            # Fragments tiling one copy: near-contiguous on both
+            # sides, or — stream E — near-contiguous on one side
+            # with the other side diverged by extra docstring
+            # lines in one copy (signature fragment + docstring-
+            # parameter fragment of one method pair, gap 22 on
+            # one side and 1 on the other, escaped the old
+            # both-sides <=8 window and double-reported). The
+            # widened path requires a comment-dominated fragment
+            # (the docstring part: >=4 identical comment lines,
+            # <=1 identical logic line) and small fragments:
+            # distinct neighbouring copied methods are code-
+            # heavy on both fragments and stay separate however
+            # close they sit, as does a large docstring clone
+            # next to a signature clone.
+            if same_order and gaps[0] <= 8 and (
+                    gaps[1] <= 8 or (gaps[1] <= 32
+                                     and clones[i][2] <= 25
+                                     and clones[j][2] <= 25
+                                     and (docstring_fragment(i)
+                                          or docstring_fragment(j)))):
+                parent[find(i)] = find(j)  # fragments tiling one copy
+                continue
+            # One-side absorption: the smaller clone overlaps the
+            # larger on one side by at least a third of itself.
+            smaller, larger = (i, j) if clones[i][2] < clones[j][2] \
+                else (j, i) if clones[j][2] < clones[i][2] else (None, None)
+            if smaller is not None:
+                shared = max(overlap_lines(a, b)
+                             for a in clones[smaller][:2]
+                             for b in clones[larger][:2])
+                if shared >= 2 and shared * 3 >= clones[smaller][2]:
+                    parent[find(i)] = find(j)
+                    absorbed.add(smaller)
+    clusters: dict[int, list[int]] = {}
+    for i in range(len(clones)):
+        clusters.setdefault(find(i), []).append(i)
+
+    findings: list[Finding] = []
+    for members in clusters.values():
+        # Absorbed fragments do not contribute regions, locations
+        # or measured size — unless every member was absorbed
+        # (a cycle), in which case keep them all.
+        kept = [i for i in members if i not in absorbed] or members
+        regions = sorted({region for i in kept
+                          for region in clones[i][:2]})
+        # Substantive size: the largest single clone, or the
+        # largest per-file-pair union (merged fragments of one
+        # block pair). A whole-class union would inflate pairwise
+        # skeleton reports by summing distinct blocks in one file.
+        # Measured in EFFECTIVE lines (guard/delegation idiom
+        # excluded, _IDIOM_LINE_RE): severity reflects the
+        # substantive logic duplicated, not the span clustering
+        # stretched it over (stream E).
+        substantive = 0
+        readable_any = False
+        union_lines = 0
+
+        def measure(spans_by_file: dict) -> None:
+            nonlocal substantive, readable_any, union_lines
+            for rel, spans in spans_by_file.items():
+                merged: list[list[int]] = []
+                for start, end in sorted(spans):
+                    # Fragments tiling one copy sit a few lines
+                    # apart (type-adapted lines break the match);
+                    # measure them as the one block they are.
+                    if merged and start <= merged[-1][1] + 9:
+                        merged[-1][1] = max(merged[-1][1], end)
+                    else:
+                        merged.append([start, end])
+                for start, end in merged:
+                    union_lines = max(union_lines, end - start + 1)
+                    _sub, _decl, readable, _comment, _scaffold, \
+                        effective = _clone_line_counts(
+                            root, rel, start, end)
+                    readable_any = readable_any or readable
+                    substantive = max(substantive, effective)
+
+        pairs: dict[tuple, dict] = {}
+        for i in kept:
+            first, second, _lines = clones[i]
+            pair = tuple(sorted((first[0], second[0])))
+            by_file = pairs.setdefault(pair, {})
+            for rel, start, end in (first, second):
+                by_file.setdefault(rel, []).append((start, end))
+        for by_file in pairs.values():
+            measure(by_file)
+        max_lines = max(clones[i][2] for i in kept)
+        if readable_any:
+            display_lines = max(union_lines, max_lines)
+            severity = "Medium" if (
+                substantive >= _JSCPD_MEDIUM_SUBSTANTIVE
+                or (display_lines >= _JSCPD_MEDIUM_LINES
+                    and substantive >= _JSCPD_MEDIUM_LINES_SUBSTANTIVE)
+            ) else "Low"
+        else:
+            # Files unreadable: fall back to raw clone size.
+            severity = "Medium" if max_lines >= 10 else "Low"
+            display_lines = max_lines
+        # Anchor on a production region when the class has one;
+        # cap only when the anchor (or every region) is non-prod.
+        contexts = {region: _file_context(root, region[0])
+                    for region in regions}
+        anchor = next((r for r in regions if contexts[r] is None),
+                      regions[0])
+        context = contexts[anchor]
+        if context is None and all(contexts[r] is not None
+                                   for r in regions):
+            context = contexts[regions[0]]
+        label = ""
+        if context is not None:
+            label = _context_label(context, "Low", severity)
+            severity = _cap_severity(severity, "Low")
+        # Location list cosmetics (re-verification): dedupe by
+        # (file, start) — the same location arrived with several
+        # fragment lengths — and remove the finding's own
+        # location, including offset fragments of the anchor block
+        # in the anchor file ("also appears in" itself a few
+        # lines later). A non-overlapping second location in the
+        # anchor file is a real other location and stays.
+        deduped_regions: dict[tuple, tuple] = {}
+        for region in regions:
+            key = (region[0], region[1])
+            if key not in deduped_regions \
+                    or region[2] > deduped_regions[key][2]:
+                deduped_regions[key] = region
+        # The anchor block may be a chain of tiling fragments;
+        # fragment locations inside that merged span in the
+        # anchor file are the finding itself, not other
+        # locations. The span grows over the fragment gaps
+        # clustering merges (<=32 for a docstring fragment), so
+        # a merged second fragment in the anchor file is not
+        # listed as another copy of itself; a genuinely separate
+        # copy in the anchor file sits further away and stays.
+        anchor_span = [anchor[1], anchor[2]]
+        changed = True
+        while changed:
+            changed = False
+            for region in deduped_regions.values():
+                if region[0] != anchor[0]:
+                    continue
+                if region[1] <= anchor_span[1] + 32 \
+                        and region[2] >= anchor_span[0] - 32:
+                    if region[1] < anchor_span[0] \
+                            or region[2] > anchor_span[1]:
+                        anchor_span[0] = min(anchor_span[0], region[1])
+                        anchor_span[1] = max(anchor_span[1], region[2])
+                        changed = True
+        others = [r for r in sorted(deduped_regions.values())
+                  if not (r[0] == anchor[0]
+                          and r[1] <= anchor_span[1]
+                          and r[2] >= anchor_span[0])]
+        if not others:
+            others = [r for r in sorted(deduped_regions.values())
+                      if r != anchor]
+        # Sub-fragment starts inside the same copy are one
+        # location, not several (stream E): collapse same-file
+        # regions that overlap or tile within the fragment gap
+        # into the earliest start. Genuinely separate copies in
+        # one file (further apart) each stay listed.
+        collapsed: list[list] = []
+        for region in others:
+            if collapsed and collapsed[-1][0] == region[0] \
+                    and region[1] <= collapsed[-1][2] + 9:
+                collapsed[-1][2] = max(collapsed[-1][2], region[2])
+            else:
+                collapsed.append([region[0], region[1], region[2]])
+        others = [tuple(region) for region in collapsed]
+        locations = ", ".join(
+            f"{rel} (line {start})" for rel, start, _end in others[:5])
+        if len(others) > 5:
+            locations += f", and {len(others) - 5} more locations"
         findings.append(Finding(
-            tool="jscpd", rule_id="jscpd-duplicate", category="duplication",
-            severity="Medium",
-            file=first_rel,
-            line=int(first.get("start") or 0), col=0,
-            message=f"Duplicated code ({lines} lines) also appears in "
-                    f"{second_rel}"
-                    + (f" (line {second.get('start')})" if second.get("start") else "")
-                    + ".",
+            tool="jscpd", rule_id="jscpd-duplicate",
+            category="duplication", severity=severity,
+            file=anchor[0], line=anchor[1], col=0,
+            message=f"Duplicated code ({display_lines} lines) also "
+                    f"appears in {locations}.{label}",
             fix="Extract the duplicated block into a shared function.",
             safe_fix=False,
         ))
+    findings.sort(key=lambda f: (f.file, f.line))
     return findings
 
 
