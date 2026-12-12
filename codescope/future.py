@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+import shlex
 import shutil
 import subprocess
 import threading
@@ -679,26 +681,376 @@ def _read_lines(path: Path) -> list[str]:
         return []
 
 
-def _line_finder(lines: list[str]):
-    """Callable locating a needle's line (1-based), preferring lines
-    not already claimed by an earlier dependency (so the same spec
-    declared in runtime and dev sections points at both places)."""
-    claimed: set[int] = set()
+def _parse_json_with_key_lines(text: str):
+    """Parse JSON, also returning ``{key_path: line}`` for every
+    object key (1-based line of the key itself).
 
-    def find(needle: str) -> int:
-        if not needle:
-            return 0
-        first = 0
-        for lineno, line in enumerate(lines, start=1):
-            if needle in line:
-                if not first:
-                    first = lineno
-                if lineno not in claimed:
-                    claimed.add(lineno)
-                    return lineno
-        return first
+    A dependency's line must be its declaration inside the
+    dependencies section — the first textual occurrence of the
+    package name is just as often a ``keywords`` entry, a script
+    value, or the project's own ``"name"`` (2026-12-12 ten-repo
+    audit: koa/lodash/got F1 findings pointed at all three).
+    Substring search cannot tell those apart; the JSON structure
+    can. Raises ValueError on invalid JSON.
+    """
+    decoder = json.JSONDecoder()
+    key_lines: dict[tuple, int] = {}
+    pos = 0
+    line = 1
+    end = len(text)
 
-    return find
+    def advance(to: int) -> None:
+        nonlocal pos, line
+        line += text.count("\n", pos, to)
+        pos = to
+
+    def skip_ws() -> None:
+        p = pos
+        while p < end and text[p] in " \t\r\n":
+            p += 1
+        advance(p)
+
+    def parse_value(path: tuple):
+        skip_ws()
+        if pos >= end:
+            raise ValueError("unexpected end of JSON")
+        char = text[pos]
+        if char == "{":
+            advance(pos + 1)
+            obj: dict = {}
+            skip_ws()
+            if pos < end and text[pos] == "}":
+                advance(pos + 1)
+                return obj
+            while True:
+                skip_ws()
+                if pos >= end or text[pos] != '"':
+                    raise ValueError("expected object key")
+                key_line = line
+                key, nxt = decoder.raw_decode(text, pos)
+                advance(nxt)
+                key_lines[path + (key,)] = key_line
+                skip_ws()
+                if pos >= end or text[pos] != ":":
+                    raise ValueError("expected ':' after object key")
+                advance(pos + 1)
+                obj[key] = parse_value(path + (key,))
+                skip_ws()
+                if pos < end and text[pos] == ",":
+                    advance(pos + 1)
+                    continue
+                if pos < end and text[pos] == "}":
+                    advance(pos + 1)
+                    return obj
+                raise ValueError("expected ',' or '}' in object")
+        if char == "[":
+            advance(pos + 1)
+            arr: list = []
+            skip_ws()
+            if pos < end and text[pos] == "]":
+                advance(pos + 1)
+                return arr
+            while True:
+                arr.append(parse_value(path + (len(arr),)))
+                skip_ws()
+                if pos < end and text[pos] == ",":
+                    advance(pos + 1)
+                    continue
+                if pos < end and text[pos] == "]":
+                    advance(pos + 1)
+                    return arr
+                raise ValueError("expected ',' or ']' in array")
+        value, nxt = decoder.raw_decode(text, pos)
+        advance(nxt)
+        return value
+
+    data = parse_value(())
+    skip_ws()
+    if pos != end:
+        raise ValueError("trailing data after JSON value")
+    return data, key_lines
+
+
+def _load_json_manifest(path: Path):
+    """``(data, key_lines)`` for a JSON manifest, or ``(None, {})``
+    when it cannot be parsed (warning logged, as before)."""
+    text = "\n".join(_read_lines(path))
+    try:
+        data, key_lines = _parse_json_with_key_lines(text)
+    except (ValueError, RecursionError) as exc:
+        # Fall back to the stdlib parser: if it succeeds the data is
+        # still usable (lines unknown, reported as 0 — never a
+        # guessed first-occurrence line); if it also fails, the
+        # manifest is genuinely unparseable.
+        try:
+            return json.loads(text), {}
+        except json.JSONDecodeError:
+            logger.warning("cannot parse %s: %s", path, exc)
+            return None, {}
+    if not isinstance(data, dict):
+        return {}, key_lines
+    return data, key_lines
+
+
+def _toml_split_key(text: str) -> tuple[str, ...]:
+    """Dotted TOML key/header path -> segments, honouring quoted
+    segments (``target.'cfg(unix)'.dependencies``)."""
+    segments: list[str] = []
+    current = ""
+    quote: str | None = None
+    i = 0
+    while i < len(text):
+        char = text[i]
+        if quote:
+            if char == quote and not (quote == '"' and i > 0
+                                      and text[i - 1] == "\\"):
+                quote = None
+            else:
+                current += char
+        elif char in "\"'":
+            quote = char
+        elif char == ".":
+            segments.append(current.strip())
+            current = ""
+        else:
+            current += char
+        i += 1
+    if current.strip() or segments:
+        segments.append(current.strip())
+    return tuple(s for s in segments if s != "")
+
+
+def _toml_code_part(line: str) -> str:
+    """A TOML line with any ``#`` comment outside strings removed."""
+    quote: str | None = None
+    i = 0
+    while i < len(line):
+        char = line[i]
+        if quote:
+            if char == quote and not (quote == '"' and i > 0
+                                      and line[i - 1] == "\\"):
+                quote = None
+        elif char in "\"'":
+            quote = char
+        elif char == "#":
+            return line[:i]
+        i += 1
+    return line
+
+
+def _toml_bracket_delta(code: str) -> int:
+    """Net ``[``/``{`` minus ``]``/``}`` outside strings."""
+    delta = 0
+    quote: str | None = None
+    i = 0
+    while i < len(code):
+        char = code[i]
+        if quote:
+            if char == quote and not (quote == '"' and i > 0
+                                      and code[i - 1] == "\\"):
+                quote = None
+        elif char in "\"'":
+            quote = char
+        elif char in "[{":
+            delta += 1
+        elif char in "]}":
+            delta -= 1
+        i += 1
+    return delta
+
+
+def _toml_positions(lines: list[str]) -> dict:
+    """Structural positions in a TOML document.
+
+    Returns ``{"headers": [(path, line)], "assignments":
+    [(path, line, statement_text)]}`` where *path* is the full
+    dotted path (current table + key) and *line* is where the
+    header/assignment starts. Multi-line arrays and inline tables
+    are one logical statement. This is what lets a dependency's
+    line be its declaration inside its own table, instead of the
+    first line that merely mentions the name (a ``[package] name``,
+    a comment, a feature list, another table's entry).
+    """
+    headers: list[tuple[tuple, int]] = []
+    assignments: list[tuple[tuple, int, str]] = []
+    table: tuple = ()
+    pending: list[str] = []
+    pending_line = 0
+    depth = 0
+    triple: str | None = None
+
+    def flush() -> None:
+        nonlocal table
+        if not pending:
+            return
+        statement = "\n".join(pending)
+        code = "\n".join(_toml_code_part(part) for part in pending)
+        stripped = code.strip()
+        header = re.match(r"\[\[?\s*(.+?)\s*\]\]?\s*$", stripped,
+                          re.DOTALL)
+        if header and "=" not in stripped.split("]", 1)[0]:
+            table = _toml_split_key(header.group(1))
+            headers.append((table, pending_line))
+            return
+        # Assignment: first '=' outside strings separates key/value.
+        quote: str | None = None
+        for i, char in enumerate(code):
+            if quote:
+                if char == quote and not (quote == '"' and i > 0
+                                          and code[i - 1] == "\\"):
+                    quote = None
+            elif char in "\"'":
+                quote = char
+            elif char == "=":
+                key = _toml_split_key(code[:i].strip())
+                if key:
+                    assignments.append(
+                        (table + key, pending_line, statement))
+                return
+
+    for lineno, raw in enumerate(lines, start=1):
+        if not pending:
+            if not _toml_code_part(raw).strip():
+                continue
+            pending_line = lineno
+        pending.append(raw)
+        if triple:
+            if triple in raw:
+                triple = None
+            else:
+                continue
+        else:
+            for marker in ('"""', "'''"):
+                if raw.count(marker) % 2 == 1:
+                    triple = marker
+                    break
+            if triple:
+                continue
+            depth += _toml_bracket_delta(_toml_code_part(raw))
+        if depth <= 0 and triple is None:
+            flush()
+            pending = []
+            depth = 0
+    if pending:
+        flush()
+    return {"headers": headers, "assignments": assignments}
+
+
+def _toml_string_tokens(statement: str, start_line: int):
+    """``[(value, line)]`` for every string literal in a TOML
+    statement, in document order (array elements keep their own
+    line inside a multi-line array)."""
+    tokens: list[tuple[str, int]] = []
+    i = 0
+    while i < len(statement):
+        char = statement[i]
+        if char == "#":
+            newline = statement.find("\n", i)
+            i = len(statement) if newline < 0 else newline + 1
+            continue
+        if char not in "\"'":
+            i += 1
+            continue
+        line = start_line + statement.count("\n", 0, i)
+        if statement.startswith(char * 3, i):
+            close = statement.find(char * 3, i + 3)
+            if close < 0:
+                break
+            raw = statement[i + 3:close]
+            i = close + 3
+        else:
+            j = i + 1
+            while j < len(statement):
+                if statement[j] == char and not (
+                        char == '"' and statement[j - 1] == "\\"):
+                    break
+                if statement[j] == "\n":
+                    break
+                j += 1
+            raw = statement[i + 1:j]
+            i = j + 1
+        if char == '"':
+            try:
+                raw = json.loads(f'"{raw}"')
+            except json.JSONDecodeError:
+                pass
+        tokens.append((raw, line))
+    return tokens
+
+
+def _toml_declaration_line(positions: dict, table_path: tuple,
+                           name: str) -> int:
+    """Line where *name* is declared in the table at *table_path*:
+    its assignment there, a dotted sub-assignment
+    (``name.version = ...``), or a ``[table.name]`` header.
+    0 when the structure cannot be located — never a mention
+    elsewhere in the file."""
+    wanted = table_path + (name,)
+    best = 0
+    for path, line in positions["headers"]:
+        if path[:len(wanted)] == wanted and (not best or line < best):
+            best = line
+    for path, line, statement in positions["assignments"]:
+        if path[:len(wanted)] == wanted and (not best or line < best):
+            best = line
+        elif path == table_path:
+            # Inline-table form: dependencies = {name = "1.0", ...}
+            # — the key inside this assignment's own statement,
+            # nowhere else in the file.
+            m = re.search(
+                rf"(?:^|[{{,]\s*)[\"']?{re.escape(name)}[\"']?\s*=",
+                statement)
+            if m:
+                inline_line = line + statement.count(
+                    "\n", 0, m.start())
+                if not best or inline_line < best:
+                    best = inline_line
+    return best
+
+
+def _pom_dependency_lines(lines: list[str]) -> list[tuple[str, int]]:
+    """``[(artifactId, line)]`` for every ``<dependency>`` block in
+    document order, the line of its own ``<artifactId>`` tag.
+
+    The first textual occurrence of an artifact name is often a
+    property, a plugin, or the project's own artifactId — the
+    declaration is the one inside the dependency block (an
+    ``<exclusion>``'s artifactId inside the block is not it).
+    """
+    text = "\n".join(lines)
+    # Blank out comments, preserving line breaks.
+    text = re.sub(r"<!--.*?-->",
+                  lambda m: re.sub(r"[^\n]", " ", m.group(0)),
+                  text, flags=re.DOTALL)
+    tag_re = re.compile(
+        r"<(/?)(?:[A-Za-z_][\w.\-]*:)?"
+        r"(dependency|exclusion|artifactId)\b[^>]*?(/?)>"
+        r"(?:([^<]*)</(?:[A-Za-z_][\w.\-]*:)?artifactId\s*>)?")
+    found: list[tuple[str, int]] = []
+    in_dependency = 0
+    in_exclusion = 0
+    recorded = True
+    for m in tag_re.finditer(text):
+        closing, tag, self_closing, body = m.groups()
+        if tag == "dependency":
+            if closing:
+                in_dependency = max(0, in_dependency - 1)
+            elif not self_closing:
+                in_dependency += 1
+                recorded = False
+        elif tag == "exclusion":
+            if closing:
+                in_exclusion = max(0, in_exclusion - 1)
+            elif not self_closing:
+                in_exclusion += 1
+        elif tag == "artifactId" and not closing and in_dependency \
+                and not in_exclusion and not recorded:
+            artifact = (body or "").strip()
+            if artifact:
+                found.append(
+                    (artifact, text.count("\n", 0, m.start()) + 1))
+                recorded = True
+    return found
 
 
 def parse_requirements(path: Path) -> list[Dependency]:
@@ -759,20 +1111,20 @@ def parse_package_json(path: Path) -> list[Dependency]:
     """Parse package.json dependencies + devDependencies, keeping
     the declared semver range (``^4.4.0`` is not a pin)."""
     deps: list[Dependency] = []
-    lines = _read_lines(path)
-    try:
-        data = json.loads("\n".join(lines))
-    except json.JSONDecodeError as exc:
-        logger.warning("cannot parse %s: %s", path, exc)
+    data, key_lines = _load_json_manifest(path)
+    if data is None:
         return deps
-    find_line = _line_finder(lines)
     for section in ("dependencies", "devDependencies"):
         scope = "dev" if section == "devDependencies" else "runtime"
-        for name, spec in (data.get(section) or {}).items():
+        section_data = data.get(section)
+        if not isinstance(section_data, dict):
+            continue
+        for name, spec in section_data.items():
             spec_text = spec if isinstance(spec, str) else None
             deps.append(Dependency(
                 name, _spec_floor_version(spec_text), path.name,
-                find_line(f'"{name}"'), scope=scope, spec=spec_text,
+                key_lines.get((section, name), 0),
+                scope=scope, spec=spec_text,
                 scope_label="dev-only dependency" if scope == "dev"
                 else None))
     return deps
@@ -791,11 +1143,13 @@ def parse_pom(path: Path) -> list[Dependency]:
     ns = ""
     if root.tag.startswith("{"):
         ns = root.tag.split("}")[0] + "}"
+    properties_el = root.find(f"{ns}properties")
     properties = {
         (child.tag[len(ns):] if child.tag.startswith(ns) else child.tag): (
             child.text or ""
         )
-        for child in root.find(f"{ns}properties") or []
+        for child in (properties_el if properties_el is not None
+                      else [])
     }
 
     def _resolve(value: str | None) -> str | None:
@@ -806,7 +1160,19 @@ def parse_pom(path: Path) -> list[Dependency]:
             return properties.get(m.group(1), value)
         return value.strip()
 
-    find_line = _line_finder(lines)
+    # Declaration lines from the <dependency> blocks themselves,
+    # consumed in document order (the same order root.iter yields).
+    block_lines = _pom_dependency_lines(lines)
+    block_pos = 0
+
+    def declaration_line(artifact: str) -> int:
+        nonlocal block_pos
+        for i in range(block_pos, len(block_lines)):
+            if block_lines[i][0] == artifact:
+                block_pos = i + 1
+                return block_lines[i][1]
+        return 0
+
     for dep in root.iter(f"{ns}dependency"):
         artifact = dep.find(f"{ns}artifactId")
         version_el = dep.find(f"{ns}version")
@@ -826,7 +1192,8 @@ def parse_pom(path: Path) -> list[Dependency]:
             "dev" if scope_text in ("provided", "system") else "runtime"
         deps.append(Dependency(
             name, _spec_floor_version(spec), path.name,
-            find_line(artifact.text.strip()), scope=scope, spec=spec,
+            declaration_line(artifact.text.strip()),
+            scope=scope, spec=spec,
             scope_label=f"{scope}-only dependency" if scope != "runtime"
             else None))
     return deps
@@ -901,51 +1268,83 @@ def parse_pyproject(path: Path) -> list[Dependency]:
     """
     deps: list[Dependency] = []
     data = _load_toml(path)
-    find_line = _line_finder(_read_lines(path))
     project = data.get("project") or {}
+    if not isinstance(project, dict):
+        return deps
+    # Declaration lines from the TOML structure: the string element
+    # inside the [project] dependencies array (or the named
+    # optional-dependencies group array) — not a comment, the
+    # project description, or another group declaring the same
+    # requirement earlier in the file. Tokens are consumed in
+    # document order, so a requirement declared twice points at
+    # both declarations.
+    positions = _toml_positions(_read_lines(path))
+    token_queues: dict[tuple, list[tuple[str, int]]] = {}
+    assignment_lines: dict[tuple, int] = {}
+    for assign_path, line, statement in positions["assignments"]:
+        if assign_path[:1] != ("project",):
+            continue
+        assignment_lines.setdefault(assign_path, line)
+        token_queues.setdefault(assign_path, []).extend(
+            _toml_string_tokens(statement, line))
 
-    def add(req, scope):
+    def declaration_line(req: str, assign_path: tuple) -> int:
+        # Exact array assignment first, then a parent assignment
+        # (inline-table form: optional-dependencies = {docs = [...]}).
+        for candidate in (assign_path, assign_path[:-1]):
+            queue = token_queues.get(candidate) or []
+            for i, (value, line) in enumerate(queue):
+                if value == req:
+                    del queue[i]
+                    return line
+        return assignment_lines.get(assign_path, 0)
+
+    def add(req, scope, assign_path):
         if not isinstance(req, str):
             return
         name, spec, non_registry = _pep508_parts(req)
         if name:
             deps.append(Dependency(
                 name, _spec_floor_version(spec), path.name,
-                find_line(req.split(";", 1)[0].strip()), scope=scope,
+                declaration_line(req, assign_path), scope=scope,
                 spec=spec, non_registry=non_registry,
                 scope_label=f"{scope}-only dependency"
                 if scope != "runtime" else None))
 
     for req in project.get("dependencies") or []:
-        add(req, "runtime")
-    for group, reqs in (project.get("optional-dependencies") or {}).items():
-        scope = _group_scope(group)
-        if scope == "dev":
-            scope = "runtime"  # a named extra ships with the product
-        for req in reqs or []:
-            add(req, scope)
+        add(req, "runtime", ("project", "dependencies"))
+    optional = project.get("optional-dependencies") or {}
+    if isinstance(optional, dict):
+        for group, reqs in optional.items():
+            scope = _group_scope(group)
+            if scope == "dev":
+                scope = "runtime"  # a named extra ships with the product
+            for req in reqs or []:
+                add(req, scope,
+                    ("project", "optional-dependencies", group))
     return deps
 
 
-def _toml_dependency_tables(data: dict) -> list[tuple[dict, str]]:
+def _toml_dependency_tables(data: dict) -> list[tuple[dict, str, tuple]]:
     """Every ``dependencies`` / ``dev-dependencies`` /
     ``build-dependencies`` table in a TOML document, at any depth
     (covers ``[target.'cfg(...)'.dependencies]`` in Cargo.toml),
-    each with its scope: dev/build tables are "dev", the rest
-    "runtime"."""
-    tables: list[tuple[dict, str]] = []
+    each with its scope (dev/build tables are "dev", the rest
+    "runtime") and its dotted path, so declaration lines can be
+    located inside that exact table."""
+    tables: list[tuple[dict, str, tuple]] = []
     wanted = {"dependencies", "dev-dependencies", "build-dependencies"}
 
-    def walk(node):
+    def walk(node, path: tuple):
         if isinstance(node, dict):
             for key, value in node.items():
                 if key in wanted and isinstance(value, dict):
                     scope = "runtime" if key == "dependencies" else "dev"
-                    tables.append((value, scope))
+                    tables.append((value, scope, path + (key,)))
                 else:
-                    walk(value)
+                    walk(value, path + (key,))
 
-    walk(data)
+    walk(data, ())
     return tables
 
 
@@ -961,8 +1360,8 @@ def parse_cargo(path: Path) -> list[Dependency]:
     """
     deps: list[Dependency] = []
     data = _load_toml(path)
-    find_line = _line_finder(_read_lines(path))
-    for table, scope in _toml_dependency_tables(data):
+    positions = _toml_positions(_read_lines(path))
+    for table, scope, table_path in _toml_dependency_tables(data):
         for name, spec in table.items():
             non_registry = isinstance(spec, dict) and any(
                 key in spec for key in ("git", "path", "registry"))
@@ -972,7 +1371,8 @@ def parse_cargo(path: Path) -> list[Dependency]:
                 spec_text = None
             deps.append(Dependency(
                 name, _spec_floor_version(spec_text), path.name,
-                find_line(name), scope=scope, spec=spec_text,
+                _toml_declaration_line(positions, table_path, name),
+                scope=scope, spec=spec_text,
                 non_registry=non_registry,
                 scope_label="dev-only dependency" if scope == "dev"
                 else None))
@@ -1045,23 +1445,23 @@ def parse_composer(path: Path) -> list[Dependency]:
     the deprecated check.
     """
     deps: list[Dependency] = []
-    lines = _read_lines(path)
-    try:
-        data = json.loads("\n".join(lines))
-    except json.JSONDecodeError as exc:
-        logger.warning("cannot parse %s: %s", path, exc)
+    data, key_lines = _load_json_manifest(path)
+    if data is None:
         return deps
-    find_line = _line_finder(lines)
     for section in ("require", "require-dev"):
         scope = "dev" if section == "require-dev" else "runtime"
-        for name, spec in (data.get(section) or {}).items():
+        section_data = data.get(section)
+        if not isinstance(section_data, dict):
+            continue
+        for name, spec in section_data.items():
             # Platform packages, not real dependencies.
             if name in ("php", "hhvm") or name.startswith(("ext-", "lib-")):
                 continue
             spec_text = spec if isinstance(spec, str) else None
             deps.append(Dependency(
                 name, _spec_floor_version(spec_text), path.name,
-                find_line(f'"{name}"'), scope=scope, spec=spec_text,
+                key_lines.get((section, name), 0),
+                scope=scope, spec=spec_text,
                 scope_label="dev-only dependency" if scope == "dev"
                 else None))
     return deps
@@ -1291,51 +1691,774 @@ def parse_manifests(root: Path, manifest_paths=None) -> list[Dependency]:
 # Usage detection — is the package actually imported/required in the code?
 # ---------------------------------------------------------------------------
 
-# Manifest files are never source code: a package name appearing in its
-# own manifest line must not count as the package being "used" in code.
-# is_used() searches only real source files, never these.
+# Manifest files are never source code: a package name appearing in
+# its own declaration must not count as the package being "used".
+# They are not skipped wholesale, though — a manifest also carries
+# real usage evidence outside the declaration sections (npm/composer
+# ``scripts`` invoking the package's CLI, tool-config sections
+# referencing it), and that evidence is read section-aware below.
+# Declaration-only manifests (requirements.txt, pom.xml, go.mod,
+# Gemfile) and lockfiles carry no such evidence and are skipped.
 MANIFEST_FILENAMES = {
     "requirements.txt", "package.json", "package-lock.json", "pom.xml",
     "go.mod", "Cargo.toml", "pyproject.toml", "Gemfile", "composer.json",
 }
 
+_LOCKFILE_FILENAMES = {
+    "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "composer.lock",
+    "Cargo.lock", "Gemfile.lock", "uv.lock", "poetry.lock", "go.sum",
+}
+
+_DECLARATION_ONLY_MANIFESTS = {
+    "requirements.txt", "pom.xml", "go.mod", "Gemfile",
+}
+
+
+def _package_reference_names(pkg: str) -> set[str]:
+    """Every name a package may legitimately be referenced by:
+    the full name, the unscoped / last-segment form
+    (``@scope/pkg`` -> ``pkg``, ``vendor/pkg`` -> ``pkg``,
+    Maven ``group:artifact`` -> ``artifact``), separator variants
+    (``alpha-beta`` -> ``alpha_beta`` / ``alphabeta``), and known
+    import aliases (``pycrypto`` -> ``Crypto``)."""
+    base = pkg.split(":")[-1]
+    seeds = {pkg, base, base.rsplit("/", 1)[-1]}
+    names: set[str] = set()
+    for seed in seeds:
+        if not seed:
+            continue
+        names.add(seed)
+        names.add(seed.replace("-", "_"))
+        names.add(seed.replace("-", ""))
+        names.add(seed.replace("_", "-"))
+    names.update(IMPORT_ALIASES.get(_norm(pkg), []))
+    return {n for n in names if n}
+
 
 def _import_names(pkg: str) -> list[str]:
     """Code-side names a package may be imported under."""
-    base = pkg.split(":")[-1]  # Maven "group:artifact" -> artifact
-    names = [base, base.replace("-", "_"), base.replace("-", "")]
-    names.extend(IMPORT_ALIASES.get(_norm(pkg), []))
-    return sorted(set(names))
+    return sorted(_package_reference_names(pkg))
 
 
 def _compile_usage_patterns(pkg: str):
-    """Compiled (patterns, plain) for one package, as :func:`is_used` uses.
+    """Compiled usage evidence for one package.
 
-    The import patterns match ``import NAME`` / ``from NAME`` /
-    ``require('NAME')`` / ``from 'NAME'`` / ``import('NAME')``; the
-    plain pattern is a word-boundary mention of the first import name.
+    Usage means structured evidence, never a bare mention: a
+    comment or a string containing the word (the lodash audit:
+    ``istanbul`` / ``request`` mentioned but never used, reported
+    Medium as "actually used") is not usage, and neither is the
+    package's own manifest declaration or a ``keywords`` entry.
+    Evidence that counts, by file kind (see :func:`_usage_matches`):
+
+    * source: an import/require/use statement naming the package
+      (including subpath imports and known import aliases);
+    * manifest scripts / shell / Makefile / CI ``run:``: the
+      package (or its unscoped bin name) invoked in command
+      position, or a ``node_modules/<pkg>/...`` path;
+    * HTML: a ``<script src>`` / stylesheet ``<link href>``
+      pointing at the package's files;
+    * config files: the package named as a config value/key
+      (``extends``, ``presets``, ``plugins``, ``INSTALLED_APPS``,
+      Cargo ``features``, ...), outside declaration sections.
     """
-    patterns = []
-    for name in _import_names(pkg):
-        escaped = re.escape(name)
-        patterns.append(
-            re.compile(
-                rf"(?:^|\s)(?:import\s+{escaped}\b|from\s+{escaped}\b|"
-                rf"require\(\s*['\"]{escaped}['\"]|from\s+['\"]{escaped}['\"]|"
-                rf"import\s*\(\s*['\"]{escaped}['\"])",
-                re.MULTILINE,
-            )
-        )
-    # Fall back to a plain word-boundary mention for packages whose import
-    # name is the package name itself (covers e.g. `import nose`).
-    plain = re.compile(rf"\b{re.escape(_import_names(pkg)[0])}\b")
-    return patterns, plain
+    names = _package_reference_names(pkg)
+    base = pkg.split(":")[-1]
+    quoted = {pkg, base, base.rsplit("/", 1)[-1]}
+    quoted.update(IMPORT_ALIASES.get(_norm(pkg), []))
+    unquoted = set()
+    for seed in quoted:
+        unquoted.add(seed.rsplit("/", 1)[-1])
+        unquoted.add(seed.rsplit("/", 1)[-1].replace("-", "_"))
+        unquoted.add(seed.rsplit("/", 1)[-1].replace("-", ""))
+    unquoted.update(IMPORT_ALIASES.get(_norm(pkg), []))
+
+    patterns: list[re.Pattern] = []
+    for name in sorted(quoted):
+        esc = re.escape(name)
+        patterns.append(re.compile(
+            # require('name') / import('name/sub') / mock('name')
+            rf"\b(?:require|import|jest\.mock|vi\.mock)\s*\(\s*"
+            rf"['\"]{esc}(?:/[^'\"]*)?['\"]"
+            # import x from 'name' / export ... from 'name',
+            # side-effect import 'name', multi-line clause } from
+            rf"|\b(?:import|export)\b[^\n;]*\bfrom\s+"
+            rf"['\"]{esc}(?:/[^'\"]*)?['\"]"
+            rf"|^\s*(?:\}}\s*)?from\s+['\"]{esc}(?:/[^'\"]*)?['\"]"
+            rf"|\bimport\s+['\"]{esc}(?:/[^'\"]*)?['\"]"
+            # Ruby/PHP require 'name'
+            rf"|\brequire\s+['\"]{esc}(?:/[^'\"]*)?['\"]"
+            # Python dynamic import
+            rf"|\b(?:import_module|__import__)\s*\(\s*"
+            rf"['\"]{esc}(?:\.[^'\"]*)?['\"]"
+            # Ruby gem activation outside the Gemfile
+            rf"|\bgem\s+['\"]{esc}['\"]"
+            # TS triple-slash types reference
+            rf"|<reference\s+types\s*=\s*['\"]{esc}['\"]",
+            re.MULTILINE))
+    for name in sorted(unquoted):
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            continue
+        esc = re.escape(name)
+        patterns.append(re.compile(
+            # Python/Java/Kotlin/Scala/Swift import, Python from-import
+            rf"(?:^|[;{{}}]\s*)(?:import\s+(?:static\s+)?{esc}\b"
+            rf"|from\s+{esc}\b"
+            # Rust use / extern crate
+            rf"|use\s+{esc}(?:::|;|\s+as\b)"
+            rf"|extern\s+crate\s+{esc}\b"
+            # C# using
+            rf"|using\s+(?:static\s+)?{esc}(?:\.|;|\s*=))",
+            re.MULTILINE))
+        patterns.append(re.compile(
+            rf"#include\s*[<\"]{esc}(?:[/.][^>\"]*)?[>\"]"))
+    # PHP namespace use: vendor/pkg -> use Vendor\Pkg\...;
+    # (slim/slim collapses to use Slim\...; a top-level namespace
+    # equal to the vendor or package segment is the same evidence).
+    segments = [s for s in re.split(r"[/\-_]", base) if s]
+    collapsed: list[str] = []
+    for segment in segments:
+        if not collapsed or collapsed[-1].lower() != segment.lower():
+            collapsed.append(segment)
+    if collapsed:
+        namespace = r"\\".join(re.escape(s) for s in collapsed)
+        patterns.append(re.compile(
+            rf"(?:^|[;{{}}]\s*)use\s+{namespace}(?:\\|;|\s+as\b)",
+            re.MULTILINE | re.IGNORECASE))
+    if "/" in base and segments:
+        for segment in {segments[0], segments[-1]}:
+            patterns.append(re.compile(
+                rf"(?:^|[;{{}}]\s*)use\s+{re.escape(segment)}"
+                rf"(?:\\|;|\s+as\b)",
+                re.MULTILINE | re.IGNORECASE))
+    # Go import path (applied only to .go files: a bare quoted
+    # string elsewhere is a mention, not an import).
+    go_patterns = [
+        re.compile(rf"^\s*(?:[A-Za-z_][\w.]*\s+)?"
+                   rf"\"{re.escape(name)}(?:/[^\"]*)?\"",
+                   re.MULTILINE)
+        for name in sorted(quoted)
+    ]
+    return {"pkg": pkg, "names": names, "patterns": patterns,
+            "go_patterns": go_patterns}
 
 
-def _usage_matches(text: str, compiled) -> bool:
-    """True if the compiled usage patterns for one package match *text*."""
-    patterns, plain = compiled
-    return any(p.search(text) for p in patterns) or bool(plain.search(text))
+def _strip_comment_lines(text: str) -> str:
+    """Drop lines that are wholly comments (``#``, ``//``, ``*``,
+    ``/*``, ``--``, ``<!--``), so a commented-out import or a
+    comment mentioning the package is not usage evidence."""
+    kept = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(("#", "//", "/*", "*", "--", "<!--")):
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def _reference_value_matches(value: str, names: set[str]) -> bool:
+    """True if a config string value references the package: the
+    value is the package name (or a known variant), a module /
+    entry-point / path / versioned reference to it
+    (``name/sub``, ``name.module``, ``name:main``, ``name@1.0``,
+    ``dep:name``), or a path containing it as a segment
+    (``vendor/name/...``, ``../node_modules/name/...``).
+    A sentence merely containing the word does not match."""
+    text = value.strip().strip("'\"")
+    if not text or " " in text:
+        return False
+    lowered = {n.lower() for n in names}
+    if text.lower() in lowered:
+        return True
+    for name in names:
+        if re.match(rf"{re.escape(name)}(?:[/.:@<>=!~\[]|$)", text,
+                    re.IGNORECASE):
+            return True
+        if re.match(rf"dep:{re.escape(name)}(?:/|$)", text,
+                    re.IGNORECASE):
+            return True
+    for segment in text.split("/"):
+        segment = segment.split("@", 1)[0]
+        if segment.lower() in lowered:
+            return True
+    return False
+
+
+_RUNNERS_WITH_SUBCOMMAND = {
+    "yarn": {"dlx"},
+    "pnpm": {"dlx"},
+    "npm": {"exec", "x"},
+    "bun": {"x"},
+    "bundle": {"exec"},
+    "composer": {"exec"},
+    "uv": {"run", "tool"},
+    "poetry": {"run"},
+    "pipx": {"run"},
+}
+
+
+def _command_uses_package(command, names: set[str]) -> bool:
+    """True if a shell command string invokes the package: its
+    name (or unscoped bin name) in command position — directly,
+    after env assignments / ``cross-env`` / ``npx``-style runners,
+    as ``python -m <module>`` — or a ``node_modules/<pkg>/...`` /
+    ``vendor/bin/<pkg>`` / ``.bin/<pkg>`` path anywhere.
+    The package as a mere argument (``echo request``) or as an
+    ``npm run <script>`` name is not an invocation."""
+    if not isinstance(command, str) or not command.strip():
+        return False
+    lowered = {n.lower() for n in names}
+    for name in names:
+        if re.search(
+                rf"(?:node_modules|vendor/bin|\.bin)/"
+                rf"{re.escape(name)}(?:/|\s|$|['\"])",
+                command, re.IGNORECASE):
+            return True
+    # Subshells / command substitution start a new command position.
+    flattened = re.sub(r"\$\(|`", ";", command).replace(")", ";")
+    for segment in re.split(r"&&|\|\||[;|\n]", flattened):
+        segment = segment.strip().lstrip("({")
+        if not segment:
+            continue
+        try:
+            tokens = shlex.split(segment)
+        except ValueError:
+            tokens = segment.split()
+        tokens = [t.strip("'\"") for t in tokens if t.strip("'\"")]
+        while tokens:
+            head = tokens[0].rsplit("/", 1)[-1].lower()
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tokens[0]):
+                tokens = tokens[1:]  # env assignment prefix
+                continue
+            if head in ("sudo", "env", "cross-env", "command", "exec",
+                        "time", "nice"):
+                if head == "command" and len(tokens) > 2 \
+                        and tokens[1] == "-v":
+                    return tokens[2].rsplit("/", 1)[-1].lower() \
+                        in lowered
+                tokens = tokens[1:]
+                while tokens and tokens[0].startswith("-"):
+                    tokens = tokens[1:]
+                continue
+            if head in ("npx", "bunx"):
+                tokens = tokens[1:]
+                while tokens and tokens[0].startswith("-"):
+                    # npx -p <pkg> <cmd>: the -p value is usage too.
+                    if tokens[0] in ("-p", "--package") \
+                            and len(tokens) > 1 \
+                            and tokens[1].lower() in lowered:
+                        return True
+                    tokens = tokens[2:] if tokens[0] in (
+                        "-p", "--package") else tokens[1:]
+                continue
+            if head in _RUNNERS_WITH_SUBCOMMAND:
+                if len(tokens) > 1 and tokens[1].lower() in \
+                        _RUNNERS_WITH_SUBCOMMAND[head]:
+                    tokens = tokens[2:]
+                    while tokens and tokens[0].startswith("-"):
+                        tokens = tokens[1:]
+                    continue
+                if head in ("yarn", "pnpm", "bun") and len(tokens) > 1 \
+                        and tokens[1].lower() != "run":
+                    # yarn <bin> / pnpm <bin> runs the package bin
+                    # (npm run <script> and yarn run <script> are
+                    # script names, not package invocations).
+                    tokens = tokens[1:]
+                    continue
+                break
+            if head in ("python", "python3") or \
+                    re.fullmatch(r"python\d+(\.\d+)?", head):
+                if len(tokens) > 2 and tokens[1] == "-m":
+                    module = tokens[2].split(".", 1)[0]
+                    return module.lower() in lowered
+                break
+            if head == "ruby" and len(tokens) > 2 and tokens[1] == "-S":
+                return tokens[2].rsplit("/", 1)[-1].lower() in lowered
+            break
+        # A package named as a loader/plugin flag argument is
+        # loaded by that command: mocha --require pkg, node -r
+        # pkg, pytest -p pkg, eslint --plugin pkg.
+        head_name = tokens[0].rsplit("/", 1)[-1].lower() if tokens \
+            else ""
+        for i, token in enumerate(tokens):
+            flag, _, inline_value = token.partition("=")
+            # Short flags are command-specific (-r/-p mean other
+            # things to rm/mkdir); long loader flags are not.
+            if flag in ("--require", "--plugin", "--presets",
+                        "--preset", "--extends", "--import",
+                        "--loader") or (
+                    flag == "-r" and head_name in (
+                        "node", "mocha", "jest", "vitest", "ava",
+                        "tap")) or (
+                    flag == "-p" and head_name in (
+                        "pytest", "py.test")):
+                value = inline_value or (
+                    tokens[i + 1] if i + 1 < len(tokens) else "")
+                if value and _reference_value_matches(value, names):
+                    return True
+        if not tokens:
+            continue
+        candidate = tokens[0].rsplit("/", 1)[-1]
+        candidate = re.sub(r"\.(?:js|mjs|cjs|cmd|exe|sh|py|rb|bat)$",
+                           "", candidate, flags=re.IGNORECASE)
+        if candidate.lower() in lowered:
+            return True
+    return False
+
+
+def _walk_config(node, names: set[str], excluded_keys: set[str],
+                 key_is_reference: bool = True) -> bool:
+    """True if any string value (or key, where keys name tools /
+    plugins) in a parsed config structure references the package
+    or invokes it as a command. Declaration sections are excluded
+    by the caller via *excluded_keys* at the level they occur."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key in excluded_keys:
+                continue
+            if key_is_reference and isinstance(key, str) \
+                    and _reference_value_matches(key, names):
+                return True
+            if _walk_config(value, names, excluded_keys,
+                            key_is_reference):
+                return True
+        return False
+    if isinstance(node, (list, tuple)):
+        return any(_walk_config(item, names, excluded_keys,
+                                key_is_reference) for item in node)
+    if isinstance(node, str):
+        return _reference_value_matches(node, names) \
+            or _command_uses_package(node, names)
+    return False
+
+
+# Top-level manifest fields that describe the project or declare
+# dependencies: a package name there (the project's own name, a
+# keyword, the declaration itself) is never usage evidence.
+_PACKAGE_JSON_NON_USAGE_KEYS = {
+    "name", "version", "description", "keywords", "dependencies",
+    "devDependencies", "peerDependencies", "optionalDependencies",
+    "bundledDependencies", "bundleDependencies", "repository",
+    "author", "contributors", "license", "homepage", "bugs",
+    "funding", "engines", "os", "cpu", "libc", "files", "main",
+    "module", "types", "typings", "exports", "bin", "man",
+    "directories", "workspaces", "publishConfig", "sideEffects",
+    "private", "packageManager",
+}
+_COMPOSER_NON_USAGE_KEYS = {
+    "name", "description", "keywords", "require", "require-dev",
+    "authors", "license", "homepage", "support", "funding",
+    "autoload", "autoload-dev", "repositories", "config",
+    "minimum-stability", "prefer-stable",
+}
+
+
+def _manifest_json_uses_package(text: str, filename: str,
+                                names: set[str]) -> bool:
+    """Usage evidence in package.json / composer.json outside the
+    declaration sections: ``scripts`` invoking the CLI, and
+    tool-config sections (eslintConfig, babel, jest, lint-staged,
+    extra, ...) referencing the package."""
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(data, dict):
+        return False
+    excluded = _PACKAGE_JSON_NON_USAGE_KEYS \
+        if filename == "package.json" else _COMPOSER_NON_USAGE_KEYS
+    scripts = data.get("scripts")
+    if isinstance(scripts, dict):
+        for value in scripts.values():
+            values = value if isinstance(value, list) else [value]
+            if any(_command_uses_package(v, names) for v in values):
+                return True
+    rest = {k: v for k, v in data.items()
+            if k not in excluded and k != "scripts"}
+    return _walk_config(rest, names, excluded_keys=set())
+
+
+def _toml_uses_package(text: str, filename: str,
+                       names: set[str]) -> bool:
+    """Usage evidence in a TOML manifest/config outside dependency
+    declarations: pyproject tool config / entry points / build
+    requirements, Cargo ``features`` enabling the dependency,
+    generic config values. The ``[package]``/``[project]`` name,
+    description and keywords, and every dependency table, are
+    declarations or description — never usage."""
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return False
+    if not isinstance(data, dict):
+        return False
+
+    def walk(node, path: tuple) -> bool:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                child = path + (key,)
+                if key in ("dependencies", "dev-dependencies",
+                           "build-dependencies",
+                           "optional-dependencies") \
+                        and filename in ("Cargo.toml", "pyproject.toml"):
+                    continue
+                if child in (("project", "dependencies"),
+                             ("package", "name"),
+                             ("project", "name"),
+                             ("package", "description"),
+                             ("project", "description"),
+                             ("package", "keywords"),
+                             ("project", "keywords"),
+                             ("workspace", "members"),
+                             ("patch",), ("replace",)):
+                    continue
+                if key in ("name", "description", "keywords") \
+                        and path[:1] in (("package",), ("project",),
+                                         ("bin",), ("lib",)):
+                    continue
+                # A key naming the package in config (a tool /
+                # plugin section), not a declaration: declaration
+                # tables were excluded above, and
+                # [project]/[package] keys are the project's own
+                # metadata (its script names included) — except an
+                # entry-point group named for the package
+                # ("nose.plugins"), which registers into it.
+                if _reference_value_matches(key, names) and (
+                        child[:1] not in (("package",), ("project",))
+                        or (len(child) > 2 and child[1:2]
+                            == ("entry-points",))):
+                    return True
+                if walk(value, child):
+                    return True
+            return False
+        if isinstance(node, list):
+            return any(walk(item, path) for item in node)
+        if isinstance(node, str):
+            return _reference_value_matches(node, names) \
+                or _command_uses_package(node, names)
+        return False
+
+    return walk(data, ())
+
+
+def _html_uses_package(text: str, compiled) -> bool:
+    """Usage evidence in HTML/templates: a ``<script src>`` or
+    stylesheet ``<link href>`` pointing at the package's files
+    (``node_modules/qunitjs/...``, a CDN ``qunitjs@2/...`` path),
+    or an inline import. A mention in text, or an ``<a>`` link,
+    is not usage."""
+    names = compiled["names"]
+    cleaned = re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL)
+    for tag in re.finditer(
+            r"<(script|link)\b[^>]*>", cleaned, re.IGNORECASE):
+        attrs = tag.group(0)
+        ref = re.search(r"\b(?:src|href)\s*=\s*['\"]([^'\"]+)['\"]",
+                        attrs, re.IGNORECASE)
+        if not ref:
+            continue
+        url = ref.group(1)
+        if tag.group(1).lower() == "link":
+            rel = re.search(r"\brel\s*=\s*['\"]([^'\"]+)['\"]",
+                            attrs, re.IGNORECASE)
+            rel_value = rel.group(1).lower() if rel else ""
+            if not any(kind in rel_value for kind in
+                       ("stylesheet", "preload", "modulepreload",
+                        "import")) \
+                    and not re.search(r"\.(?:css|js|mjs)(?:[?#]|$)",
+                                      url, re.IGNORECASE):
+                continue
+        if _reference_value_matches(url, names) \
+                or any(segment.split("@", 1)[0].lower()
+                       in {n.lower() for n in names}
+                       for segment in url.split("/")):
+            return True
+    # An import map naming the package is a reference to it.
+    for body in re.findall(
+            r"<script\b[^>]*type\s*=\s*['\"]importmap['\"][^>]*>"
+            r"(.*?)</script>", cleaned, re.IGNORECASE | re.DOTALL):
+        if any(_reference_value_matches(value, names)
+               for value in re.findall(r"['\"]([^'\"]+)['\"]", body)):
+            return True
+    return any(p.search(_strip_comment_lines(cleaned))
+               for p in compiled["patterns"])
+
+
+def _yaml_uses_package(text: str, names: set[str]) -> bool:
+    """Usage evidence in YAML: a ``run:``/``script:``/``entry:``/
+    ``commands:`` command invoking the package, or an
+    ``id:``/``uses:`` reference naming it. Other values (step
+    names, descriptions, fixture data) are mentions, not usage."""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        m = re.match(
+            r"-?\s*(run|script|entry|commands?|id|uses)\s*:\s*(.+)$",
+            stripped)
+        if not m:
+            continue
+        key, value = m.groups()
+        value = value.strip().strip("'\"")
+        if key in ("id", "uses"):
+            if _reference_value_matches(value, names):
+                return True
+        elif _command_uses_package(value, names):
+            return True
+    return False
+
+
+def _ini_uses_package(text: str, names: set[str]) -> bool:
+    """Usage evidence in INI/CFG config: a value token referencing
+    the package or a ``commands`` invocation. Declaration keys
+    (``install_requires`` and friends) are not usage."""
+    declaration_keys = {"install_requires", "requires", "dependencies",
+                        "setup_requires", "tests_require"}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", ";", "[")):
+            continue
+        if "=" in stripped:
+            key, value = stripped.split("=", 1)
+            if key.strip().lower() in declaration_keys:
+                continue
+        else:
+            value = stripped
+        if _command_uses_package(value, names):
+            return True
+        for token in re.split(r"[\s,]+", value):
+            if token and _reference_value_matches(
+                    token.strip("'\""), names):
+                return True
+    return False
+
+
+def _xml_uses_package(text: str, names: set[str]) -> bool:
+    """Usage evidence in XML config: an attribute value or element
+    text referencing the package (``bootstrap="vendor/pkg/..."``).
+    Comments are stripped first."""
+    cleaned = re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL)
+    for value in re.findall(r"=\s*['\"]([^'\"]+)['\"]", cleaned):
+        if _reference_value_matches(value, names):
+            return True
+    for value in re.findall(r">([^<]+)<", cleaned):
+        if _reference_value_matches(value.strip(), names):
+            return True
+    return False
+
+
+def _shell_uses_package(text: str, names: set[str]) -> bool:
+    """Usage evidence in shell scripts / Makefiles / Dockerfiles:
+    the package invoked in command position on a recipe / RUN /
+    script line, or assigned as a command variable."""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        stripped = re.sub(r"^(?:RUN|CMD|ENTRYPOINT)\s+", "",
+                          stripped, flags=re.IGNORECASE)
+        stripped = stripped.lstrip("@-+")
+        if _command_uses_package(stripped, names):
+            return True
+        # Makefile variable: LINT = standard --flag
+        assign = re.match(r"[A-Za-z_][A-Za-z0-9_]*\s*[:?+]?=\s*(.+)$",
+                          stripped)
+        if assign and _command_uses_package(assign.group(1), names):
+            return True
+        # Makefile recipe after a target: target: ; standard
+        if ";" in stripped and _command_uses_package(
+                stripped.split(";", 1)[1], names):
+            return True
+    return False
+
+
+_CONFIG_JSON_NAMES = {
+    "tsconfig.json", "jsconfig.json", "angular.json", "nx.json",
+    "turbo.json", "deno.json", "deno.jsonc", ".eslintrc.json",
+    ".babelrc.json", ".prettierrc.json", ".stylelintrc.json",
+    "babel.config.json", "jest.config.json",
+}
+_SOURCE_SUFFIXES = {
+    ".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".java",
+    ".go", ".c", ".cpp", ".cc", ".h", ".hpp", ".cs", ".rb", ".php",
+    ".rs", ".kt", ".kts", ".swift", ".scala",
+}
+_HTML_SUFFIXES = {
+    ".html", ".htm", ".ejs", ".hbs", ".vue", ".svelte", ".astro",
+    ".erb",
+}
+
+
+def _is_configish(rel: Path) -> bool:
+    """True for files whose string values are configuration
+    references (tool config, settings, plugin registries) rather
+    than ordinary code/data: ``*.config.*``, ``.*rc*``,
+    ``settings*.py``, ``conftest.py``, anything under a
+    ``config/`` directory, and the well-known config JSON names."""
+    name = rel.name.lower()
+    parts = {p.lower() for p in rel.parts[:-1]}
+    if parts & {"config", "configs", "conf"}:
+        return True
+    if name in _CONFIG_JSON_NAMES or ".config." in name \
+            or name.startswith("config.") or "rc" in name.split("."):
+        return True
+    if name.startswith(".") and ("rc" in name or name.endswith("rc")):
+        return True
+    return name in ("conftest.py", "settings.py", "config.py",
+                    "conf.py") or name.startswith("settings")
+
+
+def _usage_file_kind(rel: Path) -> str:
+    """How one file may evidence package usage (see
+    :func:`_compile_usage_patterns`). ``"skip"`` files — lockfiles,
+    declaration-only manifests, docs, data files — never evidence
+    usage, however often they mention the name."""
+    name = rel.name
+    lowered = name.lower()
+    suffix = rel.suffix.lower()
+    if name in _LOCKFILE_FILENAMES or lowered.endswith(".lock"):
+        return "skip"
+    if name in ("package.json", "composer.json"):
+        return "manifest-json"
+    if name in ("pyproject.toml", "Cargo.toml"):
+        return "manifest-toml"
+    if name in _DECLARATION_ONLY_MANIFESTS \
+            or (lowered.startswith("requirements")
+                and lowered.endswith(".txt")) \
+            or lowered.endswith("-requirements.txt"):
+        return "skip"
+    if suffix in _HTML_SUFFIXES:
+        return "html"
+    if suffix in (".yml", ".yaml"):
+        return "yaml"
+    if suffix == ".toml":
+        return "toml"
+    if suffix in (".ini", ".cfg", ".conf", ".properties"):
+        return "ini"
+    if suffix == ".xml":
+        return "xml"
+    if suffix in (".sh", ".bash", ".zsh", ".mk") \
+            or lowered in ("makefile", "gnumakefile", "dockerfile") \
+            or lowered.startswith("dockerfile."):
+        return "shell"
+    if suffix in (".json", ".json5", ".jsonc") \
+            or (name.startswith(".") and "rc" in lowered):
+        return "config-json" if _is_configish(rel) else "skip"
+    if suffix in _SOURCE_SUFFIXES:
+        return "config-source" if _is_configish(rel) else "source"
+    return "skip"
+
+
+def _usage_matches(text: str, compiled, rel=None) -> bool:
+    """True if *text* (from file *rel*) evidences use of the
+    package *compiled* was built for. With no *rel*, the text is
+    treated as source code."""
+    rel = Path(rel) if rel is not None else Path("source.py")
+    kind = _usage_file_kind(rel)
+    names = compiled["names"]
+    if kind == "skip":
+        return False
+    if kind == "manifest-json":
+        return _manifest_json_uses_package(text, rel.name, names)
+    if kind in ("manifest-toml", "toml"):
+        return _toml_uses_package(text, rel.name, names)
+    if kind == "html":
+        return _html_uses_package(text, compiled)
+    if kind == "yaml":
+        return _yaml_uses_package(text, names)
+    if kind == "ini":
+        return _ini_uses_package(text, names)
+    if kind == "xml":
+        return _xml_uses_package(text, names)
+    if kind == "shell":
+        return _shell_uses_package(text, names)
+    if kind == "config-json":
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            # JSONC / rc files with comments or trailing commas:
+            # fall back to exact quoted references outside
+            # comment lines.
+            cleaned = _strip_comment_lines(text)
+            return any(
+                _reference_value_matches(value, names)
+                for value in re.findall(r"['\"]([^'\"]+)['\"]", cleaned))
+        return _walk_config(
+            data, names,
+            excluded_keys={"name", "description", "keywords",
+                           "title"})
+    # source / config-source
+    cleaned = _strip_comment_lines(text)
+    patterns = compiled["patterns"]
+    if rel.suffix.lower() == ".go":
+        patterns = patterns + compiled["go_patterns"]
+    if any(p.search(cleaned) for p in patterns):
+        return True
+    if kind == "config-source":
+        # A config/settings file naming the package as a string
+        # value (extends / presets / plugins / INSTALLED_APPS)
+        # is a reference, not a mention. setup.py is excluded:
+        # its exact strings are usually install_requires
+        # declarations, which are not usage.
+        if rel.name.lower() == "setup.py":
+            return False
+        return any(
+            _reference_value_matches(value, names)
+            for value in re.findall(r"['\"]([^'\"]+)['\"]", cleaned))
+    return False
+
+
+# Files discovery does not list as source (HTML, CI YAML, shell,
+# config) can still evidence usage, so check_dependencies augments
+# the scanned file list with them. Bounded: excluded directories
+# and vendored trees are never walked, and a config/HTML file
+# larger than this is data, not configuration.
+_USAGE_EXTRA_SUFFIXES = _HTML_SUFFIXES | {
+    ".yml", ".yaml", ".toml", ".ini", ".cfg", ".conf",
+    ".properties", ".sh", ".bash", ".zsh", ".mk", ".json5",
+}
+_USAGE_EXTRA_NAMES = {"makefile", "gnumakefile", "dockerfile"}
+_USAGE_EXTRA_MAX_BYTES = 1_000_000
+
+
+def _extra_usage_files(root: Path, known: set[Path]) -> list[Path]:
+    """HTML / config / script files under *root* not already in
+    *known*, as relative Paths (see _USAGE_EXTRA_SUFFIXES)."""
+    from .config import EXCLUDE_DIRS
+    from .vendored import is_vendored
+
+    extra: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in EXCLUDE_DIRS]
+        for filename in filenames:
+            lowered = filename.lower()
+            suffix = Path(filename).suffix.lower()
+            is_xml_config = suffix == ".xml" and filename != "pom.xml" \
+                and any(marker in lowered for marker in
+                        ("config", "phpunit", "checkstyle", "pmd",
+                         "spotbugs"))
+            if suffix not in _USAGE_EXTRA_SUFFIXES \
+                    and lowered not in _USAGE_EXTRA_NAMES \
+                    and not lowered.startswith("dockerfile.") \
+                    and not (filename.startswith(".")
+                             and "rc" in lowered) \
+                    and not is_xml_config:
+                continue
+            path = Path(dirpath) / filename
+            try:
+                rel = path.relative_to(root)
+            except ValueError:
+                continue
+            if rel in known:
+                continue
+            try:
+                if path.stat().st_size > _USAGE_EXTRA_MAX_BYTES:
+                    continue
+            except OSError:
+                continue
+            if is_vendored(root, rel.as_posix()):
+                continue
+            extra.append(rel)
+    return sorted(extra)
+
 
 
 def scan_usage(root, files, deps, profiler=None) -> list[bool]:
@@ -1352,8 +2475,10 @@ def scan_usage(root, files, deps, profiler=None) -> list[bool]:
     per dependency — verified by the parity check on the samples
     and the synth fixtures.
 
-    *files* are the scanned source files (relative Paths, manifests
-    already excluded by the caller). Returns a ``used`` flag per
+    *files* are the scanned files (relative Paths; manifests and
+    config/HTML files are read section-aware by
+    :func:`_usage_matches`, declaration-only files never count).
+    Returns a ``used`` flag per
     dependency, aligned with *deps*. *profiler* records one
     ``dependency_usage_scan`` bucket (files = distinct files read,
     ``candidate_checks`` = exact (dep, file) checks actually run —
@@ -1364,32 +2489,39 @@ def scan_usage(root, files, deps, profiler=None) -> list[bool]:
     root = Path(root)
     t0 = _time.monotonic()
     compiled = []
+    # Prefilter names are lower-cased and matched case-insensitively:
+    # usage evidence may capitalise the name (a PHP namespace
+    # ``use Slim\\App`` for slim/slim, a PascalCase module), and any
+    # structured match contains one of the reference names as a
+    # substring, so the prefilter can never miss a candidate.
     name_to_deps: dict[str, list[int]] = {}
     all_names: set[str] = set()
     for i, dep in enumerate(deps):
         compiled.append(_compile_usage_patterns(dep.name))
         for name in _import_names(dep.name):
-            name_to_deps.setdefault(name, []).append(i)
-            all_names.add(name)
+            lowered = name.lower()
+            if i not in name_to_deps.setdefault(lowered, []):
+                name_to_deps[lowered].append(i)
+            all_names.add(lowered)
     prefilter = None
     prefix_of: dict[str, list[str]] = {}
     if all_names:
         prefilter = re.compile(
             "|".join(re.escape(n) for n in
-                     sorted(all_names, key=len, reverse=True)))
+                     sorted(all_names, key=len, reverse=True)),
+            re.IGNORECASE)
         # Prefix expansion: at one text position the alternation
         # reports only the longest matching name, but a shorter name
-        # that is a prefix of it — followed by '-' or '.', i.e. a
-        # word boundary — can still match exactly there (text
-        # "foo-bar": dep "foo" matches ``\bfoo\b`` even though the
-        # prefilter matched "foo-bar"). Expand each match to those
-        # prefix names, so no candidate is ever missed. A prefix
-        # followed by a word character cannot match (no boundary),
-        # so it needs no expansion.
+        # that is a prefix of it — followed by a separator — can
+        # still be the referenced package there (text "foo-bar"
+        # evidencing dep "foo" via a script/config reference, or
+        # "foo/bar" evidencing "foo"). Expand each match to those
+        # prefix names, so no candidate is ever missed; the exact
+        # check then decides (a mere mention still does not count).
         for longer in all_names:
             for shorter in all_names:
                 if shorter != longer and longer.startswith(shorter) \
-                        and longer[len(shorter)] in "-.":
+                        and longer[len(shorter)] in "-._/\\:":
                     prefix_of.setdefault(longer, []).append(shorter)
     used = [False] * len(deps)
     remaining = len(deps)
@@ -1397,7 +2529,7 @@ def scan_usage(root, files, deps, profiler=None) -> list[bool]:
     for rel in files:
         if remaining == 0:
             break  # every dependency already found used
-        if Path(rel).name in MANIFEST_FILENAMES:
+        if _usage_file_kind(Path(rel)) == "skip":
             continue
         try:
             text = (root / rel).read_text(encoding="utf-8", errors="replace")
@@ -1405,7 +2537,8 @@ def scan_usage(root, files, deps, profiler=None) -> list[bool]:
             continue
         if prefilter is None:
             continue
-        matched = {m.group(0) for m in prefilter.finditer(text)}
+        matched = {m.group(0).lower()
+                   for m in prefilter.finditer(text)}
         if not matched:
             continue
         candidates: set[int] = set()
@@ -1417,7 +2550,7 @@ def scan_usage(root, files, deps, profiler=None) -> list[bool]:
             if used[i]:
                 continue
             candidate_checks += 1
-            if _usage_matches(text, compiled[i]):
+            if _usage_matches(text, compiled[i], rel):
                 used[i] = True
                 remaining -= 1
     if profiler is not None:
@@ -1428,23 +2561,21 @@ def scan_usage(root, files, deps, profiler=None) -> list[bool]:
 
 
 def is_used(pkg: str, files: list[Path], root: Path) -> bool:
-    """True if any source file imports/requires the package (text search).
-
-    Manifest files (requirements.txt, package.json, ...) are excluded:
-    the package name in its own manifest line is not usage in code.
-    """
-    patterns, plain = _compile_usage_patterns(pkg)
+    """True if any file evidences use of the package: an import in
+    source, a script/CLI invocation, an HTML script/link
+    reference, or a config reference (see
+    :func:`_compile_usage_patterns`). A bare mention — a comment,
+    a string, a keyword, the manifest declaration itself — is
+    not usage."""
+    compiled = _compile_usage_patterns(pkg)
     for rel in files:
-        # Skip manifests: a package listed in requirements.txt /
-        # package.json mentions its own name there, which is not an
-        # import or any other use in real source code.
-        if Path(rel).name in MANIFEST_FILENAMES:
+        if _usage_file_kind(Path(rel)) == "skip":
             continue
         try:
             text = (root / rel).read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        if any(p.search(text) for p in patterns) or plain.search(text):
+        if _usage_matches(text, compiled, rel):
             return True
     return False
 
@@ -1860,7 +2991,8 @@ def _registry_lookup_for(dep: Dependency):
     return None, None
 
 
-def lookup_registries_parallel(deps, profiler=None, cache=None):
+def lookup_registries_parallel(deps, profiler=None, cache=None,
+                               incomplete_names=None):
     """Look up every dependency's registry info in parallel.
 
     Returns ``(infos, incomplete, budget_skipped)`` where ``infos``
@@ -1887,7 +3019,10 @@ def lookup_registries_parallel(deps, profiler=None, cache=None):
     (failures are never cached — an offline registry must not poison
     later scans). A registry that is offline degrades gracefully:
     its lookups return None and are reported incomplete, never
-    blocking the scan.
+    blocking the scan. *incomplete_names*, when a list is passed,
+    receives the name of every dependency whose lookup failed or
+    was budget-skipped, so the caller's warning can name them
+    (an unnamed "1 of 17" is not actionable — ten-repo audit).
     """
     import time as _time
     from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
@@ -1960,11 +3095,15 @@ def lookup_registries_parallel(deps, profiler=None, cache=None):
                     result, eco, elapsed = None, key[0], 0.0
                 for i in groups[key]:
                     infos[i] = result
+                if result is None and incomplete_names is not None:
+                    incomplete_names.append(key[1])
                 timings.setdefault(eco, []).append(
                     (elapsed, result is None, len(groups[key])))
         for fut in pending:
             fut.cancel()
             budget_skipped += len(groups[futures[fut]])
+            if incomplete_names is not None:
+                incomplete_names.append(futures[fut][1])
     for eco, entries in timings.items():
         # ``incomplete`` counts dependencies (not groups): the warning
         # reports "incomplete for X of N dependencies".
@@ -2035,22 +3174,42 @@ def check_dependencies(root, files, profiler=None, warnings=None,
                     cache.registry_purge_packages(eco, names)
         cache.store_manifest_deps(project_id, current)
 
-    # Manifest files are excluded from the usage search: a package name
-    # in its own manifest line is not usage in code (see is_used()).
-    source_files = [Path(f) for f in files
-                    if Path(f).name not in MANIFEST_FILENAMES]
-    # One pass over the source files for ALL dependencies (was one
+    # Usage evidence is read section-aware (see _usage_matches):
+    # a manifest declaration, keyword, or bare mention never
+    # counts, but manifest scripts, HTML script/link references,
+    # and config references do. Discovery lists source + manifests
+    # + JSON; HTML/CI-YAML/shell/config files are augmented here
+    # so a CLI-only or HTML-only package is not claimed unused.
+    usage_files = [Path(f) for f in files]
+    usage_files.extend(
+        _extra_usage_files(root, set(usage_files)))
+    # One pass over the files for ALL dependencies (was one
     # re-read of every file per dependency).
-    used = scan_usage(root, source_files, deps, profiler=profiler)
+    used = scan_usage(root, usage_files, deps, profiler=profiler)
     # Registry lookups in parallel, with per-registry caps and an
     # overall stage budget (was one blocking lookup per dependency,
     # in turn).
+    incomplete_names: list[str] = []
     infos, incomplete, budget_skipped = lookup_registries_parallel(
-        deps, profiler=profiler, cache=cache)
+        deps, profiler=profiler, cache=cache,
+        incomplete_names=incomplete_names)
     if (incomplete or budget_skipped) and warnings is not None:
+        # Name the affected dependencies: "incomplete for 1 of 17"
+        # without the name is not actionable (ten-repo audit).
+        # De-duplicated in declaration order; a long offline list
+        # is truncated with its remainder counted, never dropped
+        # silently.
+        declaration_order = {dep.name: i for i, dep in enumerate(deps)}
+        named = sorted(dict.fromkeys(incomplete_names),
+                       key=lambda n: declaration_order.get(n, len(deps)))
+        shown = named[:20]
+        name_text = ", ".join(shown)
+        if len(named) > len(shown):
+            name_text += f", and {len(named) - len(shown)} more"
         warnings.append(
             f"Dependency registry checks incomplete for "
             f"{incomplete + budget_skipped} of {len(deps)} dependencies"
+            + (f": {name_text}" if name_text else "")
             + (f" ({budget_skipped} skipped: registry stage budget of "
                f"{REGISTRY_STAGE_BUDGET_SECONDS}s reached)"
                if budget_skipped else " (registry offline or timed out)")
@@ -2139,9 +3298,11 @@ def _findings_for_dep(dep: Dependency, used: bool,
     ``info`` is None when the ecosystem has no registry client
     (pom.xml / go.mod) or the lookup failed — both fail open, as
     before: only the deprecated-list check can fire without registry
-    data. ``used`` is False only when the package is listed but never
-    imported in the scanned code (deprecated AND actually used is
-    what fires High).
+    data. ``used`` is False only when no usage evidence exists —
+    no import, no script/CLI invocation, no HTML script/link
+    reference, no config reference (see
+    :func:`_compile_usage_patterns`); a bare mention is not
+    evidence. Deprecated AND actually used is what fires High.
 
     Severity design (2026-12-12 Medium/Low audit, stream B — the
     verifiers judged outdatedness weaker than vulnerability, so F1
@@ -2149,6 +3310,10 @@ def _findings_for_dep(dep: Dependency, used: bool,
 
     * deprecated/yanked and used: High runtime, Medium dev,
       Low test/docs/example/fixture (round-1 caps, now labelled);
+    * deprecated and unused: Low in every scope (a listed but
+      unused package is dead weight, not a future error in
+      running code — ten-repo audit: unused deprecated devDeps
+      reported Medium via mention-only "usage");
     * exact/locked pin a major version behind: Medium runtime,
       Low in every non-runtime scope (dev included), labelled;
     * exact/locked pin behind within its major: Low;
@@ -2225,7 +3390,8 @@ def _findings_for_dep(dep: Dependency, used: bool,
                 safe_fix=False,
             ))
         else:
-            # Listed but never imported: at most a Low warning. The
+            # Listed but unused (no import/script/HTML/config
+            # evidence): Low in every scope, dev included. The
             # registry note still belongs in the message — it is the
             # reason the package is deprecated (e.g. abandoned on
             # Packagist), not just a name on a list.
@@ -2234,7 +3400,9 @@ def _findings_for_dep(dep: Dependency, used: bool,
                 tool="codescope", rule_id="F1", category="future-error",
                 severity=severity, file=dep.rel, line=dep.line, col=0,
                 message=f"Deprecated package '{name}' is listed but never "
-                        f"imported in the scanned code."
+                        f"imported or otherwise used in the scanned "
+                        f"project (no import, script, HTML, or config "
+                        f"reference found)."
                         + (f" Registry note: {deprecated_msg}"
                            if deprecated_msg else "")
                         + label,

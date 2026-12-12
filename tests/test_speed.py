@@ -49,17 +49,21 @@ def _run(root: Path, **kwargs):
 def test_r3_repeated_name_in_400_files_is_fast_and_exact(tmp_path):
     """R3: `main` defined in 400 files chained by imports.
 
-    Every file defines main() and util(); each file imports util from
-    the previous one, so the files are connected by direct imports
-    (R3 fires for main) but every util pair is a wrapper pair (no R3
-    for util). Old code: 6.19 s (C(400,2) pairs x full importer
-    scan); fixed code: ~0.03 s. Findings: one per extra main = 399.
+    Every file defines main() and util(); each file star-imports
+    the previous one, which actually binds the previous main in its
+    namespace next to its own (R3 fires for main), and also imports
+    util from the previous one by name, so every util pair is a
+    deliberate wrapper pair (no R3 for util). Merely connecting the
+    files would hide nothing and must not fire. Old code: 6.19 s
+    (C(400,2) pairs x full importer scan); fixed code: ~0.03 s.
+    Findings: one per extra main = 399.
     """
     n = 400
     for i in range(n):
         lines = [f"def main():\n    return {i}\n", f"def util():\n    return {i}\n"]
         if i > 0:
-            lines.insert(0, f"from mod{i - 1:03d} import util\n")
+            lines.insert(0, f"from mod{i - 1:03d} import util\n"
+                            f"from mod{i - 1:03d} import *\n")
         _write(tmp_path, f"mod{i:03d}.py", "".join(lines))
     files = input_mod.discover_files(tmp_path)
     table = symbol_table.build(tmp_path, files)
@@ -208,14 +212,15 @@ def test_b4_suffix_import_still_resolves(tmp_path):
 
 def test_scan_usage_matches_is_used_including_prefix_names(tmp_path):
     """scan_usage agrees with is_used per dependency — including the
-    prefix edge case: a file mentioning only 'alpha-beta' must still
-    count dep 'alpha' as used (``\\balpha\\b`` matches 'alpha-beta')."""
+    prefix edge case: a comment mentioning only 'alpha-beta' is not
+    usage at all, and the 'alpha_beta' import counts for dep
+    'alpha-beta' only, never for its prefix dep 'alpha'."""
     _write(tmp_path, "requirements.txt",
            "alpha==1.0\nalpha-beta==2.0\nrequests==2.0\n")
-    # The file mentions only 'alpha-beta' (in a comment) plus the
-    # 'alpha_beta' import name: dep 'alpha' is used via the plain
-    # ``\\balpha\\b`` match on 'alpha-beta' — the exact case a
-    # longest-first prefilter would shadow without prefix expansion.
+    # The file mentions 'alpha-beta' only in a comment (not usage)
+    # plus the 'alpha_beta' import name: dep 'alpha-beta' is used
+    # via its import name, dep 'alpha' is not used — the exact case
+    # a longest-first prefilter / prefix match would get wrong.
     _write(tmp_path, "app.py",
            "# alpha-beta is the new name\nimport alpha_beta\n")
     _write(tmp_path, "other.py", "import requests\n")
@@ -225,7 +230,7 @@ def test_scan_usage_matches_is_used_including_prefix_names(tmp_path):
     assert [d.name for d in deps] == ["alpha", "alpha-beta", "requests"]
     used = future.scan_usage(tmp_path, src, deps)
     expected = [future.is_used(d.name, src, tmp_path) for d in deps]
-    assert used == expected == [True, True, True], (
+    assert used == expected == [False, True, True], (
         f"scan_usage {used} != is_used {expected}")
 
 
