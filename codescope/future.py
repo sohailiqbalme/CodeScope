@@ -78,7 +78,7 @@ class Dependency:
     """One pinned dependency found in a manifest file."""
 
     def __init__(self, name: str, version: str | None, manifest: str, line: int = 0,
-                 rel: str | None = None):
+                 rel: str | None = None, scope: str = "runtime"):
         self.name = name
         self.version = version
         # Bare manifest filename ("requirements.txt"): the ecosystem
@@ -90,6 +90,13 @@ class Dependency:
         # the project lives under a wrapper directory): the file a
         # finding points at. Defaults to the bare filename.
         self.rel = rel or manifest
+        # Dependency scope: "runtime" (shipped), "dev" (devDependencies /
+        # require-dev / dev-dependencies tables), or the path context of
+        # the manifest itself ("test"/"docs"/"example"/"fixture", set in
+        # parse_manifests). F1 severity is capped by scope — a deprecated
+        # dev-only package is not a High future-error for the product
+        # (2026-12-12 audit; same design as normalizer dependency scope).
+        self.scope = scope
 
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
         return f"Dependency({self.name!r}, {self.version!r}, {self.manifest!r})"
@@ -134,12 +141,13 @@ def parse_package_json(path: Path) -> list[Dependency]:
         logger.warning("cannot parse %s: %s", path, exc)
         return deps
     for section in ("dependencies", "devDependencies"):
+        scope = "dev" if section == "devDependencies" else "runtime"
         for name, spec in (data.get(section) or {}).items():
             version = None
             if isinstance(spec, str):
                 m = re.search(r"(\d+(?:\.\d+){0,2})", spec)
                 version = m.group(1) if m else None
-            deps.append(Dependency(name, version, path.name, 0))
+            deps.append(Dependency(name, version, path.name, 0, scope=scope))
     return deps
 
 
@@ -270,18 +278,21 @@ def parse_pyproject(path: Path) -> list[Dependency]:
     return deps
 
 
-def _toml_dependency_tables(data: dict) -> list[dict]:
+def _toml_dependency_tables(data: dict) -> list[tuple[dict, str]]:
     """Every ``dependencies`` / ``dev-dependencies`` /
     ``build-dependencies`` table in a TOML document, at any depth
-    (covers ``[target.'cfg(...)'.dependencies]`` in Cargo.toml)."""
-    tables: list[dict] = []
+    (covers ``[target.'cfg(...)'.dependencies]`` in Cargo.toml),
+    each with its scope: dev/build tables are "dev", the rest
+    "runtime"."""
+    tables: list[tuple[dict, str]] = []
     wanted = {"dependencies", "dev-dependencies", "build-dependencies"}
 
     def walk(node):
         if isinstance(node, dict):
             for key, value in node.items():
                 if key in wanted and isinstance(value, dict):
-                    tables.append(value)
+                    scope = "runtime" if key == "dependencies" else "dev"
+                    tables.append((value, scope))
                 else:
                     walk(value)
 
@@ -299,9 +310,10 @@ def parse_cargo(path: Path) -> list[Dependency]:
     """
     deps: list[Dependency] = []
     data = _load_toml(path)
-    for table in _toml_dependency_tables(data):
+    for table, scope in _toml_dependency_tables(data):
         for name, spec in table.items():
-            deps.append(Dependency(name, _version_from_spec(spec), path.name, 0))
+            deps.append(Dependency(name, _version_from_spec(spec), path.name, 0,
+                                   scope=scope))
     return deps
 
 
@@ -349,7 +361,9 @@ def parse_composer(path: Path) -> list[Dependency]:
             # Platform packages, not real dependencies.
             if name in ("php", "hhvm") or name.startswith(("ext-", "lib-")):
                 continue
-            deps.append(Dependency(name, _version_from_spec(spec), path.name, 0))
+            scope = "dev" if section == "require-dev" else "runtime"
+            deps.append(Dependency(name, _version_from_spec(spec), path.name, 0,
+                                   scope=scope))
     return deps
 
 
@@ -417,8 +431,15 @@ def parse_manifests(root: Path, manifest_paths=None) -> list[Dependency]:
             if is_vendored(root, rel):
                 continue
             new_deps = parser(path)
+            # A manifest inside tests/docs/examples declares
+            # non-production dependencies whatever section they are in.
+            from .normalizer import path_context
+
+            context = path_context(rel)
             for dep in new_deps:
                 dep.rel = rel
+                if context is not None:
+                    dep.scope = context
             deps.extend(new_deps)
     return deps
 
@@ -1277,6 +1298,18 @@ def _findings_for_dep(dep: Dependency, used: bool,
     """
     name = dep.name
     key = _norm(name)
+    # Scope cap (see Dependency.scope): dev-only -> Medium at most,
+    # test/docs/example/fixture -> Low. Runtime keeps full severity.
+    scope_cap = {"dev": "Medium", "test": "Low", "docs": "Low",
+                 "example": "Low", "fixture": "Low"}.get(
+                     getattr(dep, "scope", "runtime"))
+    _rank = {"Low": 0, "Medium": 1, "High": 2, "Critical": 3}
+
+    def capped(severity: str) -> str:
+        if scope_cap is None or _rank[severity] <= _rank[scope_cap]:
+            return severity
+        return scope_cap
+
     replacement = KNOWN_DEPRECATED.get(key) or KNOWN_DEPRECATED.get(name)
     findings: list[Finding] = []
     deprecated_msg: str | None = None
@@ -1295,7 +1328,7 @@ def _findings_for_dep(dep: Dependency, used: bool,
         if used:
             findings.append(Finding(
                 tool="codescope", rule_id="F1", category="future-error",
-                severity="High", file=dep.rel, line=dep.line, col=0,
+                severity=capped("High"), file=dep.rel, line=dep.line, col=0,
                 message=f"Deprecated package '{name}'"
                         f"{f' (pinned {dep.version})' if dep.version else ''} "
                         f"is actually used in this project."
@@ -1323,7 +1356,7 @@ def _findings_for_dep(dep: Dependency, used: bool,
     if yanked and used:
         findings.append(Finding(
             tool="codescope", rule_id="F1", category="future-error",
-            severity="High", file=dep.rel, line=dep.line, col=0,
+            severity=capped("High"), file=dep.rel, line=dep.line, col=0,
             message=f"Version {dep.version} of '{name}' was yanked from the "
                     f"registry and is used in this project.",
             fix=f"Upgrade '{name}' to {latest or 'a non-yanked version'}.",
@@ -1335,7 +1368,7 @@ def _findings_for_dep(dep: Dependency, used: bool,
         if major_behind or stale:
             findings.append(Finding(
                 tool="codescope", rule_id="F1", category="dependency",
-                severity="Medium", file=dep.rel, line=dep.line, col=0,
+                severity=capped("Medium"), file=dep.rel, line=dep.line, col=0,
                 message=f"'{name}' is pinned at {dep.version} but {latest} "
                         f"is available"
                         + (" (a major version behind)" if major_behind else "")
@@ -1356,7 +1389,7 @@ def _findings_for_dep(dep: Dependency, used: bool,
     elif stale and dep.version:
         findings.append(Finding(
             tool="codescope", rule_id="F1", category="dependency",
-            severity="Medium", file=dep.rel, line=dep.line, col=0,
+            severity=capped("Medium"), file=dep.rel, line=dep.line, col=0,
             message=f"'{name}' ({dep.version}) has had no release in over "
                     f"2 years and may become unsupported.",
             fix=f"Check for a maintained fork or replacement for '{name}'.",

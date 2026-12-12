@@ -694,6 +694,16 @@ def _run_jscpd(binary: str, root: Path, timeout: int,
 
 
 # Command builders per tool: (binary, argv) with cwd=root, target ".".
+#
+# No shipped Biome/Gitleaks/Semgrep config is passed (2026-12-12
+# audit decision): --config-path/--config would override the scanned
+# project's own biome.json/.gitleaks.toml, and Semgrep's auto ruleset
+# cannot be scoped per rule. Honest severity, test/docs context caps,
+# sample-value allowlisting and cross-tool dedup therefore live in
+# normalizer.py, the single choke point every tool's output passes
+# through — see its module docstring and DESIGN.md "External-tool
+# severity & context". The tools themselves run unmodified, so
+# production-code detection is undiminished.
 def _commands(root: Path) -> dict[str, tuple[str, list[str]]]:
     excludes = [a for d in SCAN_EXCLUDES for a in ("--exclude", d)]
     return {
