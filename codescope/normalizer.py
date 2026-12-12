@@ -4588,6 +4588,51 @@ _JSX_OPENING_RE = re.compile(
     r"|^[A-Za-z_][\w-]*=(?:\"[^\"]*\"|'[^']*'"
     r"|\{[^{}]*\})\s*$")
 
+# Round 4b scaffold lines. A hook/framework binding declaration
+# (useState/useRef/useTranslation/useTheme/.../makeStyles/
+# StyleSheet.create) binds names to framework state; it is the
+# screen scaffold every component carries, not duplicated
+# logic. A dunder config assignment (__tablename__,
+# __table_args__, __all__) and a listener registration
+# (event.listen(...)) are declaration/config likewise. The
+# bodies these frame (effects, handlers, renders) stay code.
+_HOOK_BINDING_RE = re.compile(
+    r"^(?:const|let|var)\s+"
+    r"(?:\[[^\]]*\]|\{[^}]*\}|[A-Za-z_$][\w$]*)"
+    r"\s*(?::[^=]+)?=\s*"
+    r"(?:useState|useReducer|useRef|useTranslation|useTheme"
+    r"|useContext|useNavigate|useParams|useLocation|useRouter"
+    r"|useSearchParams|usePathname|makeStyles"
+    r"|StyleSheet\.create)\s*(?:<[^>]*>)?\s*\(")
+_DUNDER_CONFIG_RE = re.compile(r"^__[A-Za-z_]\w*__\s*=")
+_LISTENER_REGISTRATION_RE = re.compile(
+    r"^(?:event\.listen|[\w.]+\.addEventListener)\s*\(.*\)\s*;?$")
+# A lone lowercase word line inside a JSX tag is a boolean
+# attribute (``required``, ``disabled``); keywords that can
+# stand alone as statements are excluded.
+_BARE_WORD_RE = re.compile(r"^[a-z][\w-]*$")
+_BARE_WORD_KEYWORDS = {
+    "pass", "return", "break", "continue", "else", "try",
+    "finally", "except", "with", "lambda", "global",
+    "nonlocal", "assert", "del", "raise", "from", "import",
+    "class", "def", "yield", "await", "async", "if", "elif",
+    "while", "for", "in", "is", "not", "and", "or", "case",
+    "default", "do", "switch", "goto", "fallthrough",
+    "defer", "go", "select", "public", "private",
+    "protected", "static", "final", "abstract", "override",
+    "virtual", "sealed", "internal", "open", "data",
+    "object", "companion", "init", "constructor", "where",
+    "when", "out", "ref", "params", "readonly", "unsafe",
+    "fixed", "lock", "checked", "unchecked", "partial",
+    "event", "operator", "explicit", "implicit", "extern",
+    "void", "new", "typeof", "instanceof", "delete",
+    "extends", "implements", "throws", "synchronized",
+    "volatile", "transient", "native", "namespace",
+    "using", "package", "type", "var", "let", "const",
+    "function", "func", "interface", "enum", "struct",
+    "trait", "impl", "export", "get", "set",
+}
+
 
 _PYTHON_STRING_LINES_CACHE: dict[tuple, frozenset] = {}
 
@@ -4643,6 +4688,15 @@ def _python_string_lines(root: Path, rel_path: str) -> frozenset:
     return result
 
 
+def _paren_delta(text: str) -> int:
+    """Net open-paren delta of one line, strings blanked."""
+    blanked = re.sub(
+        r"\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'"
+        r"|`(?:\\.|[^`\\])*`",
+        '""', text)
+    return blanked.count("(") - blanked.count(")")
+
+
 def _clone_line_kinds(root: Path, rel_path: str,
                       start: int, end: int) -> list[tuple[str, str]] | None:
     """[(kind, normalised text)] for lines start..end, or None when
@@ -4670,10 +4724,25 @@ def _clone_line_kinds(root: Path, rel_path: str,
     in_block = False       # /* ... */
     in_docstring = None    # python triple-quote delimiter
     in_import = False      # multi-line import block continuation
+    decl_depth = 0         # open parens of a declaration call
     for index, raw in enumerate(lines, start=1):
         stripped = raw.strip()
         kind = "code"
-        if in_import and stripped:
+        if decl_depth > 0 and stripped \
+                and not stripped.startswith(("//", "#", "/*")):
+            # Continuation of a declaration call split over
+            # lines (round 4b): the arguments of a
+            # mapped_column(/Column(/Field(/__table_args__ = (
+            # /StyleSheet.create({ declaration are declaration
+            # scaffold, however code-shaped a fragment line
+            # (``String(36),``, ``ForeignKey(...),``) looks
+            # alone. Tracked by paren balance from the
+            # declaration line, like import continuations.
+            kind = "declaration"
+            decl_depth += _paren_delta(stripped)
+            if decl_depth <= 0:
+                decl_depth = 0
+        elif in_import and stripped:
             # Continuation of a ``from x import (`` / ``import {``
             # block: imported names are import scaffold, not
             # logic (round 4: an imports-only clone reported as
@@ -4737,8 +4806,17 @@ def _clone_line_kinds(root: Path, rel_path: str,
                 or _CONFIG_ASSIGN_RE.match(stripped) \
                 or _SIGNATURE_LINE_RE.match(stripped) \
                 or _CONFIG_ENTRY_RE.match(stripped) \
-                or _JSX_OPENING_RE.match(stripped):
+                or _JSX_OPENING_RE.match(stripped) \
+                or _HOOK_BINDING_RE.match(stripped) \
+                or _DUNDER_CONFIG_RE.match(stripped) \
+                or _LISTENER_REGISTRATION_RE.match(stripped) \
+                or (_BARE_WORD_RE.match(stripped)
+                    and stripped not in _BARE_WORD_KEYWORDS):
             kind = "declaration"
+        if kind == "declaration" and decl_depth == 0:
+            delta = _paren_delta(stripped)
+            if delta > 0:
+                decl_depth = delta
         if start <= index <= end:
             kinds.append((kind, re.sub(r"\s+", " ", stripped)))
         if index >= end and not in_block and not in_docstring:
@@ -4790,7 +4868,16 @@ _IDIOM_LINE_RE = re.compile(
     r"|\}\s*,\s*\[[^\]]*\]\s*\)\s*;?$"
     r"|[A-Za-z_]\w*\s*=\s*(?:\[\]|\{\}|set\(\)|list\(\)"
     r"|dict\(\))\s*;?$"
-    r"|[?:]\s+[^;]+;?$)")
+    r"|[?:]\s+[^;]+;?$"
+    # Round 4b idiom: a super-constructor call (error-class /
+    # subclass boilerplate), a lone i18n t("...") JSX line,
+    # and the effect active/mounted guard line. Each is the
+    # frame every copy carries; the values/handlers around
+    # them stay substantive.
+    r"|super(?:\(\))?\s*(?:\.\w+)?\s*\(.*\)\s*;?$"
+    r"|\{?\s*t\(\s*[\"'`]"
+    r"|if\s*\(\s*(?:active|mounted|cancelled|canceled"
+    r"|isMounted|isActive)\s*\)\s*\{?$)")
 
 # Constructor field assignment from the same-named parameter:
 # `this.mask = mask;`, `_defaultState = defaultState;`,
@@ -4976,6 +5063,18 @@ def _identical_clone_stats(root: Path, regions) -> dict | None:
                 count += 1
         return count
 
+    def identical_matching(kinds_wanted, predicate):
+        remaining = [text for kind, text in sides[1]
+                     if kind in kinds_wanted and text
+                     and predicate(text)]
+        count = 0
+        for kind, text in sides[0]:
+            if kind in kinds_wanted and text \
+                    and predicate(text) and text in remaining:
+                remaining.remove(text)
+                count += 1
+        return count
+
     stats = {
         "code": identical("code", exclude_idiom=True),
         "code_all": identical("code"),
@@ -4985,6 +5084,26 @@ def _identical_clone_stats(root: Path, regions) -> dict | None:
         "comment": identical("comment"),
         "import": identical("import"),
         "brace": identical("brace"),
+        # Round 4b subcounts. ``jsx``: identical JSX element/
+        # attribute/closing lines — a duplicated form field or
+        # button is a real UI unit however declaration-shaped
+        # its lines are, unlike type/ORM/signature scaffold.
+        # ``field_decl``: identical annotated-field / ORM-column
+        # declaration lines — a declaration-dominated span of
+        # these is model/type scaffold, while config-entry
+        # data (dict mapping, theme tokens) is a duplicated
+        # surface and does not count here.
+        "jsx": identical_matching(
+            ("declaration", "brace"),
+            lambda text: bool(_JSX_OPENING_RE.match(text)
+                              or _JSX_CLOSING_RE.match(text)
+                              or (_BARE_WORD_RE.match(text)
+                                  and text
+                                  not in _BARE_WORD_KEYWORDS))),
+        "field_decl": identical_matching(
+            ("declaration",),
+            lambda text: bool(_ANNOTATED_FIELD_RE.match(text)
+                              or _ORM_COLUMN_RE.match(text))),
         "nonblank": max(
             sum(1 for _kind, text in side if text) for side in sides),
         "code_present": max(
@@ -5149,6 +5268,17 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
             if stats is not None:
                 renamed_logic = stats["norm_code"] >= 8 \
                     and stats["ratio"] >= 0.8
+                # Round 4b JSX unit: a duplicated form field /
+                # button (>=4 identical JSX element/attribute
+                # lines inside >=6 identical lines) is a real
+                # UI unit. Its lines are declaration-shaped and
+                # its token ratio is dragged down by the props
+                # that differ (handlers, ids), so the generic-
+                # shape bars below silently ate verified-true
+                # JSX clones; exempt it from those bars (the
+                # inflated-span bar still applies).
+                jsx_unit = stats["jsx"] >= 4 \
+                    and stats["total"] >= 6
                 # Scaffold-only pairs (no identical code: header,
                 # Javadoc, interface/signature parity) are NOT
                 # dropped here: a signature fragment may tile
@@ -5161,23 +5291,23 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
                         # clustered fragments, not a copied block.
                         # High token similarity (delegate/write
                         # method parity) stays Low.
-                        (stats["code"] <= 1
+                        (not jsx_unit and stats["code"] <= 1
                             and stats["declaration"] <= 1
                             and stats["ratio"] < 0.90)
                         # Generic shape: <=2 identical boilerplate
                         # lines, token similarity low.
-                        or (stats["code"] <= 2
+                        or (not jsx_unit and stats["code"] <= 2
                             and stats["ratio"] < 0.85)
                         # Tiny token coincidence: one identical
                         # line in a handful of tokens (a shared
                         # property declaration in a docblock).
-                        or (stats["code_all"] <= 1
+                        or (not jsx_unit and stats["code_all"] <= 1
                             and stats["declaration"] == 0
                             and stats["toks_min"] <= 12)
                         # Most of the span is not identical and
                         # only a few code lines match, at low
                         # token similarity.
-                        or (stats["nonblank"] >= 6
+                        or (not jsx_unit and stats["nonblank"] >= 6
                             and stats["code_all"] <= 4
                             and stats["total"] * 2 < stats["nonblank"]
                             and stats["ratio"] < 0.85)
@@ -5185,7 +5315,7 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
                         # entrypoint/init block (imports plus a
                         # config object, <=2 logic lines) is
                         # per-app setup, not duplicated logic.
-                        or (stats["code"] <= 2
+                        or (not jsx_unit and stats["code"] <= 2
                             and stats["import"] >= 2
                             and stats["declaration"] <= 6
                             and span <= 14)
@@ -5693,27 +5823,59 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
         # identical lines at high similarity — a duplicated
         # theme-token/payload type file): that is a real
         # duplicated surface that drifts, kept at Medium below.
+        #
+        # Round 4b residuals: near-identical scaffold escaped
+        # the round-4 bars precisely because it was identical
+        # (ratio gate), and small idiom fragments (effect
+        # cleanup tail, docstring+empty-init, kwargs tail,
+        # signature+docstring, single t() call, generic error
+        # ternary, import+_utc_now) survived as pair-only Low
+        # findings. The drop is now by substance, not ratio:
+        #   - no identical logic line at all (and not a JSX
+        #     unit, and not a large declaration surface);
+        #   - field-declaration-dominated (ORM/type fields
+        #     with at most 2 stray identical code lines);
+        #   - small idiom fragment: <=1 identical effective
+        #     code line inside <=6 identical lines, reported
+        #     for one pair only. The same fragment in >=4
+        #     regions is a repeated boilerplate unit (the
+        #     error-class __init__ cluster) and reports once
+        #     at Low; a JSX unit or mirrored-API method
+        #     likewise stays. A small clone with >=2 identical
+        #     logic lines is a real clone and stays.
+        # A signature fragment that tiled with a body fragment
+        # has identical code in its union stats and stays.
         def _large_declaration(stats: dict) -> bool:
             return (stats["declaration"] >= 16
                     and stats["total"] >= 20
-                    and stats["ratio"] >= 0.75)
+                    and stats["ratio"] >= 0.75
+                    and stats["code_all"] == 0)
 
+        jsx_unit_cluster = any(
+            s["jsx"] >= 4 and s["total"] >= 6 for s in all_stats)
+        # Mirrored-API unit: a near-identical signature +
+        # delegate/near-identical body (2-4 declaration lines,
+        # ratio >=0.9) is a real mirrored method, kept Low —
+        # unlike a signature fragment whose bodies differ or
+        # a field-declaration surface.
+        mirrored_api = any(
+            s["ratio"] >= 0.9 and 2 <= s["declaration"] <= 4
+            and s["field_decl"] == 0 and 4 <= s["total"] <= 6
+            for s in all_stats)
         if readable_any and best_stats is not None and (
                 best_stats["code_present"] == 0
-                or (best_stats["code_all"] == 0
-                    and best_stats["norm_code"] == 0
-                    and best_stats["declaration"] <= 1)
-                # Round 4 small scaffold cluster: no identical
-                # logic at all and only a few identical
-                # declaration/frame lines (modal backdrop
-                # opening, choice-pills opening, effect frame).
-                # A cluster with even one identical logic line
-                # (delegate parity, a form field) stays Low.
-                or (best_stats["code_all"] == 0
-                    and best_stats["norm_code"] == 0
-                    and best_stats["declaration"] <= 3
-                    and best_stats["total"] <= 6
-                    and best_stats["ratio"] < 0.85)) \
+                or (not jsx_unit_cluster and not mirrored_api
+                    and best_stats["code_all"] == 0
+                    and best_stats["norm_code"] == 0)
+                or (not jsx_unit_cluster
+                    and best_stats["code"] <= 2
+                    and best_stats["field_decl"] >= 8
+                    and best_stats["field_decl"] * 5
+                    >= best_stats["declaration"] * 3)
+                or (not jsx_unit_cluster and not mirrored_api
+                    and best_stats["code"] <= 1
+                    and max(s["total"] for s in all_stats) <= 6
+                    and len(regions) < 4)) \
                 and not any(_large_declaration(s) for s in all_stats):
             continue
         if readable_any and best_stats is not None:
@@ -5730,38 +5892,72 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
                  for s in all_stats), default=0)
             if exact_lines >= 3:
                 display_lines = min(display_lines, exact_lines)
-            # Severity scales by exact-common substantive lines
-            # with a minimum exact-overlap ratio for Medium
-            # (round 4): a claimed span whose token similarity
-            # is generic-syntax shape (ratio 0.23-0.28) is Low
-            # however long jscpd claims it is. Any stat region
-            # (single clone or tiling union) may earn Medium;
-            # the inflated union alone cannot.
+            # Severity scale (round 4b recalibration; DESIGN.md
+            # "jscpd severity scale"). Medium is earned by
+            # exact-common substance AND density together — a
+            # long scaffold-heavy span sharing generic frame
+            # lines is Low however long jscpd claims it is,
+            # while a dense duplicated unit is Medium even
+            # when many of its lines are declaration/JSX
+            # frame. Any stat region (single clone or tiling
+            # union) may earn Medium; the inflated union alone
+            # cannot. Paths:
+            #   A substantive: >=8 identical effective code
+            #     lines (identifier-normalised counts at high
+            #     similarity), token ratio >=0.4, and at least
+            #     half the fuller side actually identical.
+            #   A' absolute: >=15 identical effective code
+            #     lines at ratio >=0.35 — that much copied
+            #     logic is Medium even inside a longer span.
+            #   B unit: >=15 identical lines forming one dense
+            #     unit (ratio >=0.7, at least half identical,
+            #     >=3 code lines, not field-declaration
+            #     scaffold unless it is a JSX unit) — a copied
+            #     error class / pill-row whose frame lines are
+            #     declaration-shaped.
+            #   C small logic: >=5 code lines dominating a
+            #     >=9-line identical span at ratio >=0.75.
+            #   Large declaration surface (above).
+            # Everything else is Low: in particular exact
+            # clones of <=10 lines with <5 dominating code
+            # lines, and scaffold spans whose identical lines
+            # are a minority of the span.
             def _medium(stats: dict) -> bool:
                 if _large_declaration(stats):
                     return True
-                if stats["ratio"] < 0.4:
-                    return False
+                code = stats["code"]
+                norm = stats["norm_code"] \
+                    if stats["ratio"] >= 0.8 else 0
+                substantive = max(code, norm)
+                # Identical comment/import lines are frame,
+                # not unit substance: a shared docstring must
+                # not inflate a small logic clone to Medium.
+                unit_total = stats["total"] - stats["comment"] \
+                    - stats["import"]
+                dense = unit_total * 2 >= stats["nonblank"]
+                if substantive >= 15 and stats["ratio"] >= 0.35:
+                    return True
+                if substantive >= _JSCPD_MEDIUM_SUBSTANTIVE \
+                        and stats["ratio"] >= 0.4 and dense:
+                    return True
+                if unit_total >= 15 and code >= 3 \
+                        and stats["ratio"] >= 0.7 and dense \
+                        and (stats["jsx"] >= 8
+                             or stats["declaration"] <= code * 3):
+                    return True
                 return (
-                    stats["code"] >= _JSCPD_MEDIUM_SUBSTANTIVE
-                    or (stats["norm_code"]
-                        >= _JSCPD_MEDIUM_SUBSTANTIVE
-                        and stats["ratio"] >= 0.8)
-                    or (stats["code"]
-                        >= _JSCPD_MEDIUM_LINES_SUBSTANTIVE
-                        and stats["total"]
-                        >= _JSCPD_MEDIUM_LINES - 1
-                        and stats["ratio"] >= 0.75
-                        # Code density: a small helper loop
-                        # padded with braces (5 code lines in a
-                        # 14-line span) is Low; 5 logic lines in
-                        # a 9-line span is Medium. Brace lines
-                        # must not inflate total.
-                        and stats["code"] * 2
-                        >= stats["nonblank"]
-                        and stats["code"]
-                        >= stats["declaration"]
-                        + stats["comment"] + 3))
+                    code >= _JSCPD_MEDIUM_LINES_SUBSTANTIVE
+                    and stats["total"]
+                    >= _JSCPD_MEDIUM_LINES - 1
+                    and stats["ratio"] >= 0.75
+                    # Code density: a small helper loop
+                    # padded with braces (5 code lines in a
+                    # 14-line span) is Low; 5 logic lines in
+                    # a 9-line span is Medium. Brace lines
+                    # must not inflate total.
+                    and code * 2 >= stats["nonblank"]
+                    and code >= stats["declaration"]
+                    + stats["comment"] + 3)
 
             severity = "Medium" if any(
                 _medium(s) for s in all_stats) else "Low"
