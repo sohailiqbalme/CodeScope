@@ -3537,8 +3537,16 @@ def _missing_dep_stable_local_function(lines: list[str],
         r"(?<![\w$.])([A-Za-z_$][\w$]*)\s*=>", body))
     # Stable bindings available in the file.
     stable = set(_JS_GLOBALS) | {name}
+    # Import bindings, including multi-line named imports
+    # (round 4c: the single-line pattern missed every name in
+    # an ``import {\n  a,\n  b,\n} from ...`` block, so a
+    # function capturing only those imports plus setters was
+    # misread as capturing reactive state). The clause cannot
+    # cross a semicolon, so it cannot swallow a later
+    # statement's ``from``.
     for import_stmt in re.findall(
-            r"(?m)^[ \t]*import\s+(.+?)\s+from\s", stripped):
+            r"(?m)^[ \t]*import\s+(?:type\s+)?([^;]*?)\s+from\s",
+            stripped, flags=re.S):
         stable.update(re.findall(r"[A-Za-z_$][\w$]*", import_stmt))
     stable.discard("type")
     stable.discard("as")
@@ -4632,6 +4640,24 @@ _BARE_WORD_KEYWORDS = {
     "function", "func", "interface", "enum", "struct",
     "trait", "impl", "export", "get", "set",
 }
+# Round 4c declaration openers. A config/data object opener
+# (``button: {``, ``const lightPalette: ThemePalette = {``)
+# and a config-factory return (``return StyleSheet.create({``)
+# carry no logic; counting them as code made a verbatim
+# style/token surface look like copied logic in one place and
+# hid its declaration-surface size in another. An arrow
+# handler opener (``const handleRetry = () => {``) is a
+# signature line; a one-line arrow body stays code.
+_CONFIG_OPENER_RE = re.compile(
+    r"^(?:export\s+)?(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*"
+    r"(?::[^=]+)?=\s*[\[{]\s*$"
+    r"|^[A-Za-z_$][\w$]*\s*:\s*[\[{]\s*$"
+    r"|^return\s+[\w.]+\.create\s*\(\s*\{\s*$")
+_ARROW_OPENER_RE = re.compile(
+    r"^(?:export\s+)?(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*"
+    r"(?::[^=]+)?=\s*(?:async\s+)?"
+    r"(?:\([^)]*\)|[A-Za-z_$][\w$]*)"
+    r"\s*(?::[^=]+)?=>\s*\{\s*$")
 
 
 _PYTHON_STRING_LINES_CACHE: dict[tuple, frozenset] = {}
@@ -4728,7 +4754,18 @@ def _clone_line_kinds(root: Path, rel_path: str,
     for index, raw in enumerate(lines, start=1):
         stripped = raw.strip()
         kind = "code"
-        if decl_depth > 0 and stripped \
+        if in_block:
+            # Block-comment interior first (round 4c): a
+            # /** ... */ comment inside a declaration
+            # continuation (a props type) used to desync --
+            # the declaration branch consumed the closing
+            # */ line without clearing in_block, so the rest
+            # of the file classified as comment and real
+            # clones in it vanished.
+            kind = "comment"
+            if "*/" in stripped:
+                in_block = False
+        elif decl_depth > 0 and stripped \
                 and not stripped.startswith(("//", "#", "/*")):
             # Continuation of a declaration call split over
             # lines (round 4b): the arguments of a
@@ -4759,10 +4796,6 @@ def _clone_line_kinds(root: Path, rel_path: str,
             kind = "comment"
             if in_docstring in stripped:
                 in_docstring = None
-        elif in_block:
-            kind = "comment"
-            if "*/" in stripped:
-                in_block = False
         elif not stripped:
             kind = "blank"
         elif is_python and stripped.startswith(('"""', "'''")):
@@ -4810,6 +4843,8 @@ def _clone_line_kinds(root: Path, rel_path: str,
                 or _HOOK_BINDING_RE.match(stripped) \
                 or _DUNDER_CONFIG_RE.match(stripped) \
                 or _LISTENER_REGISTRATION_RE.match(stripped) \
+                or _CONFIG_OPENER_RE.match(stripped) \
+                or _ARROW_OPENER_RE.match(stripped) \
                 or (_BARE_WORD_RE.match(stripped)
                     and stripped not in _BARE_WORD_KEYWORDS):
             kind = "declaration"
@@ -4868,7 +4903,7 @@ _IDIOM_LINE_RE = re.compile(
     r"|\}\s*,\s*\[[^\]]*\]\s*\)\s*;?$"
     r"|[A-Za-z_]\w*\s*=\s*(?:\[\]|\{\}|set\(\)|list\(\)"
     r"|dict\(\))\s*;?$"
-    r"|[?:]\s+[^;]+;?$"
+    r"|[?:]\s+[^;,]+[,;]?$"
     # Round 4b idiom: a super-constructor call (error-class /
     # subclass boilerplate), a lone i18n t("...") JSX line,
     # and the effect active/mounted guard line. Each is the
@@ -4877,7 +4912,34 @@ _IDIOM_LINE_RE = re.compile(
     r"|super(?:\(\))?\s*(?:\.\w+)?\s*\(.*\)\s*;?$"
     r"|\{?\s*t\(\s*[\"'`]"
     r"|if\s*\(\s*(?:active|mounted|cancelled|canceled"
-    r"|isMounted|isActive)\s*\)\s*\{?$)")
+    r"|isMounted|isActive)\s*\)\s*\{?$"
+    # Round 4c frame idiom: the fetch-effect frame every
+    # screen carries -- async IIFE opener, try/catch/finally
+    # frame lines, the single-statement active guard, a lone
+    # call opener whose arguments follow, and a bare member
+    # return (accessor/wrapper tail). Counting these as
+    # logic made a frame-only cluster across screens and a
+    # pair of simple API wrappers read as Medium; the bodies
+    # they frame (fetch, checks, handlers) stay substantive.
+    r"|(?:void\s+)?\(\s*async\s*\(\s*\)\s*=>\s*\{\s*$"
+    r"|try\s*\{\s*$"
+    r"|\}\s*(?:catch\s*(?:\([^)]*\))?|finally)\s*\{\s*$"
+    r"|catch\s*(?:\([^)]*\))?\s*\{\s*$"
+    r"|if\s*\(\s*(?:active|mounted|cancelled|canceled"
+    r"|isMounted|isActive)\s*\)\s+[^;{]+;\s*$"
+    r"|[A-Za-z_$][\w$.]*\(\s*$"
+    r"|return\s+[A-Za-z_$][\w$]*(?:\?\.|\.)[A-Za-z_$][\w$]*"
+    r"\s*;?$"
+    # Retry/reset frame: a state reset to a literal, the
+    # attempt-counter increment, and the generic
+    # instanceof-or-construct error line. The handler bodies
+    # around them (what is fetched, how results are used)
+    # stay substantive.
+    r"|set[A-Z][\w$]*\(\s*(?:true|false|null)\s*\)\s*;?$"
+    r"|set[A-Z][\w$]*\(\(\s*(?P<counter>[A-Za-z_$][\w$]*)"
+    r"\s*\)\s*=>\s*(?P=counter)\s*\+\s*1\s*\)\s*;?$"
+    r"|\w+\s+instanceof\s+[\w.]+\s*\?\s*\w+\s*:"
+    r"\s*new\s+[\w.]+\(.*\)\s*,?$)")
 
 # Constructor field assignment from the same-named parameter:
 # `this.mask = mask;`, `_defaultState = defaultState;`,
@@ -5016,6 +5078,47 @@ def _clone_tokens(text: str, normalize: bool = False) -> list[str]:
     return normalised
 
 
+def _is_signature_line(text: str) -> bool:
+    """A declaration line that is part of a callable/class
+    signature (annotation, def/function/class opener, typed
+    parameter, signature closing) -- as opposed to a kwargs/
+    config tail line (``source=source,``), which is call
+    scaffold, not a mirrored API surface (round 4c: the
+    mirrored-API exemption counted kwargs lines as
+    declaration and rescued a build_finding call tail)."""
+    if re.match(r"^@[\w.]+(\(.*\))?$", text) \
+            or re.match(r"^@[\w.]+\(\s*$", text):
+        return True
+    if _DECLARATION_RE.match(text) \
+            or _BARE_SIGNATURE_RE.match(text) \
+            or _TYPED_PARAM_RE.match(text) \
+            or _SIGNATURE_LINE_RE.match(text) \
+            or _ARROW_OPENER_RE.match(text):
+        return True
+    # Typed parameter continuation: ``name: Type,`` where the
+    # type is capitalised/primitive/container-shaped. A config
+    # entry (``alignItems: "center",``) has a literal/member
+    # value and does not match.
+    return bool(re.match(
+        r"^[A-Za-z_]\w*\??\s*:\s*"
+        r"(?:[A-Z][\w.\[\], |<>()?]*"
+        r"|string|number|boolean|int|float|bool|str|object"
+        r"|void|unknown|any)(?:\s*=\s*[^,]+)?,\s*$", text))
+
+
+def _is_config_decl_line(text: str) -> bool:
+    """A declaration line carrying config/data surface: a
+    config entry, a config object opener, or a one-line
+    config object (``buttonText: { color: ..., },``). A
+    duplicated style/config block is a real surface that
+    drifts, unlike ORM/type field scaffold (round 4c)."""
+    return bool(_CONFIG_ENTRY_RE.match(text)
+                or _CONFIG_OPENER_RE.match(text)
+                or re.match(
+                    r"^[A-Za-z_$][\w$]*\s*:\s*\{[^}]*\},?\s*$",
+                    text))
+
+
 def _identical_clone_stats(root: Path, regions) -> dict | None:
     """Identical-line statistics between two clone regions.
 
@@ -5104,6 +5207,21 @@ def _identical_clone_stats(root: Path, regions) -> dict | None:
             ("declaration",),
             lambda text: bool(_ANNOTATED_FIELD_RE.match(text)
                               or _ORM_COLUMN_RE.match(text))),
+        # Round 4c subcounts. ``jsx_open``: JSX opening/
+        # attribute lines only -- a closing-tags-only fragment
+        # is frame, not a UI unit. ``config_decl``: config/
+        # style data-surface lines. ``signature``: callable/
+        # class signature lines (mirrored-API evidence).
+        "jsx_open": identical_matching(
+            ("declaration",),
+            lambda text: bool(_JSX_OPENING_RE.match(text)
+                              or (_BARE_WORD_RE.match(text)
+                                  and text
+                                  not in _BARE_WORD_KEYWORDS))),
+        "config_decl": identical_matching(
+            ("declaration",), _is_config_decl_line),
+        "signature": identical_matching(
+            ("declaration",), _is_signature_line),
         "nonblank": max(
             sum(1 for _kind, text in side if text) for side in sides),
         "code_present": max(
@@ -5277,8 +5395,21 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
                 # shape bars below silently ate verified-true
                 # JSX clones; exempt it from those bars (the
                 # inflated-span bar still applies).
+                # Round 4c: at least two opening/attribute
+                # lines -- a closing-tags-only fragment is
+                # frame, not a unit. A duplicated config/style
+                # surface (>=6 identical config lines inside
+                # >=8 identical lines at ratio >=0.7, not
+                # field-declaration scaffold) is likewise a
+                # real unit the generic bars ate.
                 jsx_unit = stats["jsx"] >= 4 \
+                    and stats["jsx_open"] >= 2 \
                     and stats["total"] >= 6
+                config_unit = stats["config_decl"] >= 6 \
+                    and stats["total"] >= 8 \
+                    and stats["ratio"] >= 0.7 \
+                    and stats["field_decl"] <= 2
+                unit = jsx_unit or config_unit
                 # Scaffold-only pairs (no identical code: header,
                 # Javadoc, interface/signature parity) are NOT
                 # dropped here: a signature fragment may tile
@@ -5291,23 +5422,23 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
                         # clustered fragments, not a copied block.
                         # High token similarity (delegate/write
                         # method parity) stays Low.
-                        (not jsx_unit and stats["code"] <= 1
+                        (not unit and stats["code"] <= 1
                             and stats["declaration"] <= 1
                             and stats["ratio"] < 0.90)
                         # Generic shape: <=2 identical boilerplate
                         # lines, token similarity low.
-                        or (not jsx_unit and stats["code"] <= 2
+                        or (not unit and stats["code"] <= 2
                             and stats["ratio"] < 0.85)
                         # Tiny token coincidence: one identical
                         # line in a handful of tokens (a shared
                         # property declaration in a docblock).
-                        or (not jsx_unit and stats["code_all"] <= 1
+                        or (not unit and stats["code_all"] <= 1
                             and stats["declaration"] == 0
                             and stats["toks_min"] <= 12)
                         # Most of the span is not identical and
                         # only a few code lines match, at low
                         # token similarity.
-                        or (not jsx_unit and stats["nonblank"] >= 6
+                        or (not unit and stats["nonblank"] >= 6
                             and stats["code_all"] <= 4
                             and stats["total"] * 2 < stats["nonblank"]
                             and stats["ratio"] < 0.85)
@@ -5315,7 +5446,7 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
                         # entrypoint/init block (imports plus a
                         # config object, <=2 logic lines) is
                         # per-app setup, not duplicated logic.
-                        or (not jsx_unit and stats["code"] <= 2
+                        or (not unit and stats["code"] <= 2
                             and stats["import"] >= 2
                             and stats["declaration"] <= 6
                             and span <= 14)
@@ -5846,25 +5977,54 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
         # A signature fragment that tiled with a body fragment
         # has identical code in its union stats and stays.
         def _large_declaration(stats: dict) -> bool:
+            # Round 4c: a large identical declaration/config
+            # surface stays Medium even with a few code-shaped
+            # lines (a ~96-line token surface with two palette
+            # openers was pushed Low by the zero-code
+            # narrowing). Code must stay a small fraction of
+            # the surface; a logic-bearing span earns Medium
+            # by the code paths below instead.
             return (stats["declaration"] >= 16
                     and stats["total"] >= 20
                     and stats["ratio"] >= 0.75
-                    and stats["code_all"] == 0)
+                    and stats["code_all"]
+                    <= max(2, stats["declaration"] // 8))
 
+        # A JSX/config unit exempts the cluster only when the
+        # unit itself is dense and near-identical (round 4c:
+        # the code_present==0 clause had no JSX exemption and
+        # ate a pure-JSX token field / button; an unqualified
+        # exemption would resurrect scaffold clusters that
+        # merely contain a JSX fragment).
         jsx_unit_cluster = any(
-            s["jsx"] >= 4 and s["total"] >= 6 for s in all_stats)
+            s["jsx"] >= 4 and s["jsx_open"] >= 2
+            and s["total"] >= 6 and s["ratio"] >= 0.7
+            and s["total"] * 2 >= s["nonblank"]
+            for s in all_stats)
+        config_unit_cluster = any(
+            s["config_decl"] >= 6 and s["total"] >= 8
+            and s["ratio"] >= 0.7 and s["field_decl"] <= 2
+            and s["total"] * 2 >= s["nonblank"]
+            for s in all_stats)
+        unit_cluster = jsx_unit_cluster or config_unit_cluster
         # Mirrored-API unit: a near-identical signature +
         # delegate/near-identical body (2-4 declaration lines,
         # ratio >=0.9) is a real mirrored method, kept Low —
         # unlike a signature fragment whose bodies differ or
         # a field-declaration surface.
+        # Round 4c: at least two of the declaration lines
+        # must actually be signature lines -- a kwargs/config
+        # call tail (``source=source,``) is declaration-shaped
+        # but is not a mirrored API surface.
         mirrored_api = any(
             s["ratio"] >= 0.9 and 2 <= s["declaration"] <= 4
+            and s["signature"] >= 2
             and s["field_decl"] == 0 and 4 <= s["total"] <= 6
             for s in all_stats)
         if readable_any and best_stats is not None and (
-                best_stats["code_present"] == 0
-                or (not jsx_unit_cluster and not mirrored_api
+                (not unit_cluster
+                    and best_stats["code_present"] == 0)
+                or (not unit_cluster and not mirrored_api
                     and best_stats["code_all"] == 0
                     and best_stats["norm_code"] == 0)
                 or (not jsx_unit_cluster
@@ -5872,10 +6032,19 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
                     and best_stats["field_decl"] >= 8
                     and best_stats["field_decl"] * 5
                     >= best_stats["declaration"] * 3)
-                or (not jsx_unit_cluster and not mirrored_api
+                # Small fragment: pair-only form, or -- round
+                # 4c -- at most one identical executable line
+                # in any number of regions (import + signature
+                # + one trivial return repeated across model
+                # files is scaffold, however often it repeats;
+                # a boilerplate unit with >=2 identical
+                # executable lines, the error-class __init__,
+                # still reports once at Low).
+                or (not unit_cluster and not mirrored_api
                     and best_stats["code"] <= 1
                     and max(s["total"] for s in all_stats) <= 6
-                    and len(regions) < 4)) \
+                    and (len(regions) < 4
+                         or best_stats["code_all"] <= 1))) \
                 and not any(_large_declaration(s) for s in all_stats):
             continue
         if readable_any and best_stats is not None:
@@ -5911,7 +6080,7 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
             #     logic is Medium even inside a longer span.
             #   B unit: >=15 identical lines forming one dense
             #     unit (ratio >=0.7, at least half identical,
-            #     >=3 code lines, not field-declaration
+            #     >=4 code lines or a JSX unit, not field-declaration
             #     scaffold unless it is a JSX unit) — a copied
             #     error class / pill-row whose frame lines are
             #     declaration-shaped.
@@ -5940,7 +6109,13 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
                 if substantive >= _JSCPD_MEDIUM_SUBSTANTIVE \
                         and stats["ratio"] >= 0.4 and dense:
                     return True
-                if unit_total >= 15 and code >= 3 \
+                # Round 4c: >=4 effective code lines (or a
+                # JSX unit) -- a fetch-effect frame / simple
+                # API wrappers carry at most 3 once frame
+                # idiom is excluded, while a copied error
+                # class carries 4 and a pill-row is JSX.
+                if unit_total >= 15 \
+                        and (code >= 4 or stats["jsx"] >= 8) \
                         and stats["ratio"] >= 0.7 and dense \
                         and (stats["jsx"] >= 8
                              or stats["declaration"] <= code * 3):
