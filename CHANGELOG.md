@@ -38,11 +38,12 @@ design in DESIGN.md, both-direction regression tests in
 
 After (final re-scan + re-verification): flask 190 all TRUE,
 httpx 55 all TRUE, gson 68 all TRUE, echo 65 all TRUE, express
-3,832 with 3 documented Low leftovers, axios 1,468 with 4 false
-(3 documented; final confirmation scan blocked by a system
-check, two later fixes verified on real files + tests).
+3,832 with 3 documented Low leftovers, axios 1,466 with 3 false
+(all documented; final confirmation scan run 2026-12-12 on
+Sohail's go-ahead after a system check had blocked it twice —
+diff vs first after-scan is exactly the two later fixes).
 Medium counts: flask 90→39, httpx 41→5, express 137→1, axios
-338→14, gson 120→18, echo 62→26. Full suite **534 passed**
+338→13, gson 120→18, echo 62→26. Full suite **534 passed**
 (was 361). Samples unchanged 13/8/15 (sample-python split
 Medium 5/Low 1 → 4/2 under the Lizard scale).
 
