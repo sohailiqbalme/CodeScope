@@ -3,6 +3,99 @@
 History of the build, the test rounds, and the fixes. The README describes
 the project as it is now; this file records how it got there.
 
+## 2026-12-12 — False-positive audit: 694 Critical/High on 6 fresh repos, 0 true
+
+Six fresh, well-known open-source repos were scanned in Standard mode
+and every Critical/High finding was verified line by line at its
+file:line: Flask (Python), httpx (Python), Express (JavaScript),
+axios (JavaScript/TypeScript), Gson (Java) and Echo (Go). Before the
+fixes they reported **694 Critical/High findings** (451 Critical,
+243 High); verification found **0 true at the stated severity, 351
+false, and 343 real observations at the wrong severity**. Gson was
+already clean (0 Critical/High). Full audit trail, per-repo tables
+and root-cause examples:
+`codescope-false-positive-audit-2026-12-12.md` in the goal files;
+raw evidence (summary/verdicts JSON, scan DBs, logs) under
+`~/workspace/audit-2026-12-12/<repo>/` and `<repo>-after/`.
+
+Root causes, by count: Biome severity flattening (328 — Biome
+"error" mapped to Critical, so import sorting and style lints were
+Critical); own rule R1 not knowing JS built-in globals (99 false);
+own rule B4 ignoring declared dependencies in manifests (81 false);
+Semgrep security rules firing on test/example data and on other
+languages' files (119 false); dependency advisories ignoring
+dependency scope, duplicating across OSV/Trivy and within OSV
+(alias ids), and reporting scanner-resolved versions pinned nowhere
+in the repo (46); secret scanners flagging test fixtures and docs
+examples (10); own rules R2/R8 (11 false — JSDoc-optional parameters,
+English docstrings parsed as SQL).
+
+Fixes (universal rules only, nothing hard-coded to the audited
+repos; production-code detection undiminished, pinned by
+both-direction regression tests):
+
+- `1ee6871` own rules: manifest-aware B4 (pyproject/requirements/
+  lockfiles incl. nested examples, aliases, transitive deps),
+  SQL-shape R8 (skips docstrings), complete JS globals for R1,
+  local/JSDoc-aware R2. `tests/test_own_rule_false_positives.py`.
+- `2e0c826` external tools, all in the normalizer choke point (tools
+  run unmodified, no shipped tool configs): Biome severity by rule
+  category (assist Low, lint Medium at most, security High at most,
+  parse Critical) plus proven-false idiom drops; test/fixture/
+  example/docs path context caps Semgrep/secret/Biome/Trivy
+  findings at Low with a label; Semgrep language-scoped rules only
+  on that language's files; published sample secrets dropped,
+  placeholders capped, same secret canonicalised across tools for
+  dedup; dependency scope read from the repo's own manifests
+  (runtime full, dev Medium, test/docs/example Low, Go
+  indirect/test-only Medium, unknown fail-open full); phantom OSV
+  versions (exact-pinned in no manifest) dropped; OSV advisory
+  groups collapsed and OSV/Trivy canonicalised to dedup; F1 capped
+  by dependency scope. `tests/test_tool_false_positives.py`.
+- `8279ae2` design documented in `DESIGN.md` ("External-tool
+  severity & context"); sample-deps expectation updated (below).
+- Follow-up found in final verification: the Semgrep language scope
+  silently dropped `javascript.*` rules on JS template files
+  (`.ejs` — Express `examples/auth/views/login.ejs:5`, a real
+  explicit-unescape finding, vanished at every severity instead of
+  being capped). Template extensions that embed the language
+  (EJS/Handlebars/Pug/Nunjucks for JS, Jinja, JSP, Razor, PHTML)
+  now count as that language; the finding returns capped at Low in
+  example context and at full severity in production views.
+  Regression test in `tests/test_tool_false_positives.py`.
+
+After state: all six repos re-scanned at the same HEAD as before —
+**Critical 0 / High 0 on every repo** (Flask 354 → 214 findings,
+httpx 133 → 69, Express 4,136 → 4,050, axios 1,619 → 1,568, Gson
+124 → 124, Echo 102 → 89; the Express total predates the EJS fix
+above, which adds back exactly that one Low finding — verified by a
+targeted Semgrep + normalizer run on the real file, not a full
+re-scan). Full test suite: **361 passed, 0 failed, 0 skipped**
+(`.venv/bin/python -m pytest tests/ -q`, tools verified present:
+trivy 0.76.2, gitleaks 8.30.1, biome 2.6.9, jscpd 5.4.3,
+osv-scanner 2.7.1, semgrep 1.187.0, ruff 0.17.6, lizard 1.26.1).
+
+Sample counts (real Standard-mode runs): sample-python **13**
+(0 Critical / 7 High / 5 Medium / 1 Low, unchanged), sample-js
+**8** (0/2/5/1 — organizeImports Critical → Low), sample-deps
+**59 → 15** (1/8/5/1; Quick 5 → 3). Why sample-deps dropped:
+dependency findings 49 → 7 (OSV's 42 were 21 advisories × 2 alias
+ids; 12 phantom scanner-resolved-version groups dropped; the 7 real
+pinned advisories reported by both OSV and Trivy now dedup to one
+each) and own rules 10 → 8 (two B4s were declared packages —
+`nose`/`pycrypto` in requirements.txt — still flagged R9
+deprecated). Every planted error is still found.
+
+Honest limitations are recorded in the audit file: Medium/Low
+findings were not re-verified line by line; the context cap is a
+severity cap by path, not a proof a test/example finding is
+harmless; transitive-dependency scope is exact only where the
+lockfile carries it (uv.lock reachability, package-lock dev flags)
+and fails open to full severity elsewhere; dropping phantom
+versions also drops a transitive version forced by a pinned
+parent's metadata when no repo manifest pins it (committing a
+lockfile makes it reportable again).
+
 ## 2026-12-02 — Result export: PDF / JSON / CSV / Markdown
 
 Sohail: "no option to export result in proper format". There was none —

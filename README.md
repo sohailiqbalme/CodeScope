@@ -163,7 +163,7 @@ cache directory. A Quick scan can never poison a Standard or Deep
 result: the whole-scan cache is keyed by mode as well as by project
 fingerprint, and a mode only reads the tool caches of the tools it
 runs — verified by test (Quick-then-Standard on sample-deps yields
-the full Standard set of 59 findings). A re-scan keeps the previous
+the full Standard set of 15 findings). A re-scan keeps the previous
 scan's mode unless another one is named.
 
 While a scan runs, its findings appear **as they arrive**: the web
@@ -284,13 +284,13 @@ for trying CodeScope without any real project:
 
 Measured results on the samples (real CLI runs, zipped first, Standard
 mode — the default; Quick gives fewer findings, e.g. sample-python 12
-and sample-deps 5, because it skips the security and dependency checks):
+and sample-deps 3, because it skips the security and dependency checks):
 
 | Sample | Files | Findings | Critical | High | Medium | Low |
 |---|---:|---:|---:|---:|---:|---:|
 | sample-python | 7 | 13 | 0 | 7 | 5 | 1 |
-| sample-js | 4 | 8 | 1 | 2 | 5 | 0 |
-| sample-deps | 5 | 59 | 4 | 16 | 38 | 1 |
+| sample-js | 4 | 8 | 0 | 2 | 5 | 1 |
+| sample-deps | 5 | 15 | 1 | 8 | 5 | 1 |
 
 Every planted error is found; every `clean` file is clean. Applying the
 Ruff fix for the unused import in sample-python and re-scanning reports
@@ -350,7 +350,7 @@ lookups — cold numbers only compare on the same machine and network.
 
 ```bash
 .venv/bin/python -m pytest tests/ -q
-# 307 passed, 0 failed (16 of them are the export tests)
+# 361 passed, 0 failed (16 of them are the export tests)
 ```
 
 ## Limits
