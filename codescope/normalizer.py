@@ -1148,6 +1148,40 @@ def _regexp_pattern_safe(lines: list[str], line: int) -> bool:
 
 
 
+def _parenthesised_expr(lines: list[str], start_line: int,
+                        open_col: int) -> str | None:
+    """Text of the parenthesised expression whose ``(`` sits at
+    (start_line, open_col), by paren balance across lines.
+
+    String/comment contents are blanked first so a paren inside
+    a literal cannot unbalance the scan. Returns None when the
+    expression never closes within a generous bound — the
+    caller then keeps the finding (unprovable, never dropped).
+    """
+    depth = 0
+    parts: list[str] = []
+    for index in range(start_line - 1,
+                       min(len(lines), start_line + 200)):
+        text = lines[index]
+        if index == start_line - 1:
+            text = text[open_col:]
+        text = re.sub(
+            r"\"\"\"(?:.|\n)*?\"\"\"|'''(?:.|\n)*?'''"
+            r"|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'"
+            r"|#[^\n]*",
+            '""', text)
+        for pos, char in enumerate(text):
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+                if depth == 0:
+                    parts.append(text[:pos + 1])
+                    return "\n".join(parts)
+        parts.append(text)
+    return None
+
+
 def _semgrep_mechanism(check_id: str, rel_path: str, line: int,
                        root: Path) -> tuple[bool, str | None, str]:
     """(drop, cap, cap_reason) for one Semgrep finding."""
@@ -1739,14 +1773,27 @@ def _semgrep_mechanism(check_id: str, rel_path: str, line: int,
     # INSERT/UPDATE/DELETE ... RETURNING: there is no query
     # object to count with, and the returned ids are the point
     # (round 4: counting rows actually inserted). A plain
-    # SELECT .all() keeps the finding.
+    # SELECT .all() keeps the finding. Round 4b: scan the FULL
+    # parenthesised len(...) expression by paren balance, not a
+    # fixed line window — a multi-line
+    # len(db.execute(insert(...).on_conflict_do_nothing()
+    # .returning(id)).scalars().all()) spans more lines than
+    # any fixed window, and a .returning( in a NEIGHBOURING
+    # statement must not silence a plain len(query.all()).
     if "len-all-count" in cid or (
             "len" in cid and "count" in cid
             and "sqlalchemy" in cid):
-        zone = "\n".join(lines[max(0, line - 3):line + 5])
-        if ".returning(" in zone and ".all()" in zone \
-                and re.search(r"\blen\s*\(", zone):
-            return True, None, ""
+        if line and lines:
+            # Candidate len( on the flagged line or just above
+            # it (the flag may sit inside the expression).
+            for start_line in range(max(1, line - 2), line + 1):
+                text = lines[start_line - 1]
+                for match in re.finditer(r"\blen\s*\(", text):
+                    expr = _parenthesised_expr(
+                        lines, start_line, match.end() - 1)
+                    if expr is not None \
+                            and ".returning(" in expr:
+                        return True, None, ""
         return False, None, ""
 
     return False, None, ""
@@ -3316,6 +3363,307 @@ def _unused_read_before_reassign(lines: list[str], line: int,
     return False
 
 
+# Globals a component-local function may reference without
+# capturing reactive state.
+_JS_GLOBALS = {
+    "console", "window", "document", "navigator", "location",
+    "localStorage", "sessionStorage", "fetch", "setTimeout",
+    "setInterval", "clearTimeout", "clearInterval", "Promise",
+    "Math", "JSON", "Date", "Number", "String", "Boolean",
+    "Array", "Object", "Map", "Set", "WeakMap", "WeakSet",
+    "Error", "TypeError", "RangeError", "RegExp", "Symbol",
+    "parseInt", "parseFloat", "isNaN", "isFinite",
+    "encodeURIComponent", "decodeURIComponent", "undefined",
+    "NaN", "Infinity", "globalThis", "process", "require",
+    "module", "exports", "Buffer", "URL", "URLSearchParams",
+    "FormData", "Blob", "File", "AbortController",
+    "requestAnimationFrame", "cancelAnimationFrame",
+    "queueMicrotask", "structuredClone", "crypto", "Intl",
+    "TextEncoder", "TextDecoder", "Event", "CustomEvent",
+}
+
+_JS_KEYWORDS = {
+    "if", "else", "for", "while", "do", "switch", "case",
+    "break", "continue", "return", "throw", "try", "catch",
+    "finally", "new", "typeof", "instanceof", "in", "of",
+    "void", "delete", "yield", "await", "async", "function",
+    "class", "extends", "super", "this", "true", "false",
+    "null", "const", "let", "var", "import", "export",
+    "from", "default", "as", "get", "set", "static",
+}
+
+
+def _js_strip_strings(text: str) -> str:
+    """Blank string/comment contents, keeping template ${...}
+    interpolations (they read variables)."""
+    text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
+    text = re.sub(r"//[^\n]*", " ", text)
+    text = re.sub(r"'(?:\\.|[^'\\\n])*'|\"(?:\\.|[^\"\\\n])*\"",
+                  '""', text)
+    # Template literal: keep only the interpolations.
+    def _template(match: re.Match) -> str:
+        inner = match.group(0)[1:-1]
+        return " " + " ".join(
+            re.findall(r"\$\{([^}]*)\}", inner)) + " "
+    return re.sub(r"`(?:\\.|[^`\\])*`", _template, text)
+
+
+def _balanced_span(text: str, open_pos: int,
+                   opener: str, closer: str) -> int | None:
+    """Index just past the closer matching text[open_pos]."""
+    depth = 0
+    for pos in range(open_pos, len(text)):
+        if text[pos] == opener:
+            depth += 1
+        elif text[pos] == closer:
+            depth -= 1
+            if depth == 0:
+                return pos + 1
+    return None
+
+
+def _hook_deps_text(lines: list[str], line: int) -> str | None:
+    """Dependency-array contents of the hook call at *line*.
+
+    Paren balance bounds the hook call; the deps array is its
+    last top-level [...] argument. None when no array is found
+    (no deps argument at all, or unprovable).
+    """
+    text = _js_strip_strings("\n".join(lines[line - 1:line + 200]))
+    open_pos = text.find("(")
+    if open_pos < 0:
+        return None
+    end = _balanced_span(text, open_pos, "(", ")")
+    if end is None:
+        return None
+    call = text[open_pos:end]
+    # Last [...] group at paren depth 1 (direct hook argument).
+    deps = None
+    depth = 0
+    pos = 0
+    stripped = call
+    while pos < len(stripped):
+        char = stripped[pos]
+        if char in "({":
+            depth += 1
+        elif char in ")}":
+            depth -= 1
+        elif char == "[" and depth == 1:
+            close = _balanced_span(stripped, pos, "[", "]")
+            if close is None:
+                return None
+            deps = call[pos + 1:close - 1]
+            pos = close
+            continue
+        pos += 1
+    return deps
+
+
+def _missing_dep_stable_local_function(lines: list[str],
+                                       name: str) -> bool:
+    """True when *name* is an unmemoized function declared in
+    this file whose body captures only stable bindings:
+    imports, module-scope declarations, useState setters /
+    useReducer dispatch (stable by React contract), useRef
+    objects, and globals (round 4b).
+
+    Such a function has a new identity every render, so adding
+    it to the dependency array would re-run the effect every
+    render — Biome's missing-dependency advice is wrong for
+    it; the honest fix is useCallback, and with only stable
+    captures the effect cannot go stale. A function capturing
+    a state value, a prop, or a derived component-scope value
+    CAN go stale: not proven, keeps firing. A useCallback/
+    useMemo-wrapped function likewise keeps firing (its
+    identity is meaningful). Unprovable shapes keep firing.
+    """
+    text = "\n".join(lines)
+    stripped = _js_strip_strings(text)
+    decl = re.search(
+        rf"(?m)^[ \t]*(?:export\s+)?(?:const|let|var)\s+{name}\s*"
+        rf"(?::[^=]+)?=\s*(async\s+)?"
+        rf"(?:\(([^()]*)\)|([A-Za-z_$][\w$]*))\s*=>\s*",
+        stripped) or re.search(
+        rf"(?m)^[ \t]*(?:export\s+)?(?:async\s+)?function\s+"
+        rf"{name}\s*\(([^()]*)\)\s*(?::[^{{]+)?",
+        stripped)
+    if decl is None:
+        return False  # prop / import / param: identity matters
+    if "=>" in decl.group(0):
+        # Arrow form: (async, parenthesised params, bare param).
+        params_text = decl.group(2) or decl.group(3) or ""
+    else:
+        params_text = decl.group(1) or ""
+    params = set(re.findall(r"[A-Za-z_$][\w$]*", params_text))
+    rest = stripped[decl.end():]
+    if rest.lstrip().startswith("{"):
+        body_start = decl.end() + (len(rest) - len(rest.lstrip()))
+        body_end = _balanced_span(stripped, body_start, "{", "}")
+        if body_end is None:
+            return False
+        body = stripped[body_start:body_end]
+    else:
+        # Expression body: to the terminating semicolon/newline
+        # at bracket depth zero.
+        depth = 0
+        body = rest
+        for pos, char in enumerate(rest):
+            if char in "([{":
+                depth += 1
+            elif char in ")]}":
+                if depth == 0:
+                    body = rest[:pos]
+                    break
+                depth -= 1
+            elif char == ";" and depth == 0:
+                body = rest[:pos]
+                break
+    # Names declared inside the body are locals, not captures.
+    locals_ = set(params)
+    for pattern in (
+            r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)",
+            r"\bfunction\s+([A-Za-z_$][\w$]*)",
+            r"\bcatch\s*\(\s*([A-Za-z_$][\w$]*)",
+            r"\bclass\s+([A-Za-z_$][\w$]*)"):
+        locals_.update(re.findall(pattern, body))
+    for destructure in re.findall(
+            r"\b(?:const|let|var)\s*[\[{]([^\]}]*)[\]}]\s*=",
+            body):
+        locals_.update(re.findall(r"[A-Za-z_$][\w$]*", destructure))
+    for arrow_params in re.findall(r"\(([^()]*)\)\s*=>", body):
+        locals_.update(re.findall(r"[A-Za-z_$][\w$]*",
+                                  arrow_params))
+    locals_.update(re.findall(
+        r"(?<![\w$.])([A-Za-z_$][\w$]*)\s*=>", body))
+    # Stable bindings available in the file.
+    stable = set(_JS_GLOBALS) | {name}
+    for import_stmt in re.findall(
+            r"(?m)^[ \t]*import\s+(.+?)\s+from\s", stripped):
+        stable.update(re.findall(r"[A-Za-z_$][\w$]*", import_stmt))
+    stable.discard("type")
+    stable.discard("as")
+    # Module-scope declarations (column 0) are not reactive.
+    for module_decl in re.finditer(
+            r"(?m)^(?:export\s+)?(?:default\s+)?"
+            r"(?:const|let|var|function|class|interface|type|"
+            r"enum|abstract\s+class)\s+([A-Za-z_$][\w$]*)",
+            stripped):
+        stable.add(module_decl.group(1))
+    # useState setters / useReducer dispatch / useRef objects
+    # are stable by React contract.
+    for setter in re.finditer(
+            r"\[\s*[A-Za-z_$][\w$]*\s*,\s*([A-Za-z_$][\w$]*)\s*\]"
+            r"\s*=\s*use(?:State|Reducer)\b", stripped):
+        stable.add(setter.group(1))
+    for ref in re.finditer(
+            r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*"
+            r"(?::[^=]+)?=\s*useRef\b", stripped):
+        stable.add(ref.group(1))
+    # Every free identifier in the body must be stable/local.
+    for match in re.finditer(r"[A-Za-z_$][\w$]*", body):
+        ident = match.group(0)
+        if ident in _JS_KEYWORDS or ident in locals_ \
+                or ident in stable:
+            continue
+        before = body[:match.start()].rstrip()
+        after = body[match.end():].lstrip()
+        if before.endswith((".", "?.")):
+            continue  # property name
+        if after.startswith(":") and before.endswith(
+                ("{", ",", ";", "(", "?")):
+            continue  # object key / label / type annotation
+        return False  # captures reactive state/prop/derived
+    return True
+
+
+# Roles that support each aria prop Biome commonly flags.
+# Only used to judge whether a dynamic role expression
+# evidences a supporting role; an unlisted prop accepts any
+# literal role in the expression.
+_ARIA_ROLE_SUPPORT = {
+    "aria-selected": {"tab", "option", "row", "gridcell",
+                      "treeitem", "columnheader", "rowheader"},
+    "aria-checked": {"checkbox", "radio", "switch", "option",
+                     "treeitem", "menuitemcheckbox",
+                     "menuitemradio"},
+    "aria-pressed": {"button"},
+    "aria-expanded": {"button", "link", "menuitem", "tab",
+                      "treeitem", "row", "application",
+                      "columnheader", "rowheader"},
+    "aria-current": {"link", "button", "tab", "menuitem",
+                     "option", "treeitem", "row", "gridcell"},
+    "aria-label": {
+        "region", "heading", "button", "link", "img",
+        "navigation", "main", "complementary", "banner",
+        "contentinfo", "form", "search", "dialog",
+        "alertdialog", "tab", "menuitem", "option", "switch",
+        "checkbox", "radio", "slider", "textbox", "combobox",
+        "listbox", "tree", "grid", "table", "article",
+        "figure", "group", "toolbar", "menu", "menubar",
+        "tablist", "progressbar", "status", "alert", "log",
+        "marquee", "timer", "separator", "scrollbar",
+        "spinbutton", "treeitem", "row", "gridcell", "cell",
+        "columnheader", "rowheader", "list", "listitem",
+        "application", "document", "feed", "math", "note",
+        "term", "definition", "directory", "presentation",
+        "none", "generic"},
+}
+_ARIA_ROLE_SUPPORT["aria-labelledby"] = \
+    _ARIA_ROLE_SUPPORT["aria-label"]
+_ARIA_ROLE_SUPPORT["aria-describedby"] = \
+    _ARIA_ROLE_SUPPORT["aria-label"]
+
+
+def _dynamic_role_supports(tag: str, lines: list[str],
+                           message: str) -> bool:
+    """True when a dynamic ``role={...}`` expression evidences
+    a role supporting the flagged aria prop (round 4b).
+
+    Round 4 dropped every dynamic role, which also silenced a
+    bare prop passthrough (``role={accessibilityRole}`` on a
+    <button> carrying aria-selected, where a caller passes
+    "button" — a real unsupported-aria bug). Suppress only
+    when the expression itself names a supporting role: a
+    fallback/mapping literal (``?? "region"``, header→heading
+    ternary), a destructured default, or a const assignment.
+    A bare identifier with no evidenced default keeps firing.
+    """
+    role = re.search(r"\brole\s*=\s*\{", tag)
+    if not role:
+        return False
+    expr_start = role.end() - 1
+    expr_end = _balanced_span(tag, expr_start, "{", "}")
+    if expr_end is None:
+        return False
+    expr = tag[expr_start + 1:expr_end - 1]
+    aria = re.search(r"(aria-[\w-]+)", message or "")
+    support = _ARIA_ROLE_SUPPORT.get(aria.group(1)) if aria \
+        else None
+
+    def supports(literal: str) -> bool:
+        return support is None or literal in support
+
+    literals = re.findall(r"""["']([a-z]+)["']""", expr)
+    if any(supports(literal) for literal in literals):
+        # A mapping/fallback naming a supporting role: the
+        # rendered role is not statically the implicit one
+        # Biome judged. (A bare passthrough branch alongside
+        # it is the caller's contract, as in round 4.)
+        return True
+    bare = re.fullmatch(r"\s*([A-Za-z_$][\w$]*)\s*", expr)
+    if bare:
+        text = "\n".join(lines)
+        name = bare.group(1)
+        # Destructured/parameter default or const assignment
+        # naming a supporting role.
+        for default in re.finditer(
+                rf"\b{name}\s*(?::[^=,}}]+)?=\s*[\"']([a-z]+)[\"']",
+                text):
+            if supports(default.group(1)):
+                return True
+    return False
+
+
 def _biome_false_idiom(rule_id: str, message: str, rel_path: str,
                        line: int, root: Path) -> bool:
     """True for proven-false Biome hits on JS idioms Biome misreads.
@@ -3460,6 +3808,34 @@ def _biome_false_idiom(rule_id: str, message: str, rel_path: str,
         lines = _file_lines(root, rel_path)
         if not lines or line < 1:
             return False
+        # Round 4b missing-dependency mechanisms (both proven
+        # from the code, never assumed):
+        missing = re.search(
+            r"dependency on `?([A-Za-z_$][\w$]*)`?",
+            message or "")
+        if missing:
+            dep_name = missing.group(1)
+            # (b) i18n `t` while `i18n.language` is already a
+            # dependency: the effect re-runs exactly when the
+            # language (and therefore t's output) changes.
+            if dep_name == "t":
+                deps = _hook_deps_text(lines, line)
+                text = "\n".join(lines)
+                translation = re.search(
+                    r"\{([^}]*)\}\s*=\s*useTranslation\s*\(",
+                    text)
+                if deps is not None \
+                        and re.search(r"\bi18n\.language\b", deps) \
+                        and translation \
+                        and re.search(r"\bt\b", translation.group(1)) \
+                        and re.search(r"\bi18n\b",
+                                      translation.group(1)):
+                    return True
+            # (a) Unmemoized local function capturing only
+            # stable bindings: adding it would re-run the
+            # effect every render and it cannot go stale.
+            if _missing_dep_stable_local_function(lines, dep_name):
+                return True
         suppression = re.compile(
             r"eslint-disable(?:-next-line|-line)?\b[^*\n]*"
             r"react-hooks/exhaustive-deps")
@@ -3538,12 +3914,16 @@ def _biome_false_idiom(rule_id: str, message: str, rel_path: str,
                 and re.search(r"aria-(?:label|labelledby)\s*=", tag))
         if rule_name == "useAriaPropsSupportedByRole":
             # Biome judged the aria prop against the element's
-            # IMPLICIT role, but a dynamic role={...} (a prop
-            # defaulting to "region", a header->heading mapping)
-            # means the rendered role is not statically the one
-            # Biome assumed (round 4). A static role, or no role
-            # at all, keeps firing.
-            return bool(re.search(r"\brole\s*=\s*\{", tag))
+            # IMPLICIT role, but a dynamic role={...} naming a
+            # supporting role (a prop defaulting to "region", a
+            # header->heading mapping) means the rendered role
+            # is not statically the one Biome assumed (round
+            # 4). Round 4b: a BARE passthrough
+            # (role={accessibilityRole} on a <button> with
+            # aria-selected, caller passing "button") evidences
+            # no supporting role and keeps firing, as do a
+            # static role and no role at all.
+            return _dynamic_role_supports(tag, lines, message)
         # noReactNativeRawText: text inside a custom wrapper
         # component whose name ends in Text (ThemedText renders
         # RN Text) is not raw text outside a Text tag — Biome
