@@ -66,7 +66,7 @@ IMPORT_ALIASES = {
     "opencv-python": ["cv2"],
 }
 
-STALE_YEARS = 2  # no release in >2 years counts as stale (Medium)
+STALE_YEARS = 2  # no release in >2 years counts as stale (Low signal)
 
 
 def _norm(name: str) -> str:
@@ -74,15 +74,531 @@ def _norm(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-class Dependency:
-    """One pinned dependency found in a manifest file."""
+# ---------------------------------------------------------------------------
+# Version-spec semantics (2026-12-12 Medium/Low audit, stream B)
+# ---------------------------------------------------------------------------
+# A declared constraint is NOT a pin. ``jinja2>=3.1.2`` does not pin
+# 3.1.2 (and the first digit in the string is the "2" in the package
+# name), ``debug: ^4.4.0`` does not pin 4.4.0, and ``httpcore==1.*``
+# is satisfied by 1.0.9. F1 therefore keeps the raw declared spec on
+# every Dependency and answers three questions about it per ecosystem
+# (PEP 440 for Python, semver ranges for npm, and the equivalent
+# caret/tilde/pessimistic rules for Cargo/RubyGems/Composer, interval
+# notation for Maven, exact module versions for Go):
+#
+#   * is it an exact pin (==X.Y.Z, a bare full version where the
+#     ecosystem means exact, or a lockfile-resolved version)?
+#   * does the declared range already allow the latest release?
+#     (then there is nothing to upgrade in the manifest — no finding)
+#   * what is its floor version? (for messages/cache keys only —
+#     never reported as "pinned at")
+#
+# Unknown shapes (dist-tags, branch names, unparseable specs) answer
+# None ("cannot tell") and produce no outdated claim; non-registry
+# specs (file:/git+/workspace:/npm: aliases, direct URLs, path deps)
+# are not the registry package at all and produce no F1 finding.
 
-    def __init__(self, name: str, version: str | None, manifest: str, line: int = 0,
-                 rel: str | None = None, scope: str = "runtime"):
+
+def _ecosystem_for_manifest(manifest: str) -> str | None:
+    name = (manifest or "").lower()
+    if name == "package.json":
+        return "npm"
+    if name == "pyproject.toml" or (
+            name.startswith("requirements") and name.endswith(".txt")) or \
+            name.endswith("-requirements.txt"):
+        return "python"
+    if name == "cargo.toml":
+        return "cargo"
+    if name == "gemfile":
+        return "ruby"
+    if name == "composer.json":
+        return "composer"
+    if name == "pom.xml":
+        return "maven"
+    if name == "go.mod":
+        return "go"
+    return None
+
+
+_NON_REGISTRY_PREFIXES = (
+    "file:", "link:", "workspace:", "portal:", "git+", "git:", "github:",
+    "gitlab:", "bitbucket:", "http://", "https://", "npm:", "catalog:",
+    "jsr:", "path:", "url:", "ssh:", "hg+", "svn+", "bzr+",
+)
+
+
+def _is_non_registry_spec(spec: str | None) -> bool:
+    if not spec:
+        return False
+    lowered = spec.strip().lower()
+    return lowered.startswith(_NON_REGISTRY_PREFIXES) or "://" in lowered
+
+
+def _version_parts(version: str | None) -> tuple[int, ...]:
+    """Numeric release components of a version ("v1.2.3-rc1" -> (1,2,3))."""
+    if not version:
+        return ()
+    text = str(version).strip().lower().lstrip("v")
+    text = text.split("+", 1)[0]
+    if "!" in text:  # PEP 440 epoch: 1!2.0 -> release is 2.0
+        text = text.split("!", 1)[1]
+    m = re.match(r"(\d+(?:\.\d+)*)", text)
+    if not m:
+        return ()
+    return tuple(int(p) for p in m.group(1).split("."))
+
+
+def _version_stage(version: str | None) -> tuple[int, int]:
+    """(stage_rank, stage_number): dev < alpha < beta < rc < final < post."""
+    if not version:
+        return (4, 0)
+    text = str(version).strip().lower().split("+", 1)[0]
+    text = re.sub(r"^v?\d+(?:\.\d+)*", "", text)
+    text = text.strip(".-_ ")
+    if not text:
+        return (4, 0)
+    number_match = re.search(r"(\d+)", text)
+    number = int(number_match.group(1)) if number_match else 0
+    # Earliest stage wins for combined suffixes (1.0a1.dev1 < 1.0a1).
+    ranks = []
+    if "dev" in text:
+        ranks.append(0)
+    if re.search(r"(?<![a-z])a(?:lpha)?(?![a-z])|alpha", text):
+        ranks.append(1)
+    if re.search(r"(?<![a-z])b(?:eta)?(?![a-z])|beta", text):
+        ranks.append(2)
+    if re.search(r"rc|pre(?:view)?|(?<![a-z])c(?![a-z])", text):
+        ranks.append(3)
+    if ranks:
+        return (min(ranks), number)
+    if re.search(r"post|rev|(?<![a-z])r(?![a-z])", text):
+        return (5, number)
+    return (4, 0)
+
+
+def _epoch(version: str | None) -> int:
+    if version and "!" in str(version):
+        head = str(version).split("!", 1)[0].strip()
+        if head.isdigit():
+            return int(head)
+    return 0
+
+
+def _cmp_versions(a: str | None, b: str | None) -> int:
+    """-1/0/1 version comparison with zero-padding (1.0 == 1.0.0)."""
+    if _epoch(a) != _epoch(b):
+        return -1 if _epoch(a) < _epoch(b) else 1
+    pa, pb = _version_parts(a), _version_parts(b)
+    width = max(len(pa), len(pb))
+    pa += (0,) * (width - len(pa))
+    pb += (0,) * (width - len(pb))
+    if pa != pb:
+        return -1 if pa < pb else 1
+    sa, sb = _version_stage(a), _version_stage(b)
+    if sa != sb:
+        return -1 if sa < sb else 1
+    return 0
+
+
+def _versions_equal(a: str | None, b: str | None) -> bool:
+    return bool(a and b) and _cmp_versions(a, b) == 0
+
+
+def _major_of(version: str | None) -> int | None:
+    parts = _version_parts(version)
+    return parts[0] if parts else None
+
+
+# One comparator token: operator + version (wildcards allowed).
+_COMPARATOR_RE = re.compile(
+    r"^\s*(===|==|!=|>=|<=|~=|~>|>|<|=|\^|~)?\s*"
+    r"(v?\d[0-9A-Za-z.\-+!]*?(?:\.\*)?|\*|x|X)\s*$")
+
+
+def _split_comparators(spec: str, ecosystem: str | None) -> list[str]:
+    """Comparator tokens of one AND-set (no ``||`` alternatives)."""
+    text = spec.strip().strip("()")
+    if ecosystem == "python":
+        return [t.strip() for t in text.split(",") if t.strip()]
+    if ecosystem == "ruby":
+        return [t.strip() for t in text.split(",") if t.strip()]
+    # npm/composer/cargo: comma and/or whitespace separated. Keep
+    # ">= 1.2" together by removing space after an operator first.
+    text = re.sub(r"(>=|<=|>|<|=|\^|~)\s+", r"\1", text)
+    return [t for t in re.split(r"[\s,]+", text) if t]
+
+
+def _caret_upper(parts: tuple[int, ...], precision: int) -> tuple[int, ...]:
+    """Exclusive upper bound of a caret range (^1.2.3 -> 2.0.0,
+    ^0.2.3 -> 0.3.0, ^0.0.3 -> 0.0.4, ^0.0 -> 0.1.0, ^0 -> 1.0.0)."""
+    padded = list(parts) + [0] * (3 - len(parts))
+    for i in range(min(precision, 3)):
+        if padded[i] != 0:
+            padded[i] += 1
+            return tuple(padded[:i + 1] + [0] * (2 - i))
+    # All-zero within the written precision: bump the last written part.
+    idx = max(0, min(precision, 3) - 1)
+    padded[idx] += 1
+    return tuple(padded[:idx + 1] + [0] * (2 - idx))
+
+
+def _tilde_upper(parts: tuple[int, ...], precision: int,
+                 ecosystem: str | None) -> tuple[int, ...]:
+    """Exclusive upper bound of a tilde/pessimistic/compatible range.
+
+    npm/cargo ``~1.2.3``/``~1.2`` -> <1.3.0, ``~1`` -> <2.0.0.
+    Composer ``~1.2`` -> <2.0.0 but ``~1.2.3`` -> <1.3.0.
+    Ruby ``~>2.0`` -> <3.0.0, ``~>2.0.0`` -> <2.1.0.
+    Python ``~=1.4`` -> <2.0, ``~=1.4.5`` -> <1.5 (drop last part,
+    bump the new last part — same rule as Ruby).
+    """
+    padded = list(parts) + [0] * (3 - len(parts))
+    if ecosystem in ("ruby", "python"):
+        idx = max(0, precision - 2)
+    elif ecosystem == "composer":
+        idx = 0 if precision <= 2 else 1
+    else:  # npm / cargo
+        idx = 0 if precision <= 1 else 1
+    padded[idx] += 1
+    return tuple(padded[:idx + 1] + [0] * (2 - idx))
+
+
+def _prefix_matches(prefix: tuple[int, ...], version: str) -> bool:
+    parts = _version_parts(version)
+    padded = parts + (0,) * (len(prefix) - len(parts))
+    return padded[:len(prefix)] == prefix
+
+
+def _comparator_allows(token: str, ecosystem: str | None,
+                       version: str) -> bool | None:
+    """True/False if one comparator allows *version*, None if unknown."""
+    m = _COMPARATOR_RE.match(token)
+    if not m:
+        return None
+    operator, raw = m.groups()
+    if raw in ("*", "x", "X"):
+        return True
+    wildcard = raw.endswith(".*") or bool(re.search(r"(?:^|\.)[xX*]$", raw))
+    base = re.sub(r"(?:\.(?:\*|[xX]))+$", "", raw).lstrip("v")
+    if base in ("", "*"):
+        return True
+    parts = _version_parts(base)
+    if not parts:
+        return None
+    precision = len(parts)
+    cmp_base = _cmp_versions(version, base)
+
+    if wildcard:
+        matched = _prefix_matches(parts, version)
+        if operator in (None, "=", "=="):
+            return matched
+        if operator == "!=":
+            return not matched
+        return None
+
+    if operator == "^":
+        upper = ".".join(str(p) for p in _caret_upper(parts, precision))
+        return cmp_base >= 0 and _cmp_versions(version, upper) < 0
+    if operator in ("~", "~>", "~="):
+        upper = ".".join(
+            str(p) for p in _tilde_upper(parts, precision, ecosystem))
+        return cmp_base >= 0 and _cmp_versions(version, upper) < 0
+    if operator in ("==", "==="):
+        return cmp_base == 0
+    if operator == "!=":
+        return cmp_base != 0
+    if operator == "=":
+        # Partial equality is a prefix range in npm/cargo/composer
+        # (=1.2 allows 1.2.9); a full version is exact everywhere.
+        if ecosystem in ("npm", "cargo", "composer") and precision < 3:
+            return _prefix_matches(parts, version)
+        return cmp_base == 0
+    if operator in (">=", ">", "<=", "<"):
+        if ecosystem == "npm" and precision < 3:
+            # npm partial comparators: >1.2 means >=1.3.0 and
+            # <=1.2 means <1.3.0 (the partial version is a range).
+            bumped = list(parts)
+            bumped[-1] += 1
+            bumped_text = ".".join(str(p) for p in bumped)
+            if operator == ">":
+                return _cmp_versions(version, bumped_text) >= 0
+            if operator == "<=":
+                return _cmp_versions(version, bumped_text) < 0
+        return {">=": cmp_base >= 0, ">": cmp_base > 0,
+                "<=": cmp_base <= 0, "<": cmp_base < 0}[operator]
+    # Bare version: meaning depends on the ecosystem.
+    if ecosystem == "cargo":
+        # Cargo's default is a caret requirement, even written in full.
+        upper = ".".join(str(p) for p in _caret_upper(parts, precision))
+        return cmp_base >= 0 and _cmp_versions(version, upper) < 0
+    if ecosystem in ("npm", "composer") and precision < 3:
+        return _prefix_matches(parts, version)
+    # Ruby / Maven / Go / full npm+composer: exact.
+    return cmp_base == 0
+
+
+def _maven_range_allows(spec: str, version: str) -> bool | None:
+    """Maven interval notation: [1.0,2.0), (,1.0], [1.2], ..."""
+    m = re.fullmatch(r"\s*([\[\(])\s*([^,\]\)]*)\s*"
+                     r"(?:,\s*([^,\]\)]*)\s*)?([\]\)])\s*", spec)
+    if not m:
+        return None
+    open_bracket, low, high, close_bracket = m.groups()
+    if high is None:  # [1.2] is an exact version
+        return _versions_equal(version, low) if low else None
+    if low:
+        c = _cmp_versions(version, low)
+        if c < 0 or (c == 0 and open_bracket == "("):
+            return False
+    if high:
+        c = _cmp_versions(version, high)
+        if c > 0 or (c == 0 and close_bracket == ")"):
+            return False
+    return True
+
+
+def _spec_allows(spec: str | None, ecosystem: str | None,
+                 version: str | None) -> bool | None:
+    """Does the declared spec allow *version*? None = cannot tell.
+
+    An empty/unpinned spec allows anything. A dist-tag, branch name
+    or other unparseable spec returns None — F1 makes no outdated
+    claim it cannot verify from the manifest text.
+    """
+    if not version:
+        return None
+    if spec is None or not str(spec).strip() or str(spec).strip() in (
+            "*", "x", "X", "latest"):
+        # "latest" as an npm dist-tag resolves to the latest release
+        # by definition; an unpinned dependency likewise can resolve
+        # to it. Neither is behind.
+        return True
+    text = str(spec).strip()
+    if _is_non_registry_spec(text):
+        return None
+    if ecosystem == "maven" and text[:1] in "[(":
+        return _maven_range_allows(text, version)
+    if ecosystem in ("npm", "composer"):
+        # Hyphen range: "1.2.3 - 2.3.4" (partial upper = prefix range).
+        hyphen = re.fullmatch(
+            r"(v?\d[0-9A-Za-z.\-+]*)\s+-\s+(v?\d[0-9A-Za-z.\-+]*)", text)
+        if hyphen:
+            low, high = hyphen.groups()
+            if _cmp_versions(version, low.lstrip("v")) < 0:
+                return False
+            high_parts = _version_parts(high)
+            if len(high_parts) < 3:
+                return _prefix_matches(high_parts, version) or \
+                    _cmp_versions(version, high.lstrip("v")) < 0
+            return _cmp_versions(version, high.lstrip("v")) <= 0
+    alternatives = text.split("||") if ecosystem in ("npm", "composer") \
+        else [text]
+    results: list[bool | None] = []
+    for alternative in alternatives:
+        tokens = _split_comparators(alternative, ecosystem)
+        if not tokens:
+            results.append(None)
+            continue
+        token_results = [_comparator_allows(t, ecosystem, version)
+                         for t in tokens]
+        if any(r is False for r in token_results):
+            results.append(False)
+        elif any(r is None for r in token_results):
+            results.append(None)
+        else:
+            results.append(True)
+    if any(r is True for r in results):
+        return True
+    if any(r is None for r in results):
+        return None
+    return False
+
+
+def _spec_is_exact(spec: str | None, ecosystem: str | None) -> bool:
+    """True only when the spec names one exact version.
+
+    ``==1.2.3`` / ``=1.2.3`` / a bare full version in npm, Composer,
+    Ruby, Maven or Go. Ranges, wildcards, partial versions, caret
+    (Cargo's bare default included) and unpinned specs are not pins.
+    """
+    if not spec or not str(spec).strip():
+        return False
+    text = str(spec).strip()
+    if ecosystem == "maven" and text[:1] in "[(":
+        m = re.fullmatch(r"\[\s*([^,\]\)]+)\s*\]", text)
+        return bool(m and _version_parts(m.group(1)))
+    tokens = _split_comparators(text.split("||")[0], ecosystem)
+    if len(tokens) != 1 or "||" in text:
+        return False
+    m = _COMPARATOR_RE.match(tokens[0])
+    if not m:
+        return False
+    operator, raw = m.groups()
+    if raw in ("*", "x", "X") or "*" in raw or re.search(r"(?:^|\.)[xX]$", raw):
+        return False
+    parts = _version_parts(raw)
+    if not parts:
+        return False
+    if operator in ("==", "==="):
+        return True
+    if operator == "=":
+        return ecosystem not in ("npm", "cargo", "composer") \
+            or len(parts) >= 3
+    if operator is None:
+        if ecosystem == "cargo":
+            return False  # bare Cargo version = caret range
+        if ecosystem in ("npm", "composer"):
+            return len(parts) >= 3
+        return True  # ruby / maven / go bare version is exact
+    return False
+
+
+def _spec_floor_version(spec) -> str | None:
+    """Floor/base version named by a spec, or None.
+
+    The first lower-bound/exact/caret/tilde version in the spec —
+    never a digit from the package name (callers pass the spec part
+    only) and never an upper bound (``<2`` has no floor). Used as
+    ``Dependency.version`` for cache keys and messages; it is not a
+    pin claim.
+    """
+    if isinstance(spec, dict):
+        return _spec_floor_version(spec.get("version"))
+    if not isinstance(spec, str) or not spec.strip():
+        return None
+    text = spec.strip()
+    if _is_non_registry_spec(text):
+        return None
+    # Defensive: a full PEP 508 string ("h2>=3,<5") must not yield
+    # the digit inside the package name.
+    named = re.match(r"^[A-Za-z0-9_.\-]+(?:\[[^\]]*\])?\s*(?=[<>=!~^])", text)
+    if named:
+        text = text[named.end():]
+    if text[:1] in "[(":  # Maven interval: floor is the low bound
+        m = re.match(r"[\[\(]\s*(v?\d[0-9A-Za-z.\-+]*)", text)
+        return m.group(1).lstrip("v") if m else None
+    hyphen = re.match(r"(v?\d[0-9A-Za-z.\-+]*)\s+-\s+", text)
+    if hyphen:
+        return hyphen.group(1).lstrip("v")
+    for token in _split_comparators(text.split("||")[0], None):
+        m = _COMPARATOR_RE.match(token)
+        if not m:
+            continue
+        operator, raw = m.groups()
+        if operator in ("<", "<=", "!="):
+            continue
+        base = re.sub(r"(?:\.(?:\*|[xX]))+$", "", raw).lstrip("v")
+        if _version_parts(base):
+            return base
+    return None
+
+
+def _version_from_spec(spec) -> str | None:
+    """Floor version of a spec string/table (see _spec_floor_version)."""
+    return _spec_floor_version(spec)
+
+
+# Scope keywords for requirements.txt section comments and
+# dependency-group names. Duplicated from normalizer.py on purpose:
+# F1 must read manifest structure the same way the Trivy/OSV scope
+# logic does (same pin, same cap, same label), but that logic is
+# private to normalizer.py and stream A owns that file in this fix
+# round — importing its privates would couple the two streams.
+# Keep the keyword sets in sync with normalizer._SECTION_KEYWORDS /
+# _filename_scope / _group_scope.
+_SECTION_KEYWORDS = (
+    ("test", ("test", "testing")),
+    ("docs", ("doc", "documentation")),
+    ("dev", ("dev", "development", "lint", "typing", "ci", "build",
+             "pre-commit", "precommit")),
+    ("runtime", ("runtime", "production", "main", "core", "dependencies",
+                 "requirements")),
+)
+
+
+def _is_section_header(comment: str) -> bool:
+    """True for a short title-like comment ("# Packaging",
+    "# Release tools:"), as opposed to an explanatory sentence.
+    A header is at most four words with no sentence punctuation;
+    a colon inside the text ("# Note: pinned for now") or a URL
+    makes it a note, not a header. Keep in sync with
+    normalizer._is_section_header."""
+    text = comment.strip().strip("#-=* ").rstrip(":").strip()
+    if not text or ":" in text or "/" in text:
+        return False
+    if any(mark in text for mark in ".,;()[]"):
+        return False
+    return 1 <= len(re.findall(r"[A-Za-z0-9]+", text)) <= 4
+
+
+def _section_scope(comment: str, current: str,
+                   default: str = "runtime") -> str:
+    """Scope after a requirements comment line.
+
+    A recognised keyword sets that scope (in a header or in an
+    explanatory comment — "# Used in our test cases"). An
+    UNRECOGNISED section header ("# Packaging" after
+    "# Documentation") resets to the file's default scope instead
+    of inheriting the previous section: inheriting labelled a
+    packaging tool docs-only (round-2 re-verification). A longer
+    explanatory comment with no keyword changes nothing, so a
+    note under a header does not lose the section's scope.
+    Keep in sync with normalizer._section_scope."""
+    lowered = comment.lower()
+    for scope, keywords in _SECTION_KEYWORDS:
+        if any(re.search(rf"\b{re.escape(word)}s?\b", lowered)
+               for word in keywords):
+            return scope
+    if _is_section_header(comment):
+        return default
+    return current
+
+
+def _filename_scope(filename: str) -> str:
+    lowered = filename.lower()
+    if "test" in lowered:
+        return "test"
+    if "doc" in lowered:
+        return "docs"
+    if "dev" in lowered:
+        return "dev"
+    return "runtime"
+
+
+def _group_scope(group: str) -> str:
+    """Scope of a dependency-group / extra name (docs/tests/dev/...)."""
+    lowered = (group or "").lower()
+    if "doc" in lowered:
+        return "docs"
+    if "test" in lowered:
+        return "test"
+    return "dev"
+
+
+class Dependency:
+    """One dependency declared in a manifest file.
+
+    ``version`` is the floor/base version named by the declared spec
+    (kept for cache keys and back-compat); ``spec`` is the raw
+    declared constraint (``">=3.1.2"``, ``"^4.4.0"``, ``"==1.*"``)
+    and ``exact`` says whether that spec is a true exact pin. Only
+    an exact pin — or ``resolved_version`` from a sibling lockfile —
+    may be reported as "pinned/locked at X"; a range is reported by
+    its constraint text, and only when it actually excludes the
+    latest release.
+    """
+
+    def __init__(self, name: str, version: str | None, manifest: str,
+                 line: int = 0, rel: str | None = None,
+                 scope: str = "runtime", spec: str | None = None,
+                 exact: bool | None = None,
+                 resolved_version: str | None = None,
+                 non_registry: bool = False,
+                 scope_label: str | None = None):
         self.name = name
         self.version = version
         # Bare manifest filename ("requirements.txt"): the ecosystem
-        # discriminator in _check_one keys off this.
+        # discriminator keys off this.
         self.manifest = manifest
         self.line = line
         # Path of the manifest relative to the project root
@@ -91,12 +607,51 @@ class Dependency:
         # finding points at. Defaults to the bare filename.
         self.rel = rel or manifest
         # Dependency scope: "runtime" (shipped), "dev" (devDependencies /
-        # require-dev / dev-dependencies tables), or the path context of
-        # the manifest itself ("test"/"docs"/"example"/"fixture", set in
-        # parse_manifests). F1 severity is capped by scope — a deprecated
-        # dev-only package is not a High future-error for the product
-        # (2026-12-12 audit; same design as normalizer dependency scope).
+        # require-dev / dev-dependencies tables / dev sections), or
+        # "test"/"docs"/"example"/"fixture" (manifest section, group,
+        # filename, or the manifest's own path context — set in
+        # parse_manifests). F1 severity is capped by scope — a
+        # deprecated dev-only package is not a High future-error for
+        # the product, and outdatedness in any non-runtime scope is
+        # Low (2026-12-12 audits; same scope model as the normalizer).
         self.scope = scope
+        # Human label for the scope cap ("test-only dependency",
+        # "example manifest"); derived from scope when not given.
+        self.scope_label = scope_label
+        self.ecosystem = _ecosystem_for_manifest(manifest)
+        if spec is None and version:
+            # Callers that only know a version (go.mod, pom.xml, older
+            # direct construction) declare that version itself.
+            spec = version
+        self.spec = spec.strip() if isinstance(spec, str) and spec.strip() \
+            else None
+        self.non_registry = non_registry or _is_non_registry_spec(self.spec)
+        self.exact = _spec_is_exact(self.spec, self.ecosystem) \
+            if exact is None else exact
+        # Version a sibling lockfile resolves this declaration to.
+        self.resolved_version = resolved_version
+
+    @property
+    def effective_version(self) -> str | None:
+        """The one version actually in use, if it is known exactly:
+        the lockfile-resolved version, else an exact pin's version.
+        A range has no effective version from the manifest alone."""
+        if self.resolved_version:
+            return self.resolved_version
+        if self.exact:
+            return self.version
+        return None
+
+    @property
+    def declared_text(self) -> str:
+        """Honest wording for how the dependency is declared."""
+        if self.resolved_version:
+            return f"locked at {self.resolved_version}"
+        if self.exact and self.version:
+            return f"pinned at {self.version}"
+        if self.spec:
+            return f"declared as '{self.spec}'"
+        return "declared without a version constraint"
 
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
         return f"Dependency({self.name!r}, {self.version!r}, {self.manifest!r})"
@@ -105,55 +660,128 @@ class Dependency:
 # ---------------------------------------------------------------------------
 # Manifest parsing
 # ---------------------------------------------------------------------------
+# Every parser records the raw declared spec (never just its first
+# number) and the dependency's scope (manifest section / group /
+# filename), so _findings_for_dep can tell an exact pin from a range
+# and cap severity by scope. Line numbers are located in the file
+# text where the format allows it (JSON/TOML parsers lose them).
 
 _REQ_RE = re.compile(
-    r"^\s*([A-Za-z0-9_.\-]+)(\[[^\]]*\])?\s*(?:==|~=|>=|<=|>|<|!=)?\s*"
-    r"([0-9][A-Za-z0-9_.\-+*]*)?"
+    r"^\s*([A-Za-z0-9_.\-]+)(\[[^\]]*\])?\s*(.*)$"
 )
 
 
-def parse_requirements(path: Path) -> list[Dependency]:
-    """Parse a requirements.txt (name==version lines, best effort)."""
-    deps: list[Dependency] = []
+def _read_lines(path: Path) -> list[str]:
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        return path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError as exc:
         logger.warning("cannot read %s: %s", path, exc)
-        return deps
-    for lineno, raw in enumerate(text.splitlines(), start=1):
+        return []
+
+
+def _line_finder(lines: list[str]):
+    """Callable locating a needle's line (1-based), preferring lines
+    not already claimed by an earlier dependency (so the same spec
+    declared in runtime and dev sections points at both places)."""
+    claimed: set[int] = set()
+
+    def find(needle: str) -> int:
+        if not needle:
+            return 0
+        first = 0
+        for lineno, line in enumerate(lines, start=1):
+            if needle in line:
+                if not first:
+                    first = lineno
+                if lineno not in claimed:
+                    claimed.add(lineno)
+                    return lineno
+        return first
+
+    return find
+
+
+def parse_requirements(path: Path) -> list[Dependency]:
+    """Parse a requirements.txt, keeping each declared spec and the
+    scope of the section it sits under.
+
+    Section comments (``# Documentation``, ``# Tests & Linting``)
+    and the filename (``requirements-dev.txt``) set scope exactly
+    as the normalizer's Trivy/OSV scope logic reads them, so the
+    same pin gets the same cap and label from every tool.
+    """
+    deps: list[Dependency] = []
+    default_scope = _filename_scope(path.name)
+    scope = default_scope
+    pending: str | None = None
+    pending_lineno = 0
+    for lineno, raw in enumerate(_read_lines(path), start=1):
         line = raw.strip()
-        if not line or line.startswith(("#", "-", "git+", "http://", "https://")):
+        if pending is not None:
+            line = pending + line
+            lineno = pending_lineno
+            pending = None
+        if line.endswith("\\"):
+            pending = line[:-1].strip() + " "
+            pending_lineno = lineno
             continue
+        if not line:
+            continue
+        if line.startswith("#"):
+            scope = _section_scope(line.lstrip("#"), scope,
+                                   default_scope)
+            continue
+        if line.startswith(("-", "git+", "http://", "https://")):
+            continue  # options (-r/-e/--hash), VCS/URL installs
+        # Inline comment and environment marker are not part of the spec.
+        line = line.split(" #", 1)[0].split(";", 1)[0].strip()
         m = _REQ_RE.match(line)
         if not m:
             continue
-        name, _extras, version = m.groups()
-        deps.append(Dependency(name, version, path.name, lineno))
+        name, _extras, rest = m.groups()
+        rest = rest.strip()
+        non_registry = False
+        if rest.startswith("@"):
+            # Direct reference (name @ https://...): not a registry pin.
+            spec = rest[1:].strip() or None
+            non_registry = True
+        else:
+            spec = rest.strip("()").strip() or None
+        deps.append(Dependency(
+            name, _spec_floor_version(spec), path.name, lineno,
+            scope=scope, spec=spec, non_registry=non_registry,
+            scope_label=f"{scope}-only dependency" if scope != "runtime"
+            else None))
     return deps
 
 
 def parse_package_json(path: Path) -> list[Dependency]:
-    """Parse package.json dependencies + devDependencies."""
+    """Parse package.json dependencies + devDependencies, keeping
+    the declared semver range (``^4.4.0`` is not a pin)."""
     deps: list[Dependency] = []
+    lines = _read_lines(path)
     try:
-        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, json.JSONDecodeError) as exc:
+        data = json.loads("\n".join(lines))
+    except json.JSONDecodeError as exc:
         logger.warning("cannot parse %s: %s", path, exc)
         return deps
+    find_line = _line_finder(lines)
     for section in ("dependencies", "devDependencies"):
         scope = "dev" if section == "devDependencies" else "runtime"
         for name, spec in (data.get(section) or {}).items():
-            version = None
-            if isinstance(spec, str):
-                m = re.search(r"(\d+(?:\.\d+){0,2})", spec)
-                version = m.group(1) if m else None
-            deps.append(Dependency(name, version, path.name, 0, scope=scope))
+            spec_text = spec if isinstance(spec, str) else None
+            deps.append(Dependency(
+                name, _spec_floor_version(spec_text), path.name,
+                find_line(f'"{name}"'), scope=scope, spec=spec_text,
+                scope_label="dev-only dependency" if scope == "dev"
+                else None))
     return deps
 
 
 def parse_pom(path: Path) -> list[Dependency]:
-    """Parse pom.xml dependencies (artifactId/version, best effort)."""
+    """Parse pom.xml dependencies (artifactId/version/scope)."""
     deps: list[Dependency] = []
+    lines = _read_lines(path)
     try:
         tree = ET.parse(path)
     except (OSError, ET.ParseError) as exc:
@@ -176,8 +804,9 @@ def parse_pom(path: Path) -> list[Dependency]:
         m = re.fullmatch(r"\$\{([^}]+)\}", value.strip())
         if m:
             return properties.get(m.group(1), value)
-        return value
+        return value.strip()
 
+    find_line = _line_finder(lines)
     for dep in root.iter(f"{ns}dependency"):
         artifact = dep.find(f"{ns}artifactId")
         version_el = dep.find(f"{ns}version")
@@ -187,26 +816,31 @@ def parse_pom(path: Path) -> list[Dependency]:
         name = artifact.text.strip()
         if group is not None and group.text:
             name = f"{group.text.strip()}:{name}"
-        deps.append(
-            Dependency(name, _resolve(version_el.text if version_el is not None else None),
-                       path.name, 0)
-        )
+        spec = _resolve(version_el.text if version_el is not None else None)
+        if spec and "${" in spec:
+            spec = None  # unresolved property: version unknown
+        scope_el = dep.find(f"{ns}scope")
+        scope_text = (scope_el.text or "").strip() \
+            if scope_el is not None else ""
+        scope = "test" if scope_text == "test" else \
+            "dev" if scope_text in ("provided", "system") else "runtime"
+        deps.append(Dependency(
+            name, _spec_floor_version(spec), path.name,
+            find_line(artifact.text.strip()), scope=scope, spec=spec,
+            scope_label=f"{scope}-only dependency" if scope != "runtime"
+            else None))
     return deps
 
 
-_GO_REQUIRE_RE = re.compile(r"^\s*([^\s]+)\s+v?([0-9][^\s]*)")
+_GO_REQUIRE_RE = re.compile(r"^\s*([^\s]+)\s+(v[^\s]+)")
 
 
 def parse_go_mod(path: Path) -> list[Dependency]:
-    """Parse go.mod require lines (single-line and block form)."""
+    """Parse go.mod require lines (single-line and block form).
+    A go.mod version is the module version MVS selected: exact."""
     deps: list[Dependency] = []
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        logger.warning("cannot read %s: %s", path, exc)
-        return deps
     in_block = False
-    for lineno, raw in enumerate(text.splitlines(), start=1):
+    for lineno, raw in enumerate(_read_lines(path), start=1):
         line = raw.strip()
         if line.startswith("require ("):
             in_block = True
@@ -218,19 +852,10 @@ def parse_go_mod(path: Path) -> list[Dependency]:
             body = line[len("require "):] if line.startswith("require ") else line
             m = _GO_REQUIRE_RE.match(body)
             if m:
-                deps.append(Dependency(m.group(1), m.group(2), path.name, lineno))
+                deps.append(Dependency(
+                    m.group(1), m.group(2).lstrip("v"), path.name, lineno,
+                    spec=m.group(2)))
     return deps
-
-
-def _version_from_spec(spec) -> str | None:
-    """First version number in a spec string (``^2.0``, ``~> 1.2``,
-    ``>=2.0,<3``) or in a table with a ``version`` key."""
-    if isinstance(spec, dict):
-        return _version_from_spec(spec.get("version"))
-    if not isinstance(spec, str):
-        return None
-    m = re.search(r"(\d+(?:\.\d+){0,2})", spec)
-    return m.group(1) if m else None
 
 
 def _load_toml(path: Path) -> dict:
@@ -244,37 +869,61 @@ def _load_toml(path: Path) -> dict:
         return {}
 
 
-def parse_pyproject(path: Path) -> list[Dependency]:
-    """Parse pyproject.toml ``[project] dependencies`` and
-    ``[project.optional-dependencies]`` (PEP 508 strings).
+def _pep508_parts(req: str) -> tuple[str, str | None, bool]:
+    """(name, spec, non_registry) from a PEP 508 requirement string.
 
-    Modern Python projects (jinja, and most new ones) declare
-    dependencies ONLY here — there is no requirements.txt — so
-    without this parser F1 saw no dependencies at all for them.
-    Versions come from the first ``==``/``>=``/``~=``/``>`` pin in
-    each requirement string.
+    The spec is what follows the name/extras — digits inside the
+    package name (``h2>=3``) are never part of it. Environment
+    markers (``; python_version < "3.9"``) are stripped first so a
+    marker version is never read as the declared constraint.
+    """
+    req = req.split(";", 1)[0].strip()
+    m = re.match(r"^([A-Za-z0-9_.\-]+)(\[[^\]]*\])?\s*(.*)$", req)
+    if not m:
+        return "", None, False
+    name, _extras, rest = m.groups()
+    rest = rest.strip()
+    if rest.startswith("@"):
+        return name, rest[1:].strip() or None, True
+    return name, rest.strip("()").strip() or None, False
+
+
+def parse_pyproject(path: Path) -> list[Dependency]:
+    """Parse pyproject.toml ``[project] dependencies`` (runtime) and
+    ``[project.optional-dependencies]`` (an extra named docs/test is
+    docs/test scope, any other extra is an optional runtime extra).
+
+    Modern Python projects declare dependencies ONLY here — there
+    is no requirements.txt — so without this parser F1 saw no
+    dependencies at all for them. The full PEP 508 spec is kept:
+    ``jinja2>=3.1.2`` is a minimum bound, not a pin at 3.1.2 (still
+    less at the "2" in the name).
     """
     deps: list[Dependency] = []
     data = _load_toml(path)
+    find_line = _line_finder(_read_lines(path))
     project = data.get("project") or {}
-    for req in project.get("dependencies") or []:
+
+    def add(req, scope):
         if not isinstance(req, str):
-            continue
-        # Strip an environment marker first: `foo; python_version <
-        # "3.9"` has no pin, and the marker's version must not be
-        # read as the pinned version.
-        req = req.split(";", 1)[0]
-        name = re.split(r"[<>=!~\s\[]", req, maxsplit=1)[0].strip()
+            return
+        name, spec, non_registry = _pep508_parts(req)
         if name:
-            deps.append(Dependency(name, _version_from_spec(req), path.name, 0))
-    for _group, reqs in (project.get("optional-dependencies") or {}).items():
+            deps.append(Dependency(
+                name, _spec_floor_version(spec), path.name,
+                find_line(req.split(";", 1)[0].strip()), scope=scope,
+                spec=spec, non_registry=non_registry,
+                scope_label=f"{scope}-only dependency"
+                if scope != "runtime" else None))
+
+    for req in project.get("dependencies") or []:
+        add(req, "runtime")
+    for group, reqs in (project.get("optional-dependencies") or {}).items():
+        scope = _group_scope(group)
+        if scope == "dev":
+            scope = "runtime"  # a named extra ships with the product
         for req in reqs or []:
-            if not isinstance(req, str):
-                continue
-            req = req.split(";", 1)[0]
-            name = re.split(r"[<>=!~\s\[]", req, maxsplit=1)[0].strip()
-            if name:
-                deps.append(Dependency(name, _version_from_spec(req), path.name, 0))
+            add(req, scope)
     return deps
 
 
@@ -302,7 +951,9 @@ def _toml_dependency_tables(data: dict) -> list[tuple[dict, str]]:
 
 def parse_cargo(path: Path) -> list[Dependency]:
     """Parse Cargo.toml dependency tables (``name = "1.2"`` or
-    ``name = { version = "1.2", ... }``).
+    ``name = { version = "1.2", ... }``). A bare Cargo version is
+    a caret range, not a pin; git/path dependencies are not
+    registry packages and are marked non-registry.
 
     Outdated/stale checks use the crates.io registry client
     (``crates_info``); a listed deprecated crate that is used still
@@ -310,37 +961,80 @@ def parse_cargo(path: Path) -> list[Dependency]:
     """
     deps: list[Dependency] = []
     data = _load_toml(path)
+    find_line = _line_finder(_read_lines(path))
     for table, scope in _toml_dependency_tables(data):
         for name, spec in table.items():
-            deps.append(Dependency(name, _version_from_spec(spec), path.name, 0,
-                                   scope=scope))
+            non_registry = isinstance(spec, dict) and any(
+                key in spec for key in ("git", "path", "registry"))
+            spec_text = spec.get("version") if isinstance(spec, dict) \
+                else spec
+            if not isinstance(spec_text, str):
+                spec_text = None
+            deps.append(Dependency(
+                name, _spec_floor_version(spec_text), path.name,
+                find_line(name), scope=scope, spec=spec_text,
+                non_registry=non_registry,
+                scope_label="dev-only dependency" if scope == "dev"
+                else None))
     return deps
 
 
-_GEM_RE = re.compile(r"""^\s*gem\s+['"]([^'"]+)['"]\s*(?:,\s*['"]([^'"]+)['"])?""")
+_GEM_RE = re.compile(
+    r"""^\s*gem\s+['"]([^'"]+)['"]((?:\s*,\s*['"][^'"]+['"])*)""")
+_GEM_GROUP_RE = re.compile(r"^\s*group\s+(.+?)\s+do\b")
+
+
+def _gem_group_scope(text: str) -> str:
+    lowered = text.lower()
+    if "test" in lowered:
+        return "test"
+    if "doc" in lowered:
+        return "docs"
+    if "development" in lowered or "dev" in lowered:
+        return "dev"
+    return "runtime"
 
 
 def parse_gemfile(path: Path) -> list[Dependency]:
-    """Parse a Gemfile (``gem 'name', '~> 1.2'`` lines).
+    """Parse a Gemfile (``gem 'name', '~> 1.2'`` lines, including
+    multiple constraints and ``group :development, :test`` blocks).
 
     Outdated/stale checks use the RubyGems registry client
     (``rubygems_info``).
     """
     deps: list[Dependency] = []
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        logger.warning("cannot read %s: %s", path, exc)
-        return deps
-    for lineno, raw in enumerate(text.splitlines(), start=1):
+    block_scopes: list[str | None] = []
+    for lineno, raw in enumerate(_read_lines(path), start=1):
         line = raw.strip()
         if not line or line.startswith("#"):
+            continue
+        group_match = _GEM_GROUP_RE.match(line)
+        if group_match:
+            block_scopes.append(_gem_group_scope(group_match.group(1)))
+            continue
+        if re.search(r"\bdo\b\s*(\|[^|]*\|)?\s*$", line):
+            block_scopes.append(None)  # source/platform block: keep scope
+            continue
+        if line == "end":
+            if block_scopes:
+                block_scopes.pop()
             continue
         m = _GEM_RE.match(line)
         if not m:
             continue
-        deps.append(Dependency(m.group(1), _version_from_spec(m.group(2)),
-                               path.name, lineno))
+        constraints = re.findall(r"""['"]([^'"]+)['"]""", m.group(2))
+        spec = ", ".join(constraints) or None
+        scope = next((s for s in reversed(block_scopes) if s), "runtime")
+        inline_group = re.search(r"group:\s*\[?([^\],]+)", line)
+        if inline_group:
+            scope = _gem_group_scope(inline_group.group(1))
+        non_registry = bool(re.search(
+            r"\b(git|github|path|source):", line))
+        deps.append(Dependency(
+            m.group(1), _spec_floor_version(spec), path.name, lineno,
+            scope=scope, spec=spec, non_registry=non_registry,
+            scope_label=f"{scope}-only dependency" if scope != "runtime"
+            else None))
     return deps
 
 
@@ -351,19 +1045,25 @@ def parse_composer(path: Path) -> list[Dependency]:
     the deprecated check.
     """
     deps: list[Dependency] = []
+    lines = _read_lines(path)
     try:
-        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, json.JSONDecodeError) as exc:
+        data = json.loads("\n".join(lines))
+    except json.JSONDecodeError as exc:
         logger.warning("cannot parse %s: %s", path, exc)
         return deps
+    find_line = _line_finder(lines)
     for section in ("require", "require-dev"):
+        scope = "dev" if section == "require-dev" else "runtime"
         for name, spec in (data.get(section) or {}).items():
             # Platform packages, not real dependencies.
             if name in ("php", "hhvm") or name.startswith(("ext-", "lib-")):
                 continue
-            scope = "dev" if section == "require-dev" else "runtime"
-            deps.append(Dependency(name, _version_from_spec(spec), path.name, 0,
-                                   scope=scope))
+            spec_text = spec if isinstance(spec, str) else None
+            deps.append(Dependency(
+                name, _spec_floor_version(spec_text), path.name,
+                find_line(f'"{name}"'), scope=scope, spec=spec_text,
+                scope_label="dev-only dependency" if scope == "dev"
+                else None))
     return deps
 
 
@@ -377,6 +1077,18 @@ _MANIFEST_PARSERS = {
     "Gemfile": parse_gemfile,
     "composer.json": parse_composer,
 }
+
+
+def _parser_for_manifest(name: str):
+    """Manifest parser for a filename, incl. requirements variants
+    (``requirements-dev.txt``, ``test-requirements.txt``)."""
+    if name in _MANIFEST_PARSERS:
+        return _MANIFEST_PARSERS[name]
+    lowered = name.lower()
+    if (lowered.startswith("requirements") and lowered.endswith(".txt")) \
+            or lowered.endswith("-requirements.txt"):
+        return parse_requirements
+    return None
 
 
 def _find_manifests(root: Path, name: str) -> list[Path]:
@@ -400,6 +1112,108 @@ def _find_manifests(root: Path, name: str) -> list[Path]:
     return found
 
 
+# Sibling lockfile per manifest: a range declaration resolved by a
+# lockfile IS an exact version in use ("locked at X"), so outdated
+# checks may use it. requirements.txt has no lockfile of its own —
+# a sibling uv.lock governs pyproject.toml, not a tooling pin file.
+_LOCKFILES = {
+    "package.json": "package-lock.json",
+    "pyproject.toml": None,  # uv.lock or poetry.lock, tried in order
+    "Cargo.toml": "Cargo.lock",
+    "Gemfile": "Gemfile.lock",
+    "composer.json": "composer.lock",
+}
+
+
+def _lockfile_versions(lock_path: Path) -> dict[str, set[str]]:
+    """{normalised package name: {resolved versions}} from a lockfile."""
+    versions: dict[str, set[str]] = {}
+
+    def add(name, version):
+        if name and version:
+            versions.setdefault(_norm(str(name)), set()).add(
+                str(version).lstrip("v"))
+
+    name = lock_path.name.lower()
+    try:
+        if name == "package-lock.json":
+            data = json.loads(lock_path.read_text(
+                encoding="utf-8", errors="replace"))
+            for key, entry in (data.get("packages") or {}).items():
+                if not key or not isinstance(entry, dict):
+                    continue
+                # "node_modules/@scope/pkg" / nested node_modules paths.
+                pkg = key.rsplit("node_modules/", 1)[-1]
+                add(pkg, entry.get("version"))
+            def walk_deps(deps):
+                for pkg, entry in (deps or {}).items():
+                    if isinstance(entry, dict):
+                        add(pkg, entry.get("version"))
+                        walk_deps(entry.get("dependencies"))
+            walk_deps(data.get("dependencies"))
+        elif name in ("uv.lock", "poetry.lock", "cargo.lock"):
+            data = _load_toml(lock_path)
+            for package in data.get("package") or []:
+                if isinstance(package, dict):
+                    add(package.get("name"), package.get("version"))
+        elif name == "composer.lock":
+            data = json.loads(lock_path.read_text(
+                encoding="utf-8", errors="replace"))
+            for section in ("packages", "packages-dev"):
+                for entry in data.get(section) or []:
+                    if isinstance(entry, dict):
+                        add(entry.get("name"), entry.get("version"))
+        elif name == "gemfile.lock":
+            for line in _read_lines(lock_path):
+                m = re.match(r"^ {4}([A-Za-z0-9_.\-]+) \(([^)]+)\)", line)
+                if m:
+                    add(m.group(1), m.group(2).split("-", 1)[0])
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("cannot parse lockfile %s: %s", lock_path, exc)
+    return versions
+
+
+def _apply_lockfile(deps: list[Dependency], manifest_path: Path,
+                    cache: dict) -> None:
+    """Set ``resolved_version`` on range deps a sibling lockfile pins.
+
+    Ambiguous resolutions (several locked versions of one package,
+    none uniquely satisfying the declared spec) are left unresolved
+    rather than guessed.
+    """
+    if manifest_path.name not in _LOCKFILES:
+        return
+    candidates = ["uv.lock", "poetry.lock"] \
+        if manifest_path.name == "pyproject.toml" \
+        else [_LOCKFILES[manifest_path.name]]
+    locked: dict[str, set[str]] = {}
+    for lock_name in candidates:
+        lock_path = manifest_path.parent / lock_name
+        if lock_path.is_file():
+            if lock_path not in cache:
+                cache[lock_path] = _lockfile_versions(lock_path)
+            locked = cache[lock_path]
+            if locked:
+                break
+    if not locked:
+        return
+    for dep in deps:
+        if dep.exact or dep.non_registry:
+            continue
+        options = locked.get(_norm(dep.name)) or set()
+        if len(options) == 1:
+            dep.resolved_version = next(iter(options))
+        elif len(options) > 1:
+            satisfying = [v for v in options
+                          if _spec_allows(dep.spec, dep.ecosystem, v)]
+            if len(satisfying) == 1:
+                dep.resolved_version = satisfying[0]
+
+
+_SCOPE_RANK = {"runtime": 4, "dev": 3, "test": 2, "docs": 2,
+               "example": 1, "fixture": 1}
+
+
 def parse_manifests(root: Path, manifest_paths=None) -> list[Dependency]:
     """Parse every recognised manifest under root (any depth).
 
@@ -409,38 +1223,67 @@ def parse_manifests(root: Path, manifest_paths=None) -> list[Dependency]:
 
     With *manifest_paths* given (the single-pass discovery result —
     relative paths), those are used instead of re-walking the tree
-    once per manifest name.
+    once per manifest name. (Discovery lists exact manifest names,
+    so requirements variants only arrive here when a caller passes
+    them or no path list is given.)
+
+    A dependency declared twice in one manifest with the same spec
+    (runtime + dev section, runtime + docs extra) is one dependency
+    at its most severe scope — the runtime declaration wins, as in
+    the normalizer's scope model — not two findings.
     """
     from .vendored import is_vendored
 
     root = Path(root)
-    deps: list[Dependency] = []
     if manifest_paths is None:
-        by_name: dict[str, list[Path]] = {}
-        for name in _MANIFEST_PARSERS:
-            by_name[name] = _find_manifests(root, name)
+        paths: list[Path] = []
+        seen_paths: set[Path] = set()
+        patterns = list(_MANIFEST_PARSERS) + [
+            "requirements*.txt", "*-requirements.txt"]
+        for pattern in patterns:
+            for path in _find_manifests(root, pattern):
+                if path not in seen_paths:
+                    seen_paths.add(path)
+                    paths.append(path)
     else:
-        by_name = {name: [] for name in _MANIFEST_PARSERS}
-        for rel in manifest_paths:
-            rel_path = Path(rel)
-            if rel_path.name in by_name:
-                by_name[rel_path.name].append(root / rel_path)
-    for name, parser in _MANIFEST_PARSERS.items():
-        for path in by_name[name]:
-            rel = path.relative_to(root).as_posix()
-            if is_vendored(root, rel):
-                continue
-            new_deps = parser(path)
-            # A manifest inside tests/docs/examples declares
-            # non-production dependencies whatever section they are in.
-            from .normalizer import path_context
+        paths = [root / Path(rel) for rel in manifest_paths
+                 if _parser_for_manifest(Path(rel).name) is not None]
+    deps: list[Dependency] = []
+    lock_cache: dict = {}
+    for path in paths:
+        parser = _parser_for_manifest(path.name)
+        if parser is None or not path.is_file():
+            continue
+        rel = path.relative_to(root).as_posix()
+        if is_vendored(root, rel):
+            continue
+        new_deps = parser(path)
+        _apply_lockfile(new_deps, path, lock_cache)
+        # A manifest inside tests/docs/examples declares
+        # non-production dependencies whatever section they are in.
+        from .normalizer import path_context
 
-            context = path_context(rel)
-            for dep in new_deps:
-                dep.rel = rel
-                if context is not None:
-                    dep.scope = context
-            deps.extend(new_deps)
+        context = path_context(rel)
+        for dep in new_deps:
+            dep.rel = rel
+            if context is not None:
+                dep.scope = context
+                dep.scope_label = f"{context} manifest"
+        # Same declaration twice in one manifest: keep the most
+        # severe scope (runtime wins over dev/test/docs).
+        by_key: dict[tuple, Dependency] = {}
+        ordered: list[Dependency] = []
+        for dep in new_deps:
+            key = (_norm(dep.name), dep.spec, dep.resolved_version)
+            existing = by_key.get(key)
+            if existing is None:
+                by_key[key] = dep
+                ordered.append(dep)
+            elif _SCOPE_RANK.get(dep.scope, 0) > \
+                    _SCOPE_RANK.get(existing.scope, 0):
+                ordered[ordered.index(existing)] = dep
+                by_key[key] = dep
+        deps.extend(ordered)
     return deps
 
 
@@ -918,8 +1761,8 @@ def _version_tuple(version: str | None) -> tuple[int, ...]:
 
 
 def _major_behind(pinned: str | None, latest: str | None) -> bool:
-    p, latest_v = _version_tuple(pinned), _version_tuple(latest)
-    return bool(p and latest_v and latest_v[0] > p[0])
+    p, latest_v = _major_of(pinned), _major_of(latest)
+    return bool(p is not None and latest_v is not None and latest_v > p)
 
 
 def eol_info(product: str, release: str) -> dict | None:
@@ -998,11 +1841,15 @@ def _registry_lookup_for(dep: Dependency):
 
     pom.xml / go.mod have no registry client yet, so outdated/stale
     checks for Java/Go dependencies fail open — only the
-    deprecated-list check can fire for them.
+    deprecated-list check can fire for them. Non-registry specs
+    (file:/git+/workspace:/npm: alias, direct URL, path dep) are not
+    the registry package at all: no lookup, no F1 finding.
     """
+    if getattr(dep, "non_registry", False):
+        return None, None
     if dep.manifest == "package.json":
         return npm_info, "npm"
-    if dep.manifest in ("requirements.txt", "pyproject.toml"):
+    if _ecosystem_for_manifest(dep.manifest) == "python":
         return pypi_info, "pypi"
     if dep.manifest == "Cargo.toml":
         return crates_info, "crates"
@@ -1295,20 +2142,59 @@ def _findings_for_dep(dep: Dependency, used: bool,
     data. ``used`` is False only when the package is listed but never
     imported in the scanned code (deprecated AND actually used is
     what fires High).
+
+    Severity design (2026-12-12 Medium/Low audit, stream B — the
+    verifiers judged outdatedness weaker than vulnerability, so F1
+    caps one step below the round-1 advisory scope model):
+
+    * deprecated/yanked and used: High runtime, Medium dev,
+      Low test/docs/example/fixture (round-1 caps, now labelled);
+    * exact/locked pin a major version behind: Medium runtime,
+      Low in every non-runtime scope (dev included), labelled;
+    * exact/locked pin behind within its major: Low;
+    * a range that excludes the latest release: Low, worded as a
+      constraint exclusion — never "pinned at" the range floor;
+    * a range that already allows the latest release: no outdated
+      finding at all (the resolver can already pick it);
+    * no release in over 2 years: Low on its own, including when
+      the dependency is already at the latest release (stable or
+      unmaintained — there is no upgrade to make, and the wording
+      says so). Staleness never raises an outdated finding above
+      what the version gap itself earns.
     """
+    if getattr(dep, "non_registry", False):
+        # file:/git+/workspace:/npm: alias/direct-URL/path dependency:
+        # the registry package of this name is not what is installed.
+        return []
     name = dep.name
     key = _norm(name)
-    # Scope cap (see Dependency.scope): dev-only -> Medium at most,
-    # test/docs/example/fixture -> Low. Runtime keeps full severity.
-    scope_cap = {"dev": "Medium", "test": "Low", "docs": "Low",
-                 "example": "Low", "fixture": "Low"}.get(
-                     getattr(dep, "scope", "runtime"))
+    scope = getattr(dep, "scope", "runtime") or "runtime"
     _rank = {"Low": 0, "Medium": 1, "High": 2, "Critical": 3}
 
-    def capped(severity: str) -> str:
-        if scope_cap is None or _rank[severity] <= _rank[scope_cap]:
-            return severity
-        return scope_cap
+    def capped(severity: str, cap: str | None) -> tuple[str, str]:
+        """(severity, label suffix) after applying a scope cap.
+
+        Truthful label (same rule as the normalizer): "severity
+        capped at X" only when the cap actually lowered the base
+        severity; a finding already at/below the cap says
+        "severity ceiling X" instead of claiming a cap that never
+        applied (round-2 re-verification: dev findings whose base
+        severity was already Low labelled "capped at Low").
+        """
+        if scope == "runtime" or cap is None:
+            return severity, ""
+        label = getattr(dep, "scope_label", None) \
+            or f"{scope}-only dependency"
+        if _rank[severity] <= _rank[cap]:
+            return severity, f" [{label}: severity ceiling {cap}]"
+        return cap, f" [{label}: severity capped at {cap}]"
+
+    # Deprecated/yanked caps (round-1 advisory model); outdated /
+    # stale / range-exclusion caps (one step lower: maintenance
+    # information, not a defect in shipped code).
+    hard_cap = {"dev": "Medium", "test": "Low", "docs": "Low",
+                "example": "Low", "fixture": "Low"}.get(scope)
+    soft_cap = "Low" if scope != "runtime" else None
 
     replacement = KNOWN_DEPRECATED.get(key) or KNOWN_DEPRECATED.get(name)
     findings: list[Finding] = []
@@ -1319,21 +2205,23 @@ def _findings_for_dep(dep: Dependency, used: bool,
     latest = info.get("latest") if info else None
     yanked = bool(info.get("yanked")) if info else False
     last_release = info.get("last_release") if info else None
-
-    is_deprecated = bool(replacement) or bool(deprecated_msg)
     stale = _is_stale(last_release)
-    major_behind = _major_behind(dep.version, latest)
+    effective = dep.effective_version
 
-    if is_deprecated:
+    if replacement or deprecated_msg:
         if used:
+            severity, label = capped("High", hard_cap)
             findings.append(Finding(
                 tool="codescope", rule_id="F1", category="future-error",
-                severity=capped("High"), file=dep.rel, line=dep.line, col=0,
-                message=f"Deprecated package '{name}'"
-                        f"{f' (pinned {dep.version})' if dep.version else ''} "
+                severity=severity, file=dep.rel, line=dep.line, col=0,
+                message=f"Deprecated package '{name}' "
+                        f"({dep.declared_text}) "
                         f"is actually used in this project."
-                        + (f" Registry note: {deprecated_msg}" if deprecated_msg else ""),
-                fix=f"Replace '{name}' with {replacement or 'a maintained alternative'}.",
+                        + (f" Registry note: {deprecated_msg}"
+                           if deprecated_msg else "")
+                        + label,
+                fix=f"Replace '{name}' with "
+                    f"{replacement or 'a maintained alternative'}.",
                 safe_fix=False,
             ))
         else:
@@ -1341,58 +2229,127 @@ def _findings_for_dep(dep: Dependency, used: bool,
             # registry note still belongs in the message — it is the
             # reason the package is deprecated (e.g. abandoned on
             # Packagist), not just a name on a list.
+            severity, label = capped("Low", hard_cap)
             findings.append(Finding(
                 tool="codescope", rule_id="F1", category="future-error",
-                severity="Low", file=dep.rel, line=dep.line, col=0,
+                severity=severity, file=dep.rel, line=dep.line, col=0,
                 message=f"Deprecated package '{name}' is listed but never "
                         f"imported in the scanned code."
-                        + (f" Registry note: {deprecated_msg}" if deprecated_msg else ""),
+                        + (f" Registry note: {deprecated_msg}"
+                           if deprecated_msg else "")
+                        + label,
                 fix=f"Remove '{name}' from {dep.rel}, or replace it with "
                     f"{replacement or 'a maintained alternative'} if it is used.",
                 safe_fix=False,
             ))
         return findings
 
-    if yanked and used:
+    # Yanked: the registry flag describes the LATEST release's files,
+    # so it only condemns a dependency pinned/locked to exactly that
+    # version — a range resolves past a yanked release on its own.
+    if yanked and used and effective and latest \
+            and _versions_equal(effective, latest):
+        severity, label = capped("High", hard_cap)
         findings.append(Finding(
             tool="codescope", rule_id="F1", category="future-error",
-            severity=capped("High"), file=dep.rel, line=dep.line, col=0,
-            message=f"Version {dep.version} of '{name}' was yanked from the "
-                    f"registry and is used in this project.",
-            fix=f"Upgrade '{name}' to {latest or 'a non-yanked version'}.",
+            severity=severity, file=dep.rel, line=dep.line, col=0,
+            message=f"Version {effective} of '{name}' was yanked from the "
+                    f"registry and is used in this project." + label,
+            fix=f"Upgrade '{name}' to a non-yanked version.",
             safe_fix=True,
         ))
         return findings
 
-    if latest and dep.version and _version_tuple(latest) > _version_tuple(dep.version):
-        if major_behind or stale:
+    if not latest:
+        return findings
+
+    if effective:
+        # Exact pin or lockfile-resolved version: a real version in
+        # use, so "pinned/locked at X but Y is available" is true.
+        if _cmp_versions(latest, effective) > 0:
+            major_behind = _major_behind(effective, latest)
+            base = "Medium" if major_behind else "Low"
+            severity, label = capped(base, soft_cap)
             findings.append(Finding(
                 tool="codescope", rule_id="F1", category="dependency",
-                severity=capped("Medium"), file=dep.rel, line=dep.line, col=0,
-                message=f"'{name}' is pinned at {dep.version} but {latest} "
+                severity=severity, file=dep.rel, line=dep.line, col=0,
+                message=f"'{name}' is {dep.declared_text} but {latest} "
                         f"is available"
                         + (" (a major version behind)" if major_behind else "")
                         + (" (no release in over 2 years)" if stale else "")
-                        + ".",
+                        + "." + label,
                 fix=f"Upgrade '{name}' to {latest}.",
                 safe_fix=True,
             ))
-        else:
+        elif stale and _versions_equal(effective, latest):
+            # At the latest release, but that release is old: a mild
+            # maintenance signal, not an upgrade that does not exist.
+            severity, label = capped("Low", soft_cap)
             findings.append(Finding(
                 tool="codescope", rule_id="F1", category="dependency",
-                severity="Low", file=dep.rel, line=dep.line, col=0,
-                message=f"'{name}' is pinned at {dep.version}; {latest} "
-                        f"is available.",
-                fix=f"Upgrade '{name}' to {latest}.",
-                safe_fix=True,
+                severity=severity, file=dep.rel, line=dep.line, col=0,
+                message=f"'{name}' is {dep.declared_text}, its latest "
+                        f"release, but there has been no release in over "
+                        f"2 years; it may be stable or unmaintained, and "
+                        f"no newer version is available to upgrade to."
+                        + label,
+                fix=f"Check whether '{name}' is still maintained; "
+                    f"consider a maintained fork or replacement.",
+                safe_fix=False,
             ))
-    elif stale and dep.version:
-        findings.append(Finding(
-            tool="codescope", rule_id="F1", category="dependency",
-            severity=capped("Medium"), file=dep.rel, line=dep.line, col=0,
-            message=f"'{name}' ({dep.version}) has had no release in over "
-                    f"2 years and may become unsupported.",
-            fix=f"Check for a maintained fork or replacement for '{name}'.",
-            safe_fix=False,
-        ))
+        return findings
+
+    # Range (or unpinned) declaration with no lockfile resolution:
+    # the manifest alone does not say which version is in use.
+    allows_latest = _spec_allows(dep.spec, dep.ecosystem, latest)
+    if allows_latest is None:
+        return findings  # dist-tag / branch / unparseable: cannot tell
+    if allows_latest:
+        if stale:
+            severity, label = capped("Low", soft_cap)
+            if dep.spec:
+                message = (
+                    f"'{name}' is {dep.declared_text}, which already "
+                    f"allows its latest release {latest}, but there has "
+                    f"been no release in over 2 years; it may be stable "
+                    f"or unmaintained, and no newer version is available "
+                    f"to upgrade to.")
+            else:
+                message = (
+                    f"'{name}' latest release {latest} has had no "
+                    f"release in over 2 years; it may be stable or "
+                    f"unmaintained, and no newer version is available "
+                    f"to upgrade to.")
+            findings.append(Finding(
+                tool="codescope", rule_id="F1", category="dependency",
+                severity=severity, file=dep.rel, line=dep.line, col=0,
+                message=message + label,
+                fix=f"Check whether '{name}' is still maintained; "
+                    f"consider a maintained fork or replacement.",
+                safe_fix=False,
+            ))
+        return findings
+
+    # The range excludes the latest release. That is only an
+    # outdated signal when the latest is above the constraint — a
+    # floor above the latest (declared >=99, latest 2) is ahead of
+    # the registry, not behind it.
+    floor = dep.version
+    if floor and _cmp_versions(latest, floor) <= 0:
+        return findings
+    major_beyond = _major_behind(floor, latest) if floor else False
+    severity, label = capped("Low", soft_cap)
+    findings.append(Finding(
+        tool="codescope", rule_id="F1", category="dependency",
+        severity=severity, file=dep.rel, line=dep.line, col=0,
+        message=f"'{name}' is {dep.declared_text}, which excludes the "
+                f"latest release {latest}"
+                + (" (a major version beyond the declared constraint)"
+                   if major_beyond else "")
+                + (" (no release in over 2 years)" if stale else "")
+                + "." + label,
+        fix=f"Widen the declared constraint for '{name}' to allow "
+            f"{latest}, after checking compatibility.",
+        safe_fix=False,
+    ))
     return findings

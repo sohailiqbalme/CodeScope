@@ -221,7 +221,7 @@ def test_crates_outdated_fires(tmp_path, monkeypatch):
         "latest": "1.0.229", "yanked": False,
         "last_release": "2026-07-18T23:05:13Z"})
     (tmp_path / "Cargo.toml").write_text(
-        "[dependencies]\nserde = \"1.0\"\n", encoding="utf-8")
+        "[dependencies]\nserde = \"=1.0.0\"\n", encoding="utf-8")
     (tmp_path / "main.rs").write_text("use serde::Serialize;\n", encoding="utf-8")
     files = input_mod.discover_files(tmp_path)
     findings = future.check_dependencies(tmp_path, files)
@@ -265,7 +265,7 @@ def test_packagist_outdated_and_abandoned(tmp_path, monkeypatch):
         "latest": "4.16.0", "yanked": False,
         "last_release": "2026-11-29T20:38:12+00:00"})
     (tmp_path / "composer.json").write_text(
-        '{"require": {"slim/slim": "^4.0"}}', encoding="utf-8")
+        '{"require": {"slim/slim": "4.0.0"}}', encoding="utf-8")
     (tmp_path / "index.php").write_text(
         "<?php\nuse Slim\\App;\n", encoding="utf-8")
     files = input_mod.discover_files(tmp_path)
