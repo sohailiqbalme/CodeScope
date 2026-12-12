@@ -1615,6 +1615,92 @@ _SCOPE_RANK = {"runtime": 4, "dev": 3, "test": 2, "docs": 2,
                "example": 1, "fixture": 1}
 
 
+def _workspace_package_versions(root: Path) -> dict[str, set[str]]:
+    """{package name: {local versions}} for workspace-internal
+    npm packages.
+
+    A monorepo's own packages (``@scope/api-types`` in
+    ``packages/api-types/package.json``) are not on the npm
+    registry — they 404 by design, and warning "registry
+    checks incomplete (offline or timed out)" for them is
+    false (round 4). Recognised generally, in order: the
+    ``workspaces`` field of any package.json (list form or
+    ``{"packages": [...]}``), ``pnpm-workspace.yaml`` package
+    patterns, and the conventional ``packages/*/package.json``
+    layout. Only names actually declared by a local
+    package.json count — an external dependency that merely
+    shares a scope is still registry-checked.
+    """
+    from .config import EXCLUDE_DIRS
+
+    versions: dict[str, set[str]] = {}
+
+    def record(package_json: Path) -> None:
+        try:
+            data = json.loads(package_json.read_text(
+                encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            return
+        if isinstance(data, dict) and data.get("name"):
+            versions.setdefault(str(data["name"]), set()).add(
+                str(data.get("version") or ""))
+
+    def resolve_patterns(base: Path, patterns) -> None:
+        for pattern in patterns or []:
+            if not isinstance(pattern, str) or not pattern.strip():
+                continue
+            pattern = pattern.strip().rstrip("/")
+            if pattern.startswith("!"):
+                continue  # exclusion pattern
+            try:
+                matches = sorted(base.glob(pattern)) \
+                    if any(ch in pattern for ch in "*?[") \
+                    else [base / pattern]
+            except (OSError, ValueError):
+                continue
+            for match in matches:
+                if match.is_dir():
+                    record(match / "package.json")
+                elif match.name == "package.json":
+                    record(match)
+
+    package_jsons = _find_manifests(root, "package.json")
+    for package_json in package_jsons:
+        try:
+            data = json.loads(package_json.read_text(
+                encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        workspaces = data.get("workspaces")
+        if isinstance(workspaces, dict):
+            workspaces = workspaces.get("packages")
+        resolve_patterns(package_json.parent, workspaces)
+    for workspace_yaml in _find_manifests(root, "pnpm-workspace.yaml"):
+        patterns = []
+        in_packages = False
+        for line in _read_lines(workspace_yaml):
+            if re.match(r"^packages\s*:", line):
+                in_packages = True
+                continue
+            if in_packages:
+                item = re.match(r"^\s*-\s*['\"]?([^'\"]+?)['\"]?\s*$",
+                                line)
+                if item:
+                    patterns.append(item.group(1))
+                elif line.strip() and not line.startswith((" ", "\t")):
+                    in_packages = False
+        resolve_patterns(workspace_yaml.parent, patterns)
+    # Conventional layout even without a workspaces declaration.
+    for package_json in package_jsons:
+        parts = package_json.relative_to(root).parts
+        if len(parts) >= 3 and parts[-3] == "packages" \
+                and not any(part in EXCLUDE_DIRS for part in parts):
+            record(package_json)
+    return versions
+
+
 def parse_manifests(root: Path, manifest_paths=None) -> list[Dependency]:
     """Parse every recognised manifest under root (any depth).
 
@@ -1685,6 +1771,27 @@ def parse_manifests(root: Path, manifest_paths=None) -> list[Dependency]:
                 ordered[ordered.index(existing)] = dep
                 by_key[key] = dep
         deps.extend(ordered)
+    # Workspace-internal packages are not registry packages:
+    # no registry lookup, no F1 finding, and no misleading
+    # "registry offline" warning for a name that 404s by
+    # design (round 4). A spec that excludes every local
+    # version is not satisfied by the workspace copy, so that
+    # declaration stays registry-checked.
+    workspace_versions = _workspace_package_versions(root) \
+        if any(dep.manifest == "package.json" for dep in deps) \
+        else {}
+    if workspace_versions:
+        for dep in deps:
+            if dep.manifest != "package.json":
+                continue
+            local = workspace_versions.get(dep.name)
+            if not local:
+                continue
+            if any(not version
+                   or _spec_allows(dep.spec, "npm", version)
+                   is not False
+                   for version in local):
+                dep.non_registry = True
     return deps
 
 
