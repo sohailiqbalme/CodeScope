@@ -1,3 +1,5 @@
+# Combines stage states, tool progress and file counts into the weighted progress snapshot returned
+# by server.
 """CodeScope — weighted scan progress (3D backend, 2026-12-02).
 
 Overall progress is a weighted sum over the seven 3D pipeline stages.
@@ -92,6 +94,7 @@ _TOOL_RESOLVED = frozenset(
 _TOOL_FAILED = frozenset({"timeout", "error"})
 
 
+# Called by compute_progress. Inputs: weights. Returns dict. Raises ValueError.
 def validate_weights(weights: dict | None) -> dict:
     """Return the weights to use (defaults when None), validated.
 
@@ -108,6 +111,7 @@ def validate_weights(weights: dict | None) -> dict:
     return dict(weights)
 
 
+# Called by _stage_fraction. Inputs: tools, wanted. Returns float | None.
 def _tool_fraction(tools: list[dict], wanted: frozenset) -> float | None:
     """Resolved-tools / enabled-tools for one stage, or None.
 
@@ -254,6 +258,8 @@ def compute_progress(
     }
 
 
+# Called by compute_progress. Inputs: key, row, tools, files_total, files_completed. Returns float
+# | None.
 def _stage_fraction(
     key: str, row: dict, tools: list[dict], files_total: int, files_completed: int
 ) -> float | None:

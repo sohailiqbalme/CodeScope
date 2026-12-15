@@ -1,3 +1,5 @@
+# Pytest regression coverage for server. Fixtures supply the inputs. Tests return no value and
+# report mismatches through assertions.
 """API tests for codescope.server (FastAPI + TestClient).
 
 The DB and the per-job work dirs live under a tmp dir (server.DATA_DIR
@@ -17,6 +19,8 @@ from codescope import server
 SAMPLES_DIR = Path(__file__).resolve().parent.parent / "samples"
 
 
+# Called by test_oversized_zip, test_zip_no_scannable_files. Inputs: tmp_path, files. Returns Path.
+# Writes files.
 def _make_zip(tmp_path: Path, files: dict[str, str]) -> Path:
     """A small ZIP with the given {name: text} entries."""
     zip_path = tmp_path / "upload.zip"
@@ -26,6 +30,8 @@ def _make_zip(tmp_path: Path, files: dict[str, str]) -> Path:
     return zip_path
 
 
+# Called by pytest fixture injection. Inputs: tmp_path, monkeypatch. Returns TestClient result.
+# Changes test state.
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
     """A TestClient whose server data dir is a fresh tmp dir."""
@@ -33,6 +39,8 @@ def client(tmp_path, monkeypatch):
     return TestClient(server.app)
 
 
+# Translate the exception into the API error shape consumed by ErrorPanel.
+# Called by test_bad_url, test_empty_zip. Inputs: resp, status. Returns body.
 def _assert_structured_error(resp, status):
     assert resp.status_code == status, resp.text
     body = resp.json()
@@ -43,10 +51,12 @@ def _assert_structured_error(resp, status):
 
 # ------------------------------------------------------------ cheap checks
 
+# Check that health.
 def test_health(client):
     assert client.get("/api/health").json() == {"status": "ok"}
 
 
+# Check that root frontend not built.
 def test_root_frontend_not_built(client, tmp_path, monkeypatch):
     monkeypatch.setattr(server, "FRONTEND_DIST", tmp_path / "no-dist")
     resp = client.get("/")
@@ -56,10 +66,12 @@ def test_root_frontend_not_built(client, tmp_path, monkeypatch):
     assert "npm run build" in body["what_to_do"]
 
 
+# Check that list scans empty.
 def test_list_scans_empty(client):
     assert client.get("/api/scans").json() == []
 
 
+# Check that bad url.
 def test_bad_url(client):
     for bad in ("https://example.com/owner/repo",
                 "https://github.com/owner",
@@ -72,11 +84,13 @@ def test_bad_url(client):
         assert body["error"] in ("invalid_url", "missing_source"), body
 
 
+# Check that missing source.
 def test_missing_source(client):
     body = _assert_structured_error(client.post("/api/scans", json={}), 400)
     assert body["error"] == "missing_source"
 
 
+# Check that invalid JSON.
 def test_invalid_json(client):
     body = _assert_structured_error(
         client.post("/api/scans", content="{not json",
@@ -84,6 +98,7 @@ def test_invalid_json(client):
     assert body["error"] == "invalid_json"
 
 
+# Check that non ZIP upload.
 def test_non_zip_upload(client):
     body = _assert_structured_error(
         client.post("/api/scans",
@@ -93,6 +108,7 @@ def test_non_zip_upload(client):
     assert body["error"] == "not_a_zip"
 
 
+# Check that fake ZIP upload.
 def test_fake_zip_upload(client):
     # Right extension, wrong magic bytes.
     body = _assert_structured_error(
@@ -103,12 +119,14 @@ def test_fake_zip_upload(client):
     assert body["error"] == "not_a_zip"
 
 
+# Check that missing file field.
 def test_missing_file_field(client):
     body = _assert_structured_error(
         client.post("/api/scans", data={"other": "field"}), 400)
     assert body["error"] == "missing_file"
 
 
+# Check that empty ZIP.
 def test_empty_zip(client, tmp_path):
     zip_path = tmp_path / "empty.zip"
     with zipfile.ZipFile(zip_path, "w"):
@@ -122,6 +140,7 @@ def test_empty_zip(client, tmp_path):
     assert body["error"] == "empty_zip"
 
 
+# Check that ZIP no scannable files.
 def test_zip_no_scannable_files(client, tmp_path):
     zip_path = _make_zip(tmp_path, {"notes.txt": "hello\n"})
     with open(zip_path, "rb") as fh:
@@ -133,6 +152,7 @@ def test_zip_no_scannable_files(client, tmp_path):
     assert body["error"] == "no_scannable_files"
 
 
+# Check that oversized ZIP.
 def test_oversized_zip(client, tmp_path, monkeypatch):
     # A tiny limit via monkeypatch — no 200 MB file is created.
     monkeypatch.setattr(server, "MAX_ZIP_MB", 0)
@@ -146,12 +166,14 @@ def test_oversized_zip(client, tmp_path, monkeypatch):
     assert body["error"] == "zip_too_large"
 
 
+# Check that unknown sample.
 def test_unknown_sample(client):
     body = _assert_structured_error(
         client.post("/api/scans/sample", json={"sample": "sample-rust"}), 400)
     assert body["error"] == "invalid_sample"
 
 
+# Check that unknown job 404.
 def test_unknown_job_404(client):
     body = _assert_structured_error(
         client.get("/api/scans/does-not-exist"), 404)
@@ -167,6 +189,7 @@ def test_unknown_job_404(client):
         client.post("/api/scans/does-not-exist/rescan"), 404)
 
 
+# Check that unknown API path.
 def test_unknown_api_path(client):
     body = _assert_structured_error(client.get("/api/nope"), 404)
     assert body["error"] == "not_found"
@@ -174,6 +197,7 @@ def test_unknown_api_path(client):
 
 # ------------------------------------------------------- one real scan job
 
+# Called by pytest fixture injection. Inputs: tmp_path_factory. Yields records or a context handle.
 @pytest.fixture(scope="module")
 def done_job(tmp_path_factory):
     """One finished sample-python scan, shared by the job tests.
@@ -226,6 +250,7 @@ def done_job(tmp_path_factory):
         server.DATA_DIR = old
 
 
+# Check that sample scan listed.
 def test_sample_scan_listed(done_job):
     client, job_id = done_job
     scans = client.get("/api/scans").json()
@@ -234,6 +259,7 @@ def test_sample_scan_listed(done_job):
     assert scans[0]["total_findings"] == 13
 
 
+# Check that apply out of range 404.
 def test_apply_out_of_range_404(done_job):
     client, job_id = done_job
     body = _assert_structured_error(
@@ -242,17 +268,24 @@ def test_apply_out_of_range_404(done_job):
     assert body["error"] == "finding_not_found"
 
 
+# Check that apply non safe fix.
 def test_apply_non_safe_fix(done_job):
     client, job_id = done_job
-    # Finding 0 is the R8 database-table finding: no safe fix.
-    resp = client.post(f"/api/scans/{job_id}/apply", json={"finding": 0})
+    # Workers publish in completion order. Select R8 by identity so a fast
+    # Ruff result cannot consume the next test's F401 fix on this shared job.
+    results = client.get(f"/api/scans/{job_id}/results")
+    assert results.status_code == 200, results.text
+    target = next(f for f in results.json()["findings"] if f["rule_id"] == "R8")
+    assert target["safe_fix"] is False
+    resp = client.post(f"/api/scans/{job_id}/apply", json={"finding": target["index"]})
     assert resp.status_code == 200, resp.text
     body = resp.json()
     assert body["applied"] is False
-    assert body["finding"] == 0
+    assert body["finding"] == target["index"]
     assert "no safe automatic fix" in body["reason"]
 
 
+# Check that cancel finished job 409.
 def test_cancel_finished_job_409(done_job):
     client, job_id = done_job
     body = _assert_structured_error(

@@ -1,3 +1,4 @@
+/** Combines server snapshots and cursor-based event pages into the file and stage state consumed by LiveScanScreen. */
 // useLiveScan — the shared live connection for the 3D view.
 //
 // Cursor-based polling against the backend event log (no SSE/WebSocket:
@@ -84,6 +85,9 @@ const EMPTY_COUNTS: LiveCounts = {
 
 const TERMINAL: JobStatus[] = ['done', 'failed', 'cancelled'];
 
+/**
+ * Create a fresh cursor, counters and selection state before the first server snapshot.
+ */
 function initialState(jobId: string): LiveState {
   return {
     jobId,
@@ -119,6 +123,9 @@ type Action =
   | { type: 'connected'; connected: boolean }
   | { type: 'tick'; elapsedSeconds: number };
 
+/**
+ * Merge a partial event into its file record, preserving information from earlier stages.
+ */
 function upsertFile(files: LiveFile[], patch: Partial<LiveFile> & { file_path: string }): LiveFile[] {
   const idx = files.findIndex((f) => f.file_path === patch.file_path);
   if (idx === -1) {
@@ -146,6 +153,9 @@ function upsertFile(files: LiveFile[], patch: Partial<LiveFile> & { file_path: s
   return next;
 }
 
+/**
+ * Project one server event onto the live view while leaving unrelated state intact.
+ */
 function applyEvent(state: LiveState, ev: ScanEvent): LiveState {
   const meta = (ev.metadata ?? {}) as Record<string, unknown>;
   const filePath = ev.file_path ?? ev.file_id ?? null;
@@ -294,6 +304,10 @@ function applyEvent(state: LiveState, ev: ScanEvent): LiveState {
   }
 }
 
+/**
+ * Reconcile complete snapshots with incremental events and reset counts when a verification
+ * pass begins.
+ */
 function reducer(state: LiveState, action: Action): LiveState {
   switch (action.type) {
     case 'snapshot': {
@@ -390,12 +404,19 @@ export const EVENTS_POLL_MS = 750;
 /** Poll interval for the reconciling state snapshot (ms). */
 export const STATE_POLL_MS = 5000;
 
+/**
+ * Subscribe to one job by polling its snapshot and event cursor. Effect cleanup stops timers
+ * for stale jobs.
+ */
 export function useLiveScan(jobId: string | null): LiveState & { refresh: () => void } {
   const [state, dispatch] = useReducer(reducer, jobId ?? '', initialState);
   const [refreshTick, setRefreshTick] = useState(0);
   const stateRef = useRef(state);
   stateRef.current = state;
 
+  /**
+   * Trigger a fresh snapshot without submitting another scan.
+   */
   const refresh = useCallback(() => setRefreshTick((t) => t + 1), []);
 
   // Initial load: snapshot, then replay the event log from seq 0.
@@ -418,6 +439,10 @@ export function useLiveScan(jobId: string | null): LiveState & { refresh: () => 
           after = res.events[res.events.length - 1].seq;
           if (after >= res.last_event_id) break;
         }
+        // Replay builds the feed first. Restore the authoritative counters last
+        // so a refresh cannot count findings already included in the snapshot.
+        const current = TERMINAL.includes(snap.status) ? snap : await api.getState(jobId);
+        if (alive) dispatch({ type: 'snapshot', state: current, recovered: true });
       } catch {
         if (alive) dispatch({ type: 'connected', connected: false });
       }

@@ -1,3 +1,5 @@
+# Converts server result dictionaries and selected findings to downloadable JSON, CSV, Markdown or
+# PDF bytes.
 """CodeScope — scan result export (JSON / CSV / Markdown / PDF).
 
 The export is built from exactly the dict the results endpoint
@@ -44,6 +46,7 @@ _SEVERITY_COLOURS = {
 _VALID_SEVERITIES = {s.lower(): s for s in SEVERITIES}
 
 
+# Inputs: raw. Returns list[str] | None. Raises ValueError.
 def parse_severity_filter(raw: str | None) -> list[str] | None:
     """Parse a comma-separated severity filter into canonical names.
 
@@ -69,6 +72,7 @@ def parse_severity_filter(raw: str | None) -> list[str] | None:
     return out or None
 
 
+# Called by build_export. Inputs: findings, severity, tool, rule, search. Returns list[dict].
 def apply_filters(findings: list[dict], severity: list[str] | None = None,
                   tool: str | None = None, rule: str | None = None,
                   search: str | None = None) -> list[dict]:
@@ -94,6 +98,7 @@ def apply_filters(findings: list[dict], severity: list[str] | None = None,
     return kept
 
 
+# Called by build_export. Inputs: severity, tool, rule, search. Returns str | None.
 def describe_filters(severity: list[str] | None = None,
                      tool: str | None = None, rule: str | None = None,
                      search: str | None = None) -> str | None:
@@ -110,6 +115,7 @@ def describe_filters(severity: list[str] | None = None,
     return "; ".join(parts) if parts else None
 
 
+# Called by build_export. Inputs: findings. Returns dict.
 def summarize(findings: list[dict]) -> dict:
     """Summary counts computed from a finding list (same shape as the
     results endpoint: totals, by_severity with all four keys,
@@ -135,6 +141,7 @@ def summarize(findings: list[dict]) -> dict:
     }
 
 
+# Called by export_filename. Inputs: source. Returns str.
 def _slug(source: str) -> str:
     """Short filesystem-safe slug from a scan source (URL or path)."""
     name = PurePosixPath(str(source or "project").rstrip("/")).name
@@ -144,6 +151,7 @@ def _slug(source: str) -> str:
     return slug[:60]
 
 
+# Called by build_export. Inputs: results, fmt, filtered. Returns str.
 def export_filename(results: dict, fmt: str,
                     filtered: bool = False) -> str:
     """e.g. ``codescope-sample-python-21.pdf`` (``-filtered`` appended
@@ -155,6 +163,7 @@ def export_filename(results: dict, fmt: str,
                _EXTENSIONS[fmt]))
 
 
+# Called by build_pdf, build_json. Inputs: results, summary, filter_note. Returns dict.
 def _meta(results: dict, summary: dict,
           filter_note: str | None) -> dict:
     """The metadata block shared by every format."""
@@ -177,6 +186,7 @@ def _meta(results: dict, summary: dict,
     }
 
 
+# Called by build_export. Inputs: results, findings, summary, filter_note. Returns bytes.
 def build_json(results: dict, findings: list[dict], summary: dict,
                filter_note: str | None) -> bytes:
     """The complete machine-readable result."""
@@ -195,6 +205,7 @@ def build_json(results: dict, findings: list[dict], summary: dict,
         "utf-8")
 
 
+# Called by build_export. Inputs: findings. Returns bytes.
 def build_csv(findings: list[dict]) -> bytes:
     """One row per finding. A UTF-8 BOM is written first so Excel
     opens the file with the right encoding; Python's csv module
@@ -219,10 +230,14 @@ def build_csv(findings: list[dict]) -> bytes:
     return buf.getvalue().encode("utf-8")
 
 
+# Prevent a finding value from splitting a Markdown table cell.
+# Called by _md_table, build_markdown. Inputs: text. Returns str.
 def _md_escape(text: str) -> str:
     return str(text or "").replace("|", "\\|").replace("\n", " ")
 
 
+# Build the Markdown header, separator and escaped data rows for an export section.
+# Called by build_markdown. Inputs: rows. Returns str.
 def _md_table(rows: list[tuple[str, int]]) -> str:
     lines = ["| Item | Findings |", "| --- | ---: |"]
     for name, count in rows:
@@ -230,6 +245,7 @@ def _md_table(rows: list[tuple[str, int]]) -> str:
     return "\n".join(lines)
 
 
+# Called by build_export. Inputs: results, findings, summary, filter_note. Returns bytes.
 def build_markdown(results: dict, findings: list[dict], summary: dict,
                    filter_note: str | None) -> bytes:
     """A readable report that can be pasted into a document or
@@ -311,6 +327,7 @@ def build_markdown(results: dict, findings: list[dict], summary: dict,
     return ("\n".join(lines)).encode("utf-8")
 
 
+# Called by build_export. Inputs: results, findings, summary, filter_note. Returns bytes.
 def build_pdf(results: dict, findings: list[dict], summary: dict,
               filter_note: str | None) -> bytes:
     """A clean printable report (ReportLab Platypus, landscape A4).
@@ -342,9 +359,11 @@ def build_pdf(results: dict, findings: list[dict], summary: dict,
     cell_head = ParagraphStyle("ExportCellHead", parent=cell,
                                textColor=colors.white, fontName="Helvetica-Bold")
 
+    # Called by kv_table, build_pdf. Inputs: text, style. Returns Paragraph result.
     def p(text, style=body):
         return Paragraph(str(text or ""), style)
 
+    # Called by build_pdf. Inputs: rows. Returns t.
     def kv_table(rows):
         t = Table([[p(k, small), p(v, small)] for k, v in rows],
                   colWidths=[42 * mm, 118 * mm])
@@ -358,6 +377,7 @@ def build_pdf(results: dict, findings: list[dict], summary: dict,
         ]))
         return t
 
+    # Called by build_pdf. Inputs: pairs. Returns t.
     def count_table(pairs):
         t = Table([[p("Item", cell_head), p("Findings", cell_head)]] +
                   [[p(k, small), p(str(v), small)] for k, v in pairs],
@@ -449,6 +469,7 @@ def build_pdf(results: dict, findings: list[dict], summary: dict,
         for w in meta["warnings"]:
             story.append(p("• %s" % w, small))
 
+    # Inputs: canvas, doc. Returns None.
     def footer(canvas, doc):
         canvas.saveState()
         canvas.setFont("Helvetica", 8)
@@ -475,6 +496,8 @@ def build_pdf(results: dict, findings: list[dict], summary: dict,
     return buf.getvalue()
 
 
+# Inputs: results, fmt, severity, tool, rule, search. Returns tuple[bytes, str, str]. Raises
+# ImportError, ValueError.
 def build_export(results: dict, fmt: str, severity: list[str] | None = None,
                  tool: str | None = None, rule: str | None = None,
                  search: str | None = None) -> tuple[bytes, str, str]:

@@ -1,3 +1,5 @@
+# Pytest regression coverage for normalizer. Fixtures supply the inputs. Tests return no value and
+# report mismatches through assertions.
 """Regression tests for audit round 4b residuals (tools).
 
 Both directions for every fix: the false shape must drop,
@@ -9,6 +11,10 @@ import json
 from codescope import normalizer
 
 
+# Stage isolated input for this regression case so the bundled project stays unchanged.
+# Called by test_biome_aria_role_default_param_dropped,
+# test_biome_missing_t_with_language_dep_dropped. Inputs: root, rel, text. Returns path. Writes
+# files.
 def _write(root, rel, text):
     path = root / rel
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -16,6 +22,8 @@ def _write(root, rel, text):
     return path
 
 
+# Called by test_biome_aria_role_default_param_dropped,
+# test_biome_missing_t_with_language_dep_dropped. Inputs: root, diags. Returns normalize result.
 def _biome(root, diags):
     raw = json.dumps({"diagnostics": [{
         "severity": severity,
@@ -28,6 +36,9 @@ def _biome(root, diags):
     return normalizer.normalize("biome", raw, root)
 
 
+# Called by test_semgrep_len_multiline_returning_not_len_all,
+# test_semgrep_len_plain_all_still_fires_multiline. Inputs: root, rel, check_id, line. Returns
+# normalize result.
 def _semgrep(root, rel, check_id, line=1):
     raw = json.dumps({"results": [{
         "check_id": check_id,
@@ -45,6 +56,7 @@ _HOOK = "lint/correctness/useExhaustiveDependencies"
 
 # ------------------------------------------- residual 1: len-all-count
 
+# Check that semgrep len multiline returning not len all.
 def test_semgrep_len_multiline_returning_not_len_all(tmp_path):
     # The full parenthesised len(...) expression spans many
     # lines; .returning(/.all() sit far below the flagged line.
@@ -64,6 +76,7 @@ def test_semgrep_len_multiline_returning_not_len_all(tmp_path):
     assert _semgrep(tmp_path, "repo.py", _LEN_RULE, line=2) == []
 
 
+# Check that semgrep len plain all still fires multiline.
 def test_semgrep_len_plain_all_still_fires_multiline(tmp_path):
     _write(tmp_path, "repo.py",
            "def count(db):\n"
@@ -77,6 +90,7 @@ def test_semgrep_len_plain_all_still_fires_multiline(tmp_path):
     assert findings[0].severity == "Medium"
 
 
+# Check that semgrep len returning neighbour does not silence.
 def test_semgrep_len_returning_neighbour_does_not_silence(tmp_path):
     # A .returning( in the NEXT statement is not inside this
     # len(...) expression: the plain len(query.all()) fires.
@@ -91,6 +105,7 @@ def test_semgrep_len_returning_neighbour_does_not_silence(tmp_path):
 
 # -------------------------------------- residual 2: exhaustive deps
 
+# Expected classification for biome missing dep stable local function: excluded.
 def test_biome_missing_dep_stable_local_function_dropped(tmp_path):
     # Unmemoized local function capturing only stable setters
     # and an import: adding it to deps refetches every render.
@@ -116,6 +131,7 @@ def test_biome_missing_dep_stable_local_function_dropped(tmp_path):
         "src/screen.tsx", _HOOK, "warning", 12, message)]) == []
 
 
+# Check that biome missing dep capturing state still fires.
 def test_biome_missing_dep_capturing_state_still_fires(tmp_path):
     # The local function captures a state VALUE: it can go
     # stale, so the missing dependency is real.
@@ -134,6 +150,7 @@ def test_biome_missing_dep_capturing_state_still_fires(tmp_path):
     assert len(findings) == 1
 
 
+# Check that biome missing dep capturing prop still fires.
 def test_biome_missing_dep_capturing_prop_still_fires(tmp_path):
     _write(tmp_path, "src/screen.tsx",
            "import { fetchUser } from \"./api\";\n"
@@ -151,6 +168,7 @@ def test_biome_missing_dep_capturing_prop_still_fires(tmp_path):
     assert len(findings) == 1
 
 
+# Check that biome missing dep memoized function still fires.
 def test_biome_missing_dep_memoized_function_still_fires(tmp_path):
     # A useCallback function's identity is meaningful: the
     # effect must list it.
@@ -170,6 +188,7 @@ def test_biome_missing_dep_memoized_function_still_fires(tmp_path):
     assert len(findings) == 1
 
 
+# Expected classification for biome missing t with language dep: excluded.
 def test_biome_missing_t_with_language_dep_dropped(tmp_path):
     _write(tmp_path, "src/tape.tsx",
            "export function Tape() {\n"
@@ -186,6 +205,7 @@ def test_biome_missing_t_with_language_dep_dropped(tmp_path):
         "src/tape.tsx", _HOOK, "warning", 4, message)]) == []
 
 
+# Check that biome missing t without language dep still fires.
 def test_biome_missing_t_without_language_dep_still_fires(tmp_path):
     _write(tmp_path, "src/tape.tsx",
            "export function Tape() {\n"
@@ -201,6 +221,7 @@ def test_biome_missing_t_without_language_dep_still_fires(tmp_path):
     assert len(findings) == 1
 
 
+# Check that biome missing t prop not i18n still fires.
 def test_biome_missing_t_prop_not_i18n_still_fires(tmp_path):
     # `t` here is a prop, not the i18n function: the
     # i18n.language dependency does not cover it.
@@ -223,6 +244,7 @@ def test_biome_missing_t_prop_not_i18n_still_fires(tmp_path):
 _ARIA = "lint/a11y/useAriaPropsSupportedByRole"
 
 
+# Check that biome aria bare role passthrough still fires.
 def test_biome_aria_bare_role_passthrough_still_fires(tmp_path):
     # role={accessibilityRole} with no evidenced default on a
     # <button> carrying aria-selected: a caller passing
@@ -245,6 +267,7 @@ def test_biome_aria_bare_role_passthrough_still_fires(tmp_path):
     assert len(findings) == 1
 
 
+# Expected classification for biome aria dynamic role supporting literal: excluded.
 def test_biome_aria_dynamic_role_supporting_literal_dropped(tmp_path):
     _write(tmp_path, "src/mock.tsx",
            "export function View({ accessibilityRole, label }) {\n"
@@ -268,6 +291,7 @@ def test_biome_aria_dynamic_role_supporting_literal_dropped(tmp_path):
         "src/mock.tsx", _ARIA, "warning", 9, message)]) == []
 
 
+# Check that biome aria dynamic role wrong literal still fires.
 def test_biome_aria_dynamic_role_wrong_literal_still_fires(tmp_path):
     # The evidenced default role does NOT support the prop.
     _write(tmp_path, "src/mock.tsx",
@@ -284,6 +308,7 @@ def test_biome_aria_dynamic_role_wrong_literal_still_fires(tmp_path):
     assert len(findings) == 1
 
 
+# Expected classification for biome aria role default param: excluded.
 def test_biome_aria_role_default_param_dropped(tmp_path):
     _write(tmp_path, "src/mock.tsx",
            "export function Tab({ role = \"tab\", selected }) {\n"

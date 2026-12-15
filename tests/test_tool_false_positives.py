@@ -1,3 +1,5 @@
+# Pytest regression coverage for future, models, normalizer. Fixtures supply the inputs. Tests
+# return no value and report mismatches through assertions.
 """Regression tests for the 2026-12-12 external-tool false-positive audit.
 
 694 Critical/High findings on 6 real repos, ZERO true at stated
@@ -13,6 +15,9 @@ from codescope import future, normalizer
 from codescope.models import dedup_findings
 
 
+# Stage isolated input for this regression case so the bundled project stays unchanged.
+# Called by test_dep_test_lockfile_capped_low, test_biome_test_context_capped_low. Inputs: root,
+# rel, text. Returns path. Writes files.
 def _write(root, rel, text):
     path = root / rel
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -20,6 +25,8 @@ def _write(root, rel, text):
     return path
 
 
+# Called by test_biome_test_context_capped_low, test_biome_style_like_rules_are_low. Inputs: root,
+# rel, category, severity, line, message. Returns normalize result.
 def _biome(root, rel, category, severity="error", line=1, message=None):
     raw = json.dumps({"diagnostics": [{
         "severity": severity,
@@ -32,6 +39,8 @@ def _biome(root, rel, category, severity="error", line=1, message=None):
     return normalizer.normalize("biome", raw, root)
 
 
+# Called by test_semgrep_js_rule_on_go_test_dropped, test_semgrep_js_template_rule_not_dropped.
+# Inputs: root, rel, check_id, severity, line. Returns normalize result.
 def _semgrep(root, rel, check_id, severity="ERROR", line=1):
     raw = json.dumps({"results": [{
         "check_id": check_id,
@@ -42,6 +51,8 @@ def _semgrep(root, rel, check_id, severity="ERROR", line=1):
     return normalizer.normalize("semgrep", raw, root)
 
 
+# Called by test_secret_placeholder_capped_low, test_secret_docs_example_capped_low. Inputs: root,
+# rel, rule, line. Returns normalize result.
 def _gitleaks(root, rel, rule="generic-api-key", line=1):
     raw = json.dumps([{
         "RuleID": rule, "File": str(root / rel), "StartLine": line,
@@ -52,6 +63,7 @@ def _gitleaks(root, rel, rule="generic-api-key", line=1):
 
 # ---------------------------------------------------------------- Biome
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_biome_assist_is_low_not_critical(tmp_path):
     """organizeImports (assist) was Critical on axios x134."""
     _write(tmp_path, "src/app.js", "import b from 'b';\nimport a from 'a';\n")
@@ -60,6 +72,7 @@ def test_biome_assist_is_low_not_critical(tmp_path):
     assert findings[0].severity == "Low"
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_biome_lint_categories_capped_at_medium(tmp_path):
     """correctness/suspicious/performance: Medium at most, even
     when Biome reports severity=error (was Critical). Complexity
@@ -78,6 +91,7 @@ def test_biome_lint_categories_capped_at_medium(tmp_path):
     assert findings[0].severity == "Low"
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_biome_style_like_rules_are_low(tmp_path):
     """Named idiom/style rules below their category cap."""
     _write(tmp_path, "lib/util.js", "if (x) { var y = 1; }\n")
@@ -89,6 +103,7 @@ def test_biome_style_like_rules_are_low(tmp_path):
         assert findings[0].severity == "Low", category
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_biome_security_rule_still_fires_high(tmp_path):
     """A real Biome security rule in production code stays High."""
     _write(tmp_path, "src/view.jsx", "el.innerHTML = userInput;\n")
@@ -98,12 +113,14 @@ def test_biome_security_rule_still_fires_high(tmp_path):
     assert findings[0].severity == "High"
 
 
+# Expected classification for biome parse error stays: Critical.
 def test_biome_parse_error_stays_critical(tmp_path):
     _write(tmp_path, "src/broken.js", "function {\n")
     findings = _biome(tmp_path, "src/broken.js", "parse")
     assert findings[0].severity == "Critical"
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_biome_duplicate_hook_locally_bound_is_dropped(tmp_path):
     """`var after = require('after')` is not a Mocha hook (express x20)."""
     _write(tmp_path, "test/app.js",
@@ -115,6 +132,7 @@ def test_biome_duplicate_hook_locally_bound_is_dropped(tmp_path):
     assert findings == []
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_biome_duplicate_hook_real_still_fires_low(tmp_path):
     """A real duplicated hook (name bound nowhere) still surfaces."""
     _write(tmp_path, "test/app.js",
@@ -127,6 +145,7 @@ def test_biome_duplicate_hook_real_still_fires_low(tmp_path):
     assert findings[0].severity == "Low"
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_biome_global_assign_cjs_exports_dropped_real_kept(tmp_path):
     """CommonJS `exports =` is a wrapper binding, not a global leak;
     assigning to a real undeclared global still fires."""
@@ -143,6 +162,7 @@ def test_biome_global_assign_cjs_exports_dropped_real_kept(tmp_path):
     assert kept[0].severity == "Medium"
 
 
+# Expected classification for biome test context capped: Low.
 def test_biome_test_context_capped_low(tmp_path):
     _write(tmp_path, "test/util.test.js", "var unused = 1;\n")
     findings = _biome(tmp_path, "test/util.test.js",
@@ -157,6 +177,7 @@ WS_RULE = "javascript.lang.security.detect-insecure-websocket.detect-insecure-we
 REACT_RULE = "typescript.react.security.react-insecure-request.react-insecure-request"
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_semgrep_js_rule_on_json_test_data_dropped(tmp_path):
     """WHATWG-style JSON test vectors: JS rule on data, not code."""
     _write(tmp_path, "tests/models/vectors.json",
@@ -164,12 +185,14 @@ def test_semgrep_js_rule_on_json_test_data_dropped(tmp_path):
     assert _semgrep(tmp_path, "tests/models/vectors.json", WS_RULE) == []
 
 
+# Expected classification for semgrep JS rule on go test: excluded.
 def test_semgrep_js_rule_on_go_test_dropped(tmp_path):
     _write(tmp_path, "middleware/util_test.go",
            'var origins = []string{"ws://example.com"}\n')
     assert _semgrep(tmp_path, "middleware/util_test.go", WS_RULE) == []
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_semgrep_insecure_websocket_production_still_critical(tmp_path):
     """Real ws:// connection in production JS keeps full severity."""
     _write(tmp_path, "src/socket.js",
@@ -179,6 +202,7 @@ def test_semgrep_insecure_websocket_production_still_critical(tmp_path):
     assert findings[0].severity == "Critical"
 
 
+# Expected classification for semgrep insecure websocket test context: Low.
 def test_semgrep_insecure_websocket_test_context_low(tmp_path):
     _write(tmp_path, "src/socket.test.js",
            "const ws = new WebSocket('ws://api.real-service.internal/feed');\n")
@@ -187,6 +211,7 @@ def test_semgrep_insecure_websocket_test_context_low(tmp_path):
     assert "test-context" in findings[0].message
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_semgrep_react_insecure_request_smoke_test_low_prod_full(tmp_path):
     """Smoke tests with mock transport (axios x89) cap at Low; the
     same pattern in production code keeps full severity."""
@@ -200,6 +225,7 @@ def test_semgrep_react_insecure_request_smoke_test_low_prod_full(tmp_path):
     assert prod_findings[0].severity == "Critical"
 
 
+# Check that semgrep example host production capped real host not.
 def test_semgrep_example_host_production_capped_real_host_not(tmp_path):
     _write(tmp_path, "src/demo.js", "fetch('http://example.com/data');\n")
     assert _semgrep(tmp_path, "src/demo.js", REACT_RULE)[0].severity == "Low"
@@ -212,6 +238,7 @@ EJS_RULE = ("javascript.express.security.audit.xss.ejs.explicit-unescape"
             ".template-explicit-unescape")
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_semgrep_js_template_rule_not_dropped(tmp_path):
     """JS template files embed JS: a javascript.* rule on .ejs/.hbs/
     .pug is a real finding — capped in example context, full
@@ -232,6 +259,7 @@ def test_semgrep_js_template_rule_not_dropped(tmp_path):
         assert prod[0].severity == "Medium", rel
 
 
+# Check that semgrep python rule on python still fires.
 def test_semgrep_python_rule_on_python_still_fires(tmp_path):
     _write(tmp_path, "src/app.py", "eval(user_input)\n")
     findings = _semgrep(
@@ -245,6 +273,7 @@ def test_semgrep_python_rule_on_python_still_fires(tmp_path):
 KEY_TEXT = "-----BEGIN PRIVATE KEY-----\nMIIBfakefakefake\n-----END PRIVATE KEY-----\n"
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_secret_fixture_key_three_tools_dedup_to_one_low(tmp_path):
     """Same fixture key via semgrep+gitleaks+trivy (echo x3) -> one Low."""
     _write(tmp_path, "_fixture/certs/key.pem", KEY_TEXT)
@@ -266,6 +295,7 @@ def test_secret_fixture_key_three_tools_dedup_to_one_low(tmp_path):
     assert len(dedup_findings(all_findings)) == 1
 
 
+# Expected classification for secret production key still fires: High.
 def test_secret_production_key_still_fires_high(tmp_path):
     _write(tmp_path, "config/prod_key.pem", KEY_TEXT)
     findings = _gitleaks(tmp_path, "config/prod_key.pem",
@@ -274,6 +304,7 @@ def test_secret_production_key_still_fires_high(tmp_path):
     assert "context" not in findings[0].message
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_secret_rfc6455_sample_nonce_dropped_real_key_kept(tmp_path):
     """RFC 6455 sample Sec-WebSocket-Key nonce is not a credential;
     a real-looking key on another line still fires High."""
@@ -289,6 +320,7 @@ def test_secret_rfc6455_sample_nonce_dropped_real_key_kept(tmp_path):
     assert kept[0].severity == "High"
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_secret_docs_example_capped_low(tmp_path):
     """Docs example SECRET_KEY (flask x6): Low, labelled, still shown."""
     _write(tmp_path, "docs/config.rst",
@@ -298,6 +330,7 @@ def test_secret_docs_example_capped_low(tmp_path):
     assert "docs-context" in findings[0].message
 
 
+# Expected classification for secret placeholder capped: Low.
 def test_secret_placeholder_capped_low(tmp_path):
     _write(tmp_path, "src/settings.py",
            "SECRET_KEY = 'change-me-in-production-123456'\n")
@@ -307,6 +340,8 @@ def test_secret_placeholder_capped_low(tmp_path):
 
 # ----------------------------------------------------------- Dependencies
 
+# Called by test_dep_test_lockfile_capped_low, test_dep_test_section_pin_capped_low. Inputs: root,
+# manifest_rel, pkg, version, advisory, aliases, max_severity. Returns dumps result.
 def _osv_raw(root, manifest_rel, pkg, version, advisory="GHSA-aaaa-bbbb-cccc",
              aliases=("CVE-2024-0001",), max_severity="9.8"):
     return json.dumps({"results": [{
@@ -325,6 +360,9 @@ def _osv_raw(root, manifest_rel, pkg, version, advisory="GHSA-aaaa-bbbb-cccc",
     }]})
 
 
+# Called by test_dep_osv_trivy_same_advisory_dedup_to_one,
+# test_dep_go_indirect_and_test_only_medium_prod_full. Inputs: manifest_rel, pkg, version,
+# advisory, severity. Returns dumps result.
 def _trivy_vuln_raw(manifest_rel, pkg, version, advisory="CVE-2024-0001",
                     severity="CRITICAL"):
     return json.dumps({"Results": [{
@@ -337,6 +375,7 @@ def _trivy_vuln_raw(manifest_rel, pkg, version, advisory="CVE-2024-0001",
     }]})
 
 
+# Check that dep runtime pin keeps full severity.
 def test_dep_runtime_pin_keeps_full_severity(tmp_path):
     _write(tmp_path, "requirements.txt", "requests==2.18.0\n")
     findings = normalizer.normalize(
@@ -347,6 +386,7 @@ def test_dep_runtime_pin_keeps_full_severity(tmp_path):
     assert findings[0].rule_id == "CVE-2024-0001"
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_dep_test_section_pin_capped_low(tmp_path):
     """requirements pin under a Tests header (httpx cryptography)."""
     _write(tmp_path, "requirements.txt",
@@ -359,6 +399,7 @@ def test_dep_test_section_pin_capped_low(tmp_path):
     assert "test-only" in findings[0].message
 
 
+# Expected classification for dep example manifest capped: Low.
 def test_dep_example_manifest_capped_low(tmp_path):
     _write(tmp_path, "examples/app/requirements.txt", "werkzeug==2.3.3\n")
     findings = normalizer.normalize(
@@ -370,6 +411,7 @@ def test_dep_example_manifest_capped_low(tmp_path):
     assert "example manifest" in findings[0].message
 
 
+# Check that dep package lock dev flag medium runtime full.
 def test_dep_package_lock_dev_flag_medium_runtime_full(tmp_path):
     _write(tmp_path, "package-lock.json", json.dumps({
         "packages": {
@@ -388,6 +430,7 @@ def test_dep_package_lock_dev_flag_medium_runtime_full(tmp_path):
     assert runtime[0].severity == "Critical"
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_dep_test_lockfile_capped_low(tmp_path):
     """Nested test lockfile (axios tests/module/.../package-lock.json)."""
     _write(tmp_path, "tests/module/package-lock.json", json.dumps({
@@ -403,6 +446,7 @@ def test_dep_test_lockfile_capped_low(tmp_path):
     assert findings[0].severity == "Low"
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_dep_uv_lock_dev_group_medium_runtime_full(tmp_path):
     """uv.lock: dev/docs-group-only pin caps, runtime pin does not."""
     _write(tmp_path, "uv.lock", """
@@ -456,6 +500,7 @@ source = { registry = "https://pypi.org/simple" }
     assert runtime[0].severity == "Critical"  # transitive of runtime dep
 
 
+# Check that dep go indirect and test only medium prod full.
 def test_dep_go_indirect_and_test_only_medium_prod_full(tmp_path):
     _write(tmp_path, "go.mod",
            "module example.com/app\n\n"
@@ -483,6 +528,7 @@ def test_dep_go_indirect_and_test_only_medium_prod_full(tmp_path):
     assert prod[0].severity == "Critical"
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_dep_phantom_version_dropped_pinned_kept(tmp_path):
     """Scanner-resolved version pinned nowhere (httpx certifi/h11)
     drops; the pinned package in the same manifest still fires."""
@@ -502,6 +548,7 @@ def test_dep_phantom_version_dropped_pinned_kept(tmp_path):
     assert pinned[0].severity == "Critical"
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_dep_osv_group_aliases_collapse_to_one(tmp_path):
     """PYSEC + GHSA ids of one advisory are one finding, CVE id,
     group max_severity (not the PYSEC copy's default Medium)."""
@@ -528,6 +575,7 @@ def test_dep_osv_group_aliases_collapse_to_one(tmp_path):
     assert findings[0].severity == "Critical"
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_dep_osv_trivy_same_advisory_dedup_to_one(tmp_path):
     """OSV (GHSA, alias CVE) + Trivy (CVE) on the same pin: one finding."""
     _write(tmp_path, "requirements.txt", "requests==2.18.0\n")
@@ -543,6 +591,7 @@ def test_dep_osv_trivy_same_advisory_dedup_to_one(tmp_path):
     assert merged[0].severity == "Critical"
 
 
+# Check that dep OSV trivy different advisories stay separate.
 def test_dep_osv_trivy_different_advisories_stay_separate(tmp_path):
     _write(tmp_path, "requirements.txt", "requests==2.18.0\n")
     osv = normalizer.normalize(
@@ -558,6 +607,7 @@ def test_dep_osv_trivy_different_advisories_stay_separate(tmp_path):
 
 # ------------------------------------------------------------------ F1
 
+# Expected classification for F1 dev dependency deprecated capped: Medium.
 def test_f1_dev_dependency_deprecated_capped_medium(tmp_path):
     _write(tmp_path, "package.json", json.dumps({
         "dependencies": {"moment": "^2.29.4"},
@@ -572,6 +622,7 @@ def test_f1_dev_dependency_deprecated_capped_medium(tmp_path):
     assert dev[0].severity == "Medium"
 
 
+# Expected classification for F1 example manifest deprecated capped: Low.
 def test_f1_example_manifest_deprecated_capped_low(tmp_path):
     _write(tmp_path, "examples/demo/package.json", json.dumps({
         "dependencies": {"moment": "^2.29.4"},

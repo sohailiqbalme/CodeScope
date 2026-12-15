@@ -1,7 +1,11 @@
+# Pytest regression coverage for models. Fixtures supply the inputs. Tests return no value and
+# report mismatches through assertions.
 """Dedup: the same finding reported by two tools merges into one."""
 from codescope.models import Finding, dedup_findings
 
 
+# Called by test_codescope_finding_wins_tie, test_different_lines_do_not_merge. Inputs: tool, over.
+# Returns Finding result.
 def _finding(tool, **over):
     base = dict(
         tool=tool, rule_id="F401", category="error", severity="Medium",

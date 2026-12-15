@@ -1,5 +1,5 @@
-import moment from "moment"; // R9: deprecated package, actually used below
-
+import moment from "moment"; /* Uses moment and imports both formatDate definitions. Connects the R3 and R9 cases. */ // R9: deprecated package, actually used below
+/** Return a date string for app.js using the deprecated dependency so R9 has usage evidence. */
 export function todayString() {
   return moment().format("YYYY-MM-DD");
 }

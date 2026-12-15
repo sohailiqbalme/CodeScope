@@ -1,3 +1,5 @@
+# Classifies paths and file headers for input discovery so generated and third-party sources stay
+# out of project-owned rules.
 """CodeScope — generic vendored / generated-file detection.
 
 A project often bundles somebody else's code: a ``vendor/`` tree, a
@@ -111,6 +113,7 @@ _BUNDLE_BANNER_RE = re.compile(
     r"|parcelRequire", re.IGNORECASE)
 
 
+# Called by is_vendored. Inputs: rel_path. Returns bool.
 def _is_generated_asset(rel_path: Path) -> bool:
     """Path-only generated/vendored-asset signals (see above)."""
     parts = [part.lower() for part in rel_path.parts]
@@ -180,6 +183,7 @@ _CODE_SUFFIXES = frozenset({
 _LICENSE_NAMES = ("LICENSE", "LICENCE", "COPYING", "NOTICE", "COPYRIGHT")
 
 
+# Called by copyright_holders. Inputs: line. Returns str.
 def _strip_comment_markers(line: str) -> str:
     s = line.strip().lstrip("\ufeff")
     changed = True
@@ -192,6 +196,7 @@ def _strip_comment_markers(line: str) -> str:
     return s
 
 
+# Called by copyright_holders. Inputs: raw. Returns list[str].
 def _split_holders(raw: str) -> list[str]:
     """Individual holder names from one copyright line's remainder."""
     raw = raw.strip(" ,;-")
@@ -217,6 +222,7 @@ def _split_holders(raw: str) -> list[str]:
     return names
 
 
+# Called by is_vendored, _project_holders. Inputs: text_lines, limit. Returns set[str].
 def copyright_holders(text_lines, limit: int = _COPYRIGHT_LINES) -> set[str]:
     """Holder names from the leading lines of one file's text.
 
@@ -232,6 +238,7 @@ def copyright_holders(text_lines, limit: int = _COPYRIGHT_LINES) -> set[str]:
     return holders
 
 
+# Called by is_vendored, _comment_lines. Inputs: path, limit. Returns list[str].
 def _read_head(path: Path, limit: int = _HEADER_LINES) -> list[str]:
     try:
         with path.open(encoding="utf-8", errors="replace") as fh:
@@ -243,6 +250,7 @@ def _read_head(path: Path, limit: int = _HEADER_LINES) -> list[str]:
 _BLOCK_OPENERS = (("/*", "*/"), ('"""', '"""'), ("'''", "'''"))
 
 
+# Called by is_vendored, _project_holders. Inputs: path, limit. Returns list[str].
 def _comment_lines(path: Path, limit: int = _HEADER_LINES) -> list[str]:
     """Comment lines among the file's first *limit* lines.
 
@@ -284,6 +292,7 @@ def _comment_lines(path: Path, limit: int = _HEADER_LINES) -> list[str]:
     return out
 
 
+# Called by is_vendored. Inputs: root_str. Returns frozenset.
 @lru_cache(maxsize=256)
 def _project_holders(root_str: str) -> frozenset:
     """The project's own copyright holders (see module docstring).
@@ -340,6 +349,7 @@ def _project_holders(root_str: str) -> frozenset:
     return frozenset(dominant | spread | license_holders)
 
 
+# Called by is_vendored. Inputs: path. Returns bool.
 def _has_header_marker(path: Path) -> bool:
     head = "\n".join(_comment_lines(path))
     return any(p.search(head) for p in _HEADER_PATTERNS)

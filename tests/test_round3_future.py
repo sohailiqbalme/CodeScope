@@ -1,3 +1,5 @@
+# Pytest regression coverage for future, input. Fixtures supply the inputs. Tests return no value
+# and report mismatches through assertions.
 """F1 regression tests: audit round 3, phase 2, stream C.
 
 Root causes pinned here (all synthetic, both directions):
@@ -24,6 +26,7 @@ from codescope import future
 from codescope import input as input_mod
 
 
+# Called by pytest fixture injection. Inputs: monkeypatch. Returns None. Changes test state.
 @pytest.fixture(autouse=True)
 def _no_network(monkeypatch):
     for client in ("pypi_info", "npm_info", "crates_info",
@@ -31,21 +34,33 @@ def _no_network(monkeypatch):
         monkeypatch.setattr(future, client, lambda pkg: None)
 
 
+# Stage isolated input for this regression case so the bundled project stays unchanged.
+# Called by _used, test_scan_usage_agrees_with_is_used. Inputs: root, rel, text. Returns None.
+# Writes files.
 def _write(root: Path, rel: str, text: str) -> None:
     path = root / rel
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
 
 
+# Called by test_cargo_inline_table_declaration_line,
+# test_pom_line_is_artifact_inside_dependency_block. Inputs: root. Returns {d.name: d for d in
+# future.parse_manifests(root)}.
 def _deps_by_name(root: Path):
     return {d.name: d for d in future.parse_manifests(root)}
 
 
+# Collect analysis results for the fixture so assertions can compare locations and rule decisions.
+# Called by test_imported_dev_dependency_keeps_medium,
+# test_incomplete_warning_names_the_dependency. Inputs: root, warnings. Returns check_dependencies
+# result.
 def _check(root: Path, warnings=None):
     files = input_mod.discover_files(root)
     return future.check_dependencies(root, files, warnings=warnings)
 
 
+# Called by test_imported_dev_dependency_keeps_medium,
+# test_mention_only_dev_dependency_is_unused_low. Inputs: findings, name. Returns list.
 def _f1(findings, name):
     return [f for f in findings
             if f.rule_id == "F1" and name in f.message]
@@ -53,6 +68,7 @@ def _f1(findings, name):
 
 # --- 1. declaration line, not first textual occurrence -------------------
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_package_json_line_is_declaration_not_name_keyword_or_script(
         tmp_path):
     """Project name, a keywords entry and a script value all name
@@ -84,6 +100,7 @@ def test_package_json_line_is_declaration_not_name_keyword_or_script(
     assert deps["delta-lib"].line == 16   # not the script line 8
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_package_json_same_package_runtime_and_dev_lines(tmp_path):
     """The same package declared in both sections (different
     specs) points at each section's own declaration."""
@@ -105,6 +122,7 @@ def test_package_json_same_package_runtime_and_dev_lines(tmp_path):
     assert _deps_by_name(tmp_path)["@scope/scoped-lib"].line == 5
 
 
+# Check that composer line is declaration not name or keyword.
 def test_composer_line_is_declaration_not_name_or_keyword(tmp_path):
     _write(tmp_path, "composer.json", "\n".join([
         "{",                                            # 1
@@ -124,6 +142,7 @@ def test_composer_line_is_declaration_not_name_or_keyword(tmp_path):
     assert deps["vendor/beta-lib"].scope == "dev"
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_cargo_line_is_declaration_in_its_own_table(tmp_path):
     """[package] name, a comment and a feature list mention the
     crates before their dependency tables; the same crate in
@@ -155,6 +174,7 @@ def test_cargo_line_is_declaration_in_its_own_table(tmp_path):
     assert by_key[("delta-crate", "runtime")].line == 14 + 1
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_pyproject_line_is_array_element_in_its_own_group(tmp_path):
     """A comment, the description and an earlier optional group
     carry the same requirement text before the real declaration;
@@ -184,6 +204,7 @@ def test_pyproject_line_is_array_element_in_its_own_group(tmp_path):
     assert _deps_by_name(tmp_path)["gamma-lib"].line == 12
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_pom_line_is_artifact_inside_dependency_block(tmp_path):
     """The project's own artifactId, a property and a plugin name
     the artifact before the dependency block; an exclusion's
@@ -223,12 +244,15 @@ def test_pom_line_is_artifact_inside_dependency_block(tmp_path):
 
 # --- 2. deprecated-but-unused is Low; deprecated-and-used is not ---------
 
+# Called by test_deprecated_severity_by_scope_and_usage. Inputs: name, spec, manifest, scope.
+# Returns Dependency result.
 def _dep(name, spec, manifest="package.json", scope="runtime"):
     return future.Dependency(
         name, future._spec_floor_version(spec), manifest,
         scope=scope, spec=spec)
 
 
+# Check that deprecated severity by scope and usage.
 @pytest.mark.parametrize("scope,used,severity", [
     ("runtime", False, "Low"),
     ("dev", False, "Low"),
@@ -247,6 +271,7 @@ def test_deprecated_severity_by_scope_and_usage(scope, used, severity):
         assert "never imported or otherwise used" in result[0].message
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_mention_only_dev_dependency_is_unused_low(tmp_path):
     """A comment/string mentioning the word is not usage: the
     deprecated devDependency is Low, not Medium 'actually used'.
@@ -267,6 +292,7 @@ def test_mention_only_dev_dependency_is_unused_low(tmp_path):
     assert "actually used" not in findings[0].message
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_imported_dev_dependency_keeps_medium(tmp_path):
     """The other direction: a real import of the same deprecated
     devDependency keeps the dev-capped Medium."""
@@ -283,6 +309,8 @@ def test_imported_dev_dependency_keeps_medium(tmp_path):
 
 # --- 3. usage via scripts / HTML / config --------------------------------
 
+# Called by test_usage_evidence_counts, test_mention_only_is_not_usage. Inputs: tmp_path, pkg,
+# files. Returns bool.
 def _used(tmp_path, pkg, files: dict) -> bool:
     for rel, text in files.items():
         _write(tmp_path, rel, text)
@@ -290,6 +318,7 @@ def _used(tmp_path, pkg, files: dict) -> bool:
     return future.is_used(pkg, rels, tmp_path)
 
 
+# Check that usage evidence counts.
 @pytest.mark.parametrize("pkg,files", [
     # CLI invoked from package.json scripts (direct, npx, path).
     ("cli-lib", {"package.json": json.dumps({
@@ -360,6 +389,7 @@ def test_usage_evidence_counts(tmp_path, pkg, files):
     assert _used(tmp_path, pkg, files) is True
 
 
+# Check that mention only is not usage.
 @pytest.mark.parametrize("pkg,files", [
     # Mentions: comment, string, keyword, name, description.
     ("alpha-lib", {"app.js": "// alpha-lib was removed\n"
@@ -409,6 +439,7 @@ def test_mention_only_is_not_usage(tmp_path, pkg, files):
     assert _used(tmp_path, pkg, files) is False
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_script_used_deprecated_dev_dependency_is_medium(tmp_path,
                                                            monkeypatch):
     """End to end: a deprecated devDependency used only as a CLI
@@ -430,6 +461,7 @@ def test_script_used_deprecated_dev_dependency_is_medium(tmp_path,
     assert "never imported" not in findings[0].message
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_html_used_deprecated_dev_dependency_is_medium(tmp_path,
                                                          monkeypatch):
     """End to end through check_dependencies: discovery does not
@@ -454,6 +486,7 @@ def test_html_used_deprecated_dev_dependency_is_medium(tmp_path,
     assert "actually used" in findings[0].message
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_scan_usage_agrees_with_is_used(tmp_path):
     """Single-pass scan and per-package check agree, including
     the prefix-name case: 'alpha' is not used by an alpha_beta
@@ -479,9 +512,11 @@ def test_scan_usage_agrees_with_is_used(tmp_path):
 
 # --- 4. registry-incomplete warning names the dependency -----------------
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_incomplete_warning_names_the_dependency(tmp_path, monkeypatch):
     """One of two lookups fails: the warning names that package
     (and only that one), with the count."""
+    # Called by local test harness. Inputs: pkg.
     def pypi(pkg):
         if pkg == "missing-lib":
             return None
@@ -500,11 +535,13 @@ def test_incomplete_warning_names_the_dependency(tmp_path, monkeypatch):
     assert "present-lib" not in warnings[0]
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_incomplete_warning_names_budget_skipped(tmp_path, monkeypatch):
     """Budget-skipped lookups are named too, via the parallel
     lookup's incomplete_names out-parameter."""
     import time
 
+    # Called by local test harness. Inputs: pkg. Returns mapping.
     def slow(pkg):
         time.sleep(2)
         return {"latest": "2.0", "yanked": False, "last_release": None}
@@ -521,6 +558,7 @@ def test_incomplete_warning_names_budget_skipped(tmp_path, monkeypatch):
     assert names == ["slow-lib"]
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_incomplete_warning_truncates_long_list_with_count(
         tmp_path, monkeypatch):
     """A long offline list is truncated with its remainder
@@ -536,6 +574,7 @@ def test_incomplete_warning_truncates_long_list_with_count(
     assert "and 5 more" in warnings[0]
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_cargo_inline_table_declaration_line(tmp_path):
     """Inline-table form: the key inside the dependencies
     assignment itself, not an earlier mention."""

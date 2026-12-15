@@ -1,3 +1,5 @@
+# Pytest regression coverage for models, scanner, store. Fixtures supply the inputs. Tests return
+# no value and report mismatches through assertions.
 """Phase 10 streaming / SQLite tests (2026-12-02).
 
 Findings stream to SQLite in batches during the scan instead of
@@ -15,6 +17,8 @@ from codescope import scanner, store
 from codescope.models import Finding
 
 
+# Called by write, test_stored_findings_sequence. Inputs: tool, rule, file, line, message,
+# severity, category. Returns Finding.
 def _finding(tool="ruff", rule="F401", file="a.py", line=1,
              message="msg", severity="Low", category="warning") -> Finding:
     return Finding(tool=tool, rule_id=rule, category=category,
@@ -22,18 +26,23 @@ def _finding(tool="ruff", rule="F401", file="a.py", line=1,
                    message=message)
 
 
+# Called by test_stored_findings_sequence, test_counts_uses_covering_index. Inputs: tmp_path, name.
+# Returns tuple.
 def _db(tmp_path: Path, name="s.db"):
     db = tmp_path / name
     conn = store.init_db(db)
     return db, conn
 
 
+# Select stable identity fields for comparisons independent of result order.
+# Called by test_warm_scan_returns_lazy_findings. Inputs: findings. Returns set.
 def _keys(findings) -> set:
     return {(f.file, f.rule_id, f.line, f.message) for f in findings}
 
 
 # ------------------------------------------------------------ the writer
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_writer_dedups_and_prefers_codescope(tmp_path):
     """Exact duplicates collapse to one row; a codescope finding for
     a key a tool already stored replaces it — in either arrival
@@ -66,6 +75,7 @@ def test_writer_dedups_and_prefers_codescope(tmp_path):
     assert status == ("done", 2)
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_writer_dedups_by_tool_priority(tmp_path):
     """When two tools report the same issue, the winner is the
     fixed tool priority (codescope, then TOOL_KEYS order) — in
@@ -101,6 +111,7 @@ def test_writer_dedups_by_tool_priority(tmp_path):
     assert dedup_findings([b, a])[0].tool == "trivy"
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_writer_discard_deletes_partial_findings(tmp_path):
     """A cancelled / failed scan leaves no partial findings behind
     and its scan row says so."""
@@ -122,6 +133,7 @@ def test_writer_discard_deletes_partial_findings(tmp_path):
     assert error == "Scan cancelled."
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_writer_flushes_by_batch_size(tmp_path):
     """Rows reach SQLite in batches (batch_size), not one commit per
     finding and not one giant commit at the end."""
@@ -144,6 +156,7 @@ def test_writer_flushes_by_batch_size(tmp_path):
 
 # --------------------------------------------------------- lazy findings
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_stored_findings_sequence(tmp_path):
     """len / indexing / slicing / iteration / counts all read from
     SQLite in pages — no materialisation."""
@@ -166,6 +179,7 @@ def test_stored_findings_sequence(tmp_path):
         stored[1200]
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_counts_uses_covering_index(tmp_path):
     """counts() answers severity + category from the covering index
     (scan_id, severity, category) — one GROUP BY, no full table
@@ -197,6 +211,7 @@ def test_counts_uses_covering_index(tmp_path):
     assert "TEMP B-TREE" not in plan_text, plan_text
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_warm_scan_returns_lazy_findings(tmp_path, monkeypatch):
     """A warm scan returns a StoredFindings (not a 1.9 GB list):
     len + iteration work and the keys match the cold scan."""
@@ -220,6 +235,7 @@ def test_warm_scan_returns_lazy_findings(tmp_path, monkeypatch):
 
 # ------------------------------------------------------- concurrency (WAL)
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_concurrent_reads_and_writes_do_not_corrupt(tmp_path):
     """A writer thread streaming findings while reader threads
     iterate + count and a third thread writes jobs: no
@@ -231,6 +247,8 @@ def test_concurrent_reads_and_writes_do_not_corrupt(tmp_path):
     errors: list[Exception] = []
     stop = threading.Event()
 
+    # Stage isolated input for this regression case so the bundled project stays unchanged.
+    # Called by local test harness. Returns None.
     def write():
         try:
             for batch in range(20):
@@ -242,6 +260,7 @@ def test_concurrent_reads_and_writes_do_not_corrupt(tmp_path):
         finally:
             stop.set()
 
+    # Called by local test harness. Returns None.
     def read():
         try:
             while not stop.is_set():
@@ -253,6 +272,7 @@ def test_concurrent_reads_and_writes_do_not_corrupt(tmp_path):
         except Exception as exc:  # noqa: BLE001 — collected, asserted
             errors.append(exc)
 
+    # Called by local test harness. Returns None.
     def jobs():
         try:
             for i in range(20):
@@ -292,6 +312,7 @@ def test_concurrent_reads_and_writes_do_not_corrupt(tmp_path):
 
 # ------------------------------------------------------------- migration
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_shared_cache_survives_concurrent_tool_access(tmp_path):
     """Four pool threads sharing one tool Cache (lookups + stores,
     like Track B) while the main thread streams big-message
@@ -310,6 +331,7 @@ def test_shared_cache_survives_concurrent_tool_access(tmp_path):
     errors: list[Exception] = []
     stop = threading.Event()
 
+    # Called by local test harness. Inputs: n. Returns None.
     def tool_thread(n: int):
         try:
             for i in range(30):
@@ -324,6 +346,8 @@ def test_shared_cache_survives_concurrent_tool_access(tmp_path):
         except Exception as exc:  # noqa: BLE001 — collected, asserted
             errors.append(exc)
 
+    # Stage isolated input for this regression case so the bundled project stays unchanged.
+    # Called by local test harness. Returns None.
     def write():
         try:
             for batch in range(10):
@@ -351,6 +375,7 @@ def test_shared_cache_survives_concurrent_tool_access(tmp_path):
 
 # ------------------------------------------------------------- migration
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_store_schema_v3_migrates_without_losing_history(tmp_path):
     """A v1-style DB (no jobs / error columns, old cache tables)
     gains the Phase 10 schema on open and keeps its scans."""

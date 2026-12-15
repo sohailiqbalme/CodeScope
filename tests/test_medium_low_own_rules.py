@@ -1,3 +1,5 @@
+# Pytest regression coverage for input, rules, symbol_table. Fixtures supply the inputs. Tests
+# return no value and report mismatches through assertions.
 """Regression tests for the 2026-12-12 medium/low audit (own rules).
 
 Round 2 verified every Medium/Low finding on 6 repos. The own-rule
@@ -24,18 +26,26 @@ from codescope import input as input_mod
 from codescope import rules, symbol_table
 
 
+# Stage isolated input for this regression case so the bundled project stays unchanged.
+# Called by test_b5_test_fixture_capped_low, test_r10_v10_and_template_literal. Inputs: root, name,
+# text. Returns None. Writes files.
 def _write(root: Path, name: str, text: str) -> None:
     path = root / name
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
 
 
+# Collect analysis results for the fixture so assertions can compare locations and rule decisions.
+# Called by test_b5_test_fixture_capped_low, test_r10_v10_and_template_literal. Inputs: root.
+# Returns run_all result.
 def _run(root: Path):
     files = input_mod.discover_files(root)
     table = symbol_table.build(root, files)
     return rules.run_all(root, files, table)
 
 
+# Called by test_b5_test_fixture_capped_low, test_r10_v10_and_template_literal. Inputs: findings,
+# rule_id, file. Returns list.
 def _ids(findings, rule_id, file=None):
     return [
         f for f in findings
@@ -49,6 +59,7 @@ def _ids(findings, rule_id, file=None):
 # ---------------------------------------------------------------------------
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r3_decorated_route_and_task_do_not_fire(tmp_path):
     """A decorated view and a decorated task with the same name,
     reached qualified (tasks.add), hide nothing."""
@@ -63,6 +74,7 @@ def test_r3_decorated_route_and_task_do_not_fire(tmp_path):
     assert not _ids(_run(tmp_path), "R3")
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r3_undecorated_connected_duplicate_still_fires(tmp_path):
     """The same shape without decorators is a real duplicate when
     the import actually binds the duplicated name: the star import
@@ -80,6 +92,7 @@ def test_r3_undecorated_connected_duplicate_still_fires(tmp_path):
     assert len(r3) == 1 and r3[0].severity == "Medium", r3
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r3_private_python_helper_does_not_fire(tmp_path):
     """An underscore-private helper that nobody imports by name is
     module-private; a same-named private helper in a connected
@@ -94,6 +107,7 @@ def test_r3_private_python_helper_does_not_fire(tmp_path):
     assert not _ids(_run(tmp_path), "R3")
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r3_private_helper_in_dunder_all_still_fires(tmp_path):
     """A private name listed in __all__ is public API by declaration:
     a star import really binds it in the importer's namespace, so
@@ -112,6 +126,7 @@ def test_r3_private_helper_in_dunder_all_still_fires(tmp_path):
     assert len(r3) == 1 and r3[0].severity == "Medium", r3
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r3_non_exported_js_helper_does_not_fire(tmp_path):
     """A non-exported JS function can never be imported, so it can
     never enter the importing file's namespace."""
@@ -126,6 +141,7 @@ def test_r3_non_exported_js_helper_does_not_fire(tmp_path):
     assert not _ids(_run(tmp_path), "R3")
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r3_exported_js_duplicate_still_fires(tmp_path):
     """The exported version of the same shape, with the import
     actually binding the duplicated name: import {formatDate}
@@ -143,6 +159,7 @@ def test_r3_exported_js_duplicate_still_fires(tmp_path):
     assert len(r3) == 1 and r3[0].severity == "Medium", r3
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r3_shared_importer_still_fires(tmp_path):
     """Importing the same name from two files really does hide one
     definition in the importer, decorated or not."""
@@ -160,6 +177,7 @@ def test_r3_shared_importer_still_fires(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r10_own_route_definition_does_not_fire(tmp_path):
     """app.use('/api/v1', ...) defines the project's own route;
     there is no external v1 API and no invented sunset."""
@@ -170,6 +188,7 @@ def test_r10_own_route_definition_does_not_fire(tmp_path):
     assert not _ids(_run(tmp_path), "R10")
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r10_test_data_string_does_not_fire(tmp_path):
     """'/v1' as test data is not an API call."""
     _write(tmp_path, "tests/paths.test.js",
@@ -178,6 +197,7 @@ def test_r10_test_data_string_does_not_fire(tmp_path):
     assert not _ids(_run(tmp_path), "R10")
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r10_absolute_v1_url_still_fires_medium(tmp_path):
     """Fetching an absolute /v1/ URL on a real host in production
     is the true shape: Medium, no context label. (A reserved
@@ -192,6 +212,7 @@ def test_r10_absolute_v1_url_still_fires_medium(tmp_path):
     assert "context: severity capped" not in r10[0].message
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r10_absolute_v1_url_in_test_dropped_production_fires(tmp_path):
     """The same absolute URL on a real host in a test file is
     dropped entirely by design — a reproduced payload or fixture
@@ -210,6 +231,7 @@ def test_r10_absolute_v1_url_in_test_dropped_production_fires(tmp_path):
     assert "context: severity capped" not in r10[0].message
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r10_v10_and_template_literal(tmp_path):
     """/v10/ is not /v1/; a template-literal absolute /v1/ URL is."""
     _write(tmp_path, "app.js",
@@ -227,6 +249,7 @@ def test_r10_v10_and_template_literal(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r5_default_parameter_value_is_a_use(tmp_path):
     """function f(cb = helper): helper is used, not dead. A truly
     uncalled function in the same file still fires."""
@@ -241,6 +264,7 @@ def test_r5_default_parameter_value_is_a_use(tmp_path):
     assert [f for f in r5 if "genuinelyDead" in f.message], r5
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r5_variable_object_array_and_export_uses(tmp_path):
     """const alias = helper, {cb: helper}, [helper] and
     export {helper} are all uses."""
@@ -257,6 +281,7 @@ def test_r5_variable_object_array_and_export_uses(tmp_path):
     assert not _ids(_run(tmp_path), "R5")
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r5_exported_const_arrow_is_not_dead(tmp_path):
     """export const helper = () => ... is public surface even when
     nothing inside the project calls it."""
@@ -268,6 +293,7 @@ def test_r5_exported_const_arrow_is_not_dead(tmp_path):
     assert [f for f in r5 if "deadLocal" in f.message], r5
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r5_python_default_parameter_value_is_a_use(tmp_path):
     """The Python form of the same shape (already worked; pinned)."""
     _write(tmp_path, "app.py",
@@ -287,6 +313,7 @@ def test_r5_python_default_parameter_value_is_a_use(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_b5_test_fixture_capped_low(tmp_path):
     """Unreachable code in a deliberate test fixture: Low, labelled.
     The same shape in production stays Medium, unlabelled."""
@@ -304,6 +331,7 @@ def test_b5_test_fixture_capped_low(tmp_path):
     assert "context: severity capped" not in production[0].message
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r1_high_capped_in_tests_full_in_production(tmp_path):
     """A High own-rule finding caps the same way (R1 here)."""
     _write(tmp_path, "tests/test_client.py",
@@ -319,6 +347,7 @@ def test_r1_high_capped_in_tests_full_in_production(tmp_path):
     assert "context: severity capped" not in prod_r1[0].message
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_example_and_docs_contexts_cap(tmp_path):
     """Example and docs contexts cap with their own labels."""
     _write(tmp_path, "examples/demo.py",
@@ -335,6 +364,7 @@ def test_example_and_docs_contexts_cap(tmp_path):
         in by_file["docs/guide.py"].message
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r5_already_low_not_labelled_as_capped(tmp_path):
     """R5 is Low by design; in example context it must not claim to
     have been capped (that label would be false information)."""
@@ -345,6 +375,7 @@ def test_r5_already_low_not_labelled_as_capped(tmp_path):
     assert "context: severity capped" not in r5[0].message
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_syntax_capped_low_in_test_critical_in_production(tmp_path):
     """An unparseable file in test context caps at Low, labelled
     (intentional placeholder fixtures); the identical breakage in

@@ -1,3 +1,5 @@
+# Pytest regression coverage for future, input. Fixtures supply the inputs. Tests return no value
+# and report mismatches through assertions.
 """Future-error: a deprecated package is flagged High only when used.
 
 Registry lookups are stubbed to None (offline) so these tests never
@@ -11,6 +13,7 @@ import pytest
 from codescope import future, input as input_mod
 
 
+# Called by pytest fixture injection. Inputs: monkeypatch. Returns None. Changes test state.
 @pytest.fixture(autouse=True)
 def _no_network(monkeypatch):
     monkeypatch.setattr(future, "pypi_info", lambda pkg: None)
@@ -20,6 +23,9 @@ def _no_network(monkeypatch):
     monkeypatch.setattr(future, "packagist_info", lambda pkg: None)
 
 
+# Stage isolated input for this regression case so the bundled project stays unchanged.
+# Called by test_deprecated_used_is_high, test_pycrypto_used_is_high_via_alias. Inputs: tmp_path,
+# manifest, code. Returns check_dependencies result. Writes files.
 def _project(tmp_path: Path, manifest: str, code: dict):
     (tmp_path / "requirements.txt").write_text(manifest, encoding="utf-8")
     for name, text in code.items():
@@ -28,6 +34,7 @@ def _project(tmp_path: Path, manifest: str, code: dict):
     return future.check_dependencies(tmp_path, files)
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_deprecated_used_is_high(tmp_path):
     """nose listed AND imported -> one High F1 finding."""
     findings = _project(
@@ -40,6 +47,7 @@ def test_deprecated_used_is_high(tmp_path):
     assert "actually used" in f1[0].message
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_deprecated_listed_but_unused_is_only_low(tmp_path):
     """nose listed but never imported -> Low only, never High."""
     findings = _project(
@@ -52,6 +60,7 @@ def test_deprecated_listed_but_unused_is_only_low(tmp_path):
     assert "never imported" in f1[0].message
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_pycrypto_used_is_high_via_alias(tmp_path):
     """pycrypto listed, imported as Crypto, and used -> High F1."""
     findings = _project(
@@ -63,6 +72,7 @@ def test_pycrypto_used_is_high_via_alias(tmp_path):
     assert f1[0].severity == "High"
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_clean_dependency_has_no_finding(tmp_path):
     """A current, non-deprecated package with no registry data -> no F1."""
     findings = _project(
@@ -72,6 +82,7 @@ def test_clean_dependency_has_no_finding(tmp_path):
     assert [f for f in findings if "pytest" in f.message] == []
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_manifest_in_subdirectory_is_found(tmp_path):
     """F1: a manifest one folder down (a ZIP scan extracts to
     <work>/<project>/, so requirements.txt is
@@ -92,6 +103,7 @@ def test_manifest_in_subdirectory_is_found(tmp_path):
 # --- Regression tests: manifest parsers (2026-12-01, 12-language test) ---
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_parse_pyproject_dependencies(tmp_path):
     """pyproject.toml [project] dependencies parse with versions;
     an environment marker's version is not read as the pin."""
@@ -116,6 +128,7 @@ def test_parse_pyproject_dependencies(tmp_path):
     assert deps["pytest"] == "7.0"
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_parse_cargo_dependencies(tmp_path):
     """Cargo.toml dependency tables parse (string and table form,
     dev-dependencies, target-specific tables); [package] is not a dep."""
@@ -140,6 +153,7 @@ def test_parse_cargo_dependencies(tmp_path):
                     "criterion": "0.5", "libc": "0.2"}
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_parse_gemfile(tmp_path):
     """Gemfile `gem 'name', '~> 1.2'` lines parse; comments ignored."""
     (tmp_path / "Gemfile").write_text(
@@ -154,6 +168,7 @@ def test_parse_gemfile(tmp_path):
     assert deps == {"sinatra": "4.0", "rack": "2.0", "rake": None}
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_parse_composer(tmp_path):
     """composer.json require + require-dev parse; platform packages
     (php, ext-*, lib-*) are not dependencies."""
@@ -168,6 +183,7 @@ def test_parse_composer(tmp_path):
                     "phpunit/phpunit": "10.0"}
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_pyproject_deprecated_used_is_high(tmp_path):
     """F1: a deprecated package declared in pyproject.toml (not
     requirements.txt) and imported in code is still High — jinja
@@ -186,6 +202,7 @@ def test_pyproject_deprecated_used_is_high(tmp_path):
     assert f1[0].severity == "High"
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_cargo_clean_dependency_has_no_finding(tmp_path):
     """F1: a normal Cargo.toml dependency with no registry data
     produces no finding — the check fails open, it must not invent
@@ -204,6 +221,8 @@ def test_cargo_clean_dependency_has_no_finding(tmp_path):
 # Packagist (see the multi-language test report).
 
 
+# Called by test_crates_outdated_fires, test_rubygems_outdated_fires. Inputs: monkeypatch, clients.
+# Returns None. Changes test state.
 def _registry(monkeypatch, **clients):
     """Stub registry clients with canned latest-version answers
     (or None to simulate a failed lookup)."""
@@ -214,6 +233,7 @@ def _registry(monkeypatch, **clients):
             monkeypatch.setattr(future, name, lambda pkg, a=answer: dict(a))
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_crates_outdated_fires(tmp_path, monkeypatch):
     """F1: a Cargo dependency pinned behind the crates.io latest
     version fires (ripgrep's 52 Cargo deps used to give 0 F1)."""
@@ -230,6 +250,7 @@ def test_crates_outdated_fires(tmp_path, monkeypatch):
     assert "1.0.229" in f1[0].message
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_crates_current_has_no_finding(tmp_path, monkeypatch):
     """F1: a Cargo dependency already at the latest version is clean."""
     _registry(monkeypatch, crates_info={
@@ -243,6 +264,7 @@ def test_crates_current_has_no_finding(tmp_path, monkeypatch):
     assert [f for f in findings if "serde" in f.message] == []
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_rubygems_outdated_fires(tmp_path, monkeypatch):
     """F1: a Gemfile gem pinned behind the RubyGems latest fires."""
     _registry(monkeypatch, rubygems_info={
@@ -258,6 +280,7 @@ def test_rubygems_outdated_fires(tmp_path, monkeypatch):
     assert "3.2.9" in f1[0].message
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_packagist_outdated_and_abandoned(tmp_path, monkeypatch):
     """F1: a composer dependency pinned behind the Packagist latest
     fires; an abandoned package fires the deprecated check instead."""
@@ -287,6 +310,7 @@ def test_packagist_outdated_and_abandoned(tmp_path, monkeypatch):
     assert "abandoned" in f1[0].message.lower()
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_registry_failure_fails_open(tmp_path, monkeypatch):
     """F1: a registry lookup that returns None (network down, 404,
     unknown package) produces no finding — never an invented one."""
@@ -302,6 +326,7 @@ def test_registry_failure_fails_open(tmp_path, monkeypatch):
     assert [f for f in findings if f.rule_id == "F1"] == []
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_version_tuple_strips_leading_v(tmp_path):
     """Packagist versions can carry a leading 'v' ('v4.16.0');
     the 'v' is not part of the number."""

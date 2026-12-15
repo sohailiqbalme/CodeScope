@@ -1,3 +1,5 @@
+# Runs enabled external programs on a working copy. Returns captured reports, elapsed time and skip
+# reasons for scanner and normalizer.
 """CodeScope — external tool runners.
 
 Runs each of the 7 free tools ONCE on the whole working copy via subprocess
@@ -123,6 +125,7 @@ from contextlib import nullcontext
 from pathlib import Path
 
 from .config import (
+    TRIVY_DB_DIR,
     GITLEAKS_PER_FILE_MAX,
     OSV_CACHE_TTL_SECONDS,
     OSV_OFFLINE,
@@ -183,6 +186,7 @@ TOOL_CONFIG_FILES = {
 SEMGREP_RULESET_URL = "https://semgrep.dev/c/auto"
 
 
+# Used by _run_key.
 class ToolCancelled(Exception):
     """Raised when a tool run is cancelled (user cancel / watchdog).
 
@@ -191,11 +195,13 @@ class ToolCancelled(Exception):
     ScanCancelled.
     """
 
+    # Inputs: reason. Returns None. Updates instance state.
     def __init__(self, reason: str = "cancelled"):
         super().__init__(f"tool run {reason}")
         self.reason = reason
 
 
+# Used by run_all.
 class ToolRunHandle:
     """Live subprocesses of one run_all() call + the cancel signal.
 
@@ -208,20 +214,26 @@ class ToolRunHandle:
     waiting for the tool to finish.
     """
 
+    # Returns None. Updates instance state.
     def __init__(self):
         self.cancel_event = threading.Event()
         self.cancel_reason = "cancelled"
         self._procs: set[subprocess.Popen] = set()
         self._lock = threading.Lock()
 
+    # Returns bool.
     @property
     def cancelled(self) -> bool:
         return self.cancel_event.is_set()
 
+    # Make the running process visible to a concurrent cancellation request.
+    # Called by _run_one. Inputs: proc. Returns None.
     def register(self, proc: subprocess.Popen) -> None:
         with self._lock:
             self._procs.add(proc)
 
+    # Retire the process handle so a later cancellation cannot target a finished tool.
+    # Called by _run_one. Inputs: proc. Returns None.
     def unregister(self, proc: subprocess.Popen) -> None:
         with self._lock:
             self._procs.discard(proc)
@@ -231,6 +243,7 @@ class ToolRunHandle:
         with self._lock:
             return [p.pid for p in self._procs if p.poll() is None]
 
+    # Inputs: reason. Returns None. Updates instance state.
     def cancel(self, reason: str = "cancelled") -> None:
         """Signal cancellation and kill every live tool subprocess."""
         self.cancel_reason = reason
@@ -243,6 +256,8 @@ class ToolRunHandle:
         # thread, so cancel() itself never blocks the caller.
         survivors = [p for p in procs if p.poll() is None]
         if survivors:
+            # Escalate cancellation for tools that outlive the grace period.
+            # Returns None.
             def _force_kill():
                 time.sleep(3)
                 for proc in survivors:
@@ -252,6 +267,7 @@ class ToolRunHandle:
             threading.Thread(target=_force_kill, daemon=True).start()
 
 
+# Called by cancel, _run_one. Inputs: proc, force. Returns None. Starts a process.
 def _kill_proc(proc: subprocess.Popen, force: bool = False) -> None:
     """Kill a process group (SIGTERM, or SIGKILL when force=True).
 
@@ -259,6 +275,16 @@ def _kill_proc(proc: subprocess.Popen, force: bool = False) -> None:
     killing the group also kills grandchildren (semgrep-core,
     trivy's helpers) instead of orphaning them.
     """
+    if os.name == "nt":
+        # Windows has no killpg. Restrict taskkill to this live tool and its children.
+        if proc.poll() is None:
+            try:
+                subprocess.run(["taskkill.exe", "/PID", str(proc.pid), "/T", "/F"],
+                               capture_output=True, timeout=3, check=True)
+            except (OSError, subprocess.SubprocessError):
+                proc.kill()
+            proc.wait(timeout=3)
+        return
     try:
         sig = signal.SIGKILL if force else signal.SIGTERM
         os.killpg(proc.pid, sig)
@@ -284,6 +310,7 @@ def _kill_proc(proc: subprocess.Popen, force: bool = False) -> None:
                 pass
 
 
+# Called by _run_osv, _run_tool. Inputs: key. Returns str | None.
 def _resolve_binary(key: str) -> str | None:
     """Find the executable for *key*: system PATH first, then the repo venv.
 
@@ -296,13 +323,21 @@ def _resolve_binary(key: str) -> str | None:
     on_path = shutil.which(name)
     if on_path:
         return on_path
-    venv_bin = Path(__file__).resolve().parent.parent / ".venv" / "bin" / name
+    env = Path(__file__).resolve().parent.parent / ".venv"
+    scripts = "Scripts" if os.name == "nt" else "bin"
+    if key == "semgrep":
+        isolated = shutil.which(name, path=str(env / "semgrep" / scripts))
+        if isolated:
+            return isolated
+    venv_bin = env / scripts / (name + ".exe" if os.name == "nt" else name)
     if venv_bin.is_file():
         if os.access(venv_bin, os.X_OK):
             return str(venv_bin)
     return None
 
 
+# Distinguish a structured finding report from an ordinary process failure.
+# Called by _run_one, _run_osv. Inputs: text. Returns bool.
 def _looks_like_json(text: str) -> bool:
     try:
         json.loads(text)
@@ -313,15 +348,18 @@ def _looks_like_json(text: str) -> bool:
 
 # ------------------------------------------------------- semgrep ruleset
 
+# Called by semgrep_ruleset_path. Returns Path.
 def semgrep_ruleset_dir() -> Path:
     """Directory holding the pinned Semgrep ruleset snapshot."""
     return Path.home() / ".cache" / "codescope" / "semgrep"
 
 
+# Called by ensure_semgrep_ruleset, semgrep_ruleset_fingerprint. Returns Path.
 def semgrep_ruleset_path() -> Path:
     return semgrep_ruleset_dir() / "auto.json"
 
 
+# Called by _run_semgrep, tool_versions_fp. Returns str.
 def semgrep_ruleset_fingerprint() -> str:
     """SHA-256 of the snapshot file, or "auto:live" when absent.
 
@@ -335,6 +373,8 @@ def semgrep_ruleset_fingerprint() -> str:
         return "auto:live"
 
 
+# Called by _run_semgrep, update_semgrep_ruleset. Inputs: max_age_days, force. Returns tuple[Path |
+# None, str | None]. Writes files. Raises ValueError.
 def ensure_semgrep_ruleset(max_age_days: int = SEMGREP_RULESET_MAX_AGE_DAYS,
                            force: bool = False) -> tuple[Path | None, str | None]:
     """Return (snapshot path, warning) for the Semgrep auto ruleset.
@@ -406,6 +446,7 @@ def update_semgrep_ruleset() -> dict:
             "warning": warning}
 
 
+# Called by _run_osv, _run_lizard. Inputs: base_versions_fp, tool, project_fps. Returns str.
 def tool_versions_fp(base_versions_fp: str, tool: str,
                      project_fps: dict | None = None) -> str:
     """Cache key fingerprint for one tool: base + tool-specific inputs.
@@ -427,6 +468,7 @@ def tool_versions_fp(base_versions_fp: str, tool: str,
     return digest.hexdigest()
 
 
+# Called by run_all. Inputs: project_fps. Returns str | None.
 def osv_manifest_fingerprint(project_fps: dict | None) -> str | None:
     """One hash for the manifest/lockfile contents OSV-Scanner reads."""
     if not project_fps:
@@ -440,6 +482,7 @@ def osv_manifest_fingerprint(project_fps: dict | None) -> str | None:
     return digest.hexdigest() if found else None
 
 
+# Called by _run_targets. Inputs: config_path, cwd. Returns str.
 def _semgrep_id_prefix(config_path: Path, cwd: Path) -> str:
     """Replicate semgrep's convert_config_id_to_prefix for a local config.
 
@@ -460,6 +503,7 @@ def _semgrep_id_prefix(config_path: Path, cwd: Path) -> str:
     return prefix + "." if prefix else ""
 
 
+# Called by _run_targets. Inputs: stdout, prefix. Returns str.
 def _strip_semgrep_prefix(stdout: str, prefix: str) -> str:
     """Remove the local-config check_id prefix from Semgrep JSON output."""
     if not prefix or not stdout:
@@ -477,6 +521,7 @@ def _strip_semgrep_prefix(stdout: str, prefix: str) -> str:
 
 # ------------------------------------------------------------ trivy DB
 
+# Called by _run_trivy, trivy_db_update. Returns dict | None.
 def trivy_db_info() -> dict | None:
     """The local Trivy vulnerability DB's age, or None if absent.
 
@@ -485,13 +530,15 @@ def trivy_db_info() -> dict | None:
     WITHOUT --skip-db-update); a stale DB (past NextUpdate) is
     reported, never silently served.
     """
-    meta_path = Path.home() / ".cache" / "trivy" / "db" / "metadata.json"
+    meta_path = TRIVY_DB_DIR / "metadata.json"
     try:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     from datetime import datetime, timezone as _tz
 
+    # Normalize the database timestamp to UTC for the freshness comparison.
+    # Called by trivy_db_info. Inputs: value.
     def _parse(value):
         try:
             dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
@@ -535,6 +582,8 @@ def trivy_db_update(timeout: int = 600) -> dict:
 
 # ------------------------------------------------------------ run core
 
+# Called by _run, _run_tool. Inputs: binary, args, root, timeout, handle, usable_stdout. Returns
+# dict. Starts a process.
 def _run_one(binary: str, args: list[str], root: Path, timeout: int,
              handle: ToolRunHandle | None = None,
              usable_stdout: str = "json") -> dict:
@@ -555,10 +604,12 @@ def _run_one(binary: str, args: list[str], root: Path, timeout: int,
             "skipped_reason": f"cancelled ({handle.cancel_reason})",
         }
     try:
+        # Pass argv and a working directory across the process boundary. The child owns its heap
+        # and the parent reads report bytes through pipes.
         proc = subprocess.Popen(
             [binary, *args], cwd=str(root),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, start_new_session=True,
+            text=True, encoding="utf-8", errors="replace", start_new_session=True,
         )
     except OSError as exc:
         return {
@@ -574,6 +625,8 @@ def _run_one(binary: str, args: list[str], root: Path, timeout: int,
     try:
         while True:
             try:
+                # Bound each wait so cancellation and deadlines remain observable while the child
+                # owns the pipe writers.
                 stdout, stderr = proc.communicate(timeout=0.2)
                 break
             except subprocess.TimeoutExpired:
@@ -633,6 +686,8 @@ def _run_one(binary: str, args: list[str], root: Path, timeout: int,
     }
 
 
+# Called by _one, _run_tool. Inputs: binary, root, timeout, handle, target. Returns dict. Removes
+# staged data.
 def _run_gitleaks(binary: str, root: Path, timeout: int,
                   handle: ToolRunHandle | None = None,
                   target: Path | None = None) -> dict:
@@ -687,6 +742,7 @@ def _run_gitleaks(binary: str, root: Path, timeout: int,
             pass
 
 
+# Called by _run_tool. Inputs: binary, root, timeout, handle. Returns dict. Removes staged data.
 def _run_jscpd(binary: str, root: Path, timeout: int,
                handle: ToolRunHandle | None = None) -> dict:
     """jscpd (5.4.3 Rust rewrite): JSON report via --output to a temp dir.
@@ -755,6 +811,7 @@ _BIOME_SKIP_DIRS = frozenset(SCAN_EXCLUDES) | {
 }
 
 
+# Called by _run_biome. Inputs: root. Returns list[str].
 def _biome_targets(root: Path) -> list[str]:
     """Files Biome should check, generated/vendored input excluded.
 
@@ -805,6 +862,7 @@ _BIOME_CHUNK_BYTES = 256 * 1024
 _BIOME_CHUNK_FILES = 100
 
 
+# Called by _run_biome. Inputs: targets, sizes. Returns list[list[str]].
 def _biome_chunks(targets: list[str],
                   sizes: dict[str, int]) -> list[list[str]]:
     """Size-aware Biome chunks (see budget comment above).
@@ -832,6 +890,7 @@ def _biome_chunks(targets: list[str],
     return chunks
 
 
+# Called by _run_tool. Inputs: binary, root, timeout, handle. Returns dict.
 def _run_biome(binary: str, root: Path, timeout: int,
                handle: ToolRunHandle | None = None) -> dict:
     """Biome on explicit targets (see _biome_targets), chunked.
@@ -868,6 +927,7 @@ def _run_biome(binary: str, root: Path, timeout: int,
     deadline = started + timeout
     last_failure: dict | None = None
 
+    # Called by _run_biome. Inputs: chunk. Returns dict | None.
     def run_chunk(chunk: list[str]) -> dict | None:
         """Run one chunk; return a failure result to propagate
         (cancellation), else None. Splits failed multi-file
@@ -945,6 +1005,8 @@ def _run_biome(binary: str, root: Path, timeout: int,
 # through — see its module docstring and DESIGN.md "External-tool
 # severity & context". The tools themselves run unmodified, so
 # production-code detection is undiminished.
+# Construct argument vectors and exclusions without expanding a shell command.
+# Called by _run_tool. Inputs: root. Returns dict[str, tuple[str, list[str]]].
 def _commands(root: Path) -> dict[str, tuple[str, list[str]]]:
     excludes = [a for d in SCAN_EXCLUDES for a in ("--exclude", d)]
     return {
@@ -961,6 +1023,7 @@ def _commands(root: Path) -> dict[str, tuple[str, list[str]]]:
     }
 
 
+# Called by _run_key. Inputs: key, root, timeout, handle. Returns dict.
 def _run_tool(key: str, root: Path, timeout: int,
               handle: ToolRunHandle | None = None) -> dict:
     """Run one tool whole-project and return its standard result dict.
@@ -993,6 +1056,8 @@ def _run_tool(key: str, root: Path, timeout: int,
 
 # ------------------------------------------------------- per-file caching
 
+# Called by _run_lizard, _run_semgrep. Inputs: cache, project_id, tool, versions_fp. Returns
+# set[tuple[str, str]].
 def _cached_file_set(cache, project_id: str, tool: str,
                      versions_fp: str) -> set[tuple[str, str]]:
     """(rel, content_hash) pairs already cached for one tool.
@@ -1017,6 +1082,8 @@ def _cached_file_set(cache, project_id: str, tool: str,
     return {(r[0], r[1]) for r in rows}
 
 
+# Called by _run_lizard, _run_semgrep. Inputs: cache, project_id, tool, versions_fp. Returns
+# dict[tuple[str, str], list].
 def _cached_file_payloads(cache, project_id: str, tool: str,
                           versions_fp: str) -> dict[tuple[str, str], list]:
     """{(rel, content_hash): findings} for one tool, in one query.
@@ -1044,6 +1111,8 @@ def _cached_file_payloads(cache, project_id: str, tool: str,
     return out
 
 
+# Called by _run_key. Inputs: root, timeout, handle, cache, project_id, project_fps, versions_fp.
+# Returns dict.
 def _run_semgrep(root: Path, timeout: int, handle: ToolRunHandle | None,
                  cache=None, project_id: str | None = None,
                  project_fps: dict | None = None,
@@ -1084,6 +1153,8 @@ def _run_semgrep(root: Path, timeout: int, handle: ToolRunHandle | None,
         base_args += ["--max-memory", str(SEMGREP_MAX_MEMORY_MB)]
     base_args += excludes
 
+    # Limit the Semgrep invocation to targets that need fresh evidence.
+    # Called by _run_semgrep. Inputs: targets. Returns dict.
     def _run_targets(targets: list[str]) -> dict:
         result = _run_one(binary, [*base_args, *targets], root, timeout,
                           handle=handle)
@@ -1148,6 +1219,8 @@ def _run_semgrep(root: Path, timeout: int, handle: ToolRunHandle | None,
     return result
 
 
+# Called by _run_key. Inputs: root, timeout, handle, cache, project_id, rule_files, project_fps,
+# versions_fp. Returns dict.
 def _run_lizard(root: Path, timeout: int, handle: ToolRunHandle | None,
                 cache=None, project_id: str | None = None,
                 rule_files=None, project_fps: dict | None = None,
@@ -1220,6 +1293,8 @@ def _run_lizard(root: Path, timeout: int, handle: ToolRunHandle | None,
     return result
 
 
+# Called by _run_key. Inputs: root, timeout, handle, cache, project_id, project_fps, versions_fp.
+# Returns dict.
 def _run_gitleaks_cached(root: Path, timeout: int,
                          handle: ToolRunHandle | None,
                          cache=None, project_id: str | None = None,
@@ -1266,6 +1341,7 @@ def _run_gitleaks_cached(root: Path, timeout: int,
     errors: list[str] = []
     started = time.monotonic()
 
+    # Inputs: rel. Returns tuple.
     def _one(rel: str):
         res = _run_gitleaks(binary, root, timeout, handle=handle,
                             target=root / rel)
@@ -1309,6 +1385,8 @@ def _run_gitleaks_cached(root: Path, timeout: int,
                 len(v) for v in per_file.values())}
 
 
+# Called by _run_key. Inputs: root, timeout, handle, cache, project_id, manifest_fp, versions_fp.
+# Returns dict.
 def _run_osv(root: Path, timeout: int, handle: ToolRunHandle | None,
              cache=None, project_id: str | None = None,
              manifest_fp: str | None = None,
@@ -1345,6 +1423,7 @@ def _run_osv(root: Path, timeout: int, handle: ToolRunHandle | None,
                     "command": "osv-scanner (result from cache)",
                     "cached": True, "cache_ttl_seconds": OSV_CACHE_TTL_SECONDS}
 
+    # Called by _run_osv. Inputs: args. Returns result.
     def _run(args):
         result = _run_one(binary, args, root, timeout, handle=handle)
         result["command"] = " ".join([BINARIES["osv"], *args])
@@ -1399,6 +1478,7 @@ _TRIVY_REMOTE_FAILURE_RE = re.compile(
     re.IGNORECASE)
 
 
+# Called by _run_trivy. Inputs: result. Returns bool.
 def _trivy_remote_failure(result: dict) -> bool:
     """True when a failed Trivy run died on remote resolution."""
     if result.get("ok") or _looks_like_json(result.get("stdout") or ""):
@@ -1410,6 +1490,7 @@ def _trivy_remote_failure(result: dict) -> bool:
         result.get("stderr") or ""))
 
 
+# Called by _run_key. Inputs: root, timeout, handle. Returns dict.
 def _run_trivy(root: Path, timeout: int, handle: ToolRunHandle | None) -> dict:
     """Trivy whole-project, with --skip-db-update when a DB exists.
 
@@ -1464,6 +1545,7 @@ def _run_trivy(root: Path, timeout: int, handle: ToolRunHandle | None) -> dict:
     return result
 
 
+# Called by _run_key. Inputs: root, timeout, handle, project_id. Returns dict.
 def _run_ruff(root: Path, timeout: int, handle: ToolRunHandle | None,
               project_id: str | None = None) -> dict:
     """Ruff with a persistent per-project --cache-dir (Phase 7).
@@ -1491,6 +1573,9 @@ def _run_ruff(root: Path, timeout: int, handle: ToolRunHandle | None,
     return result
 
 
+# Called by scanner.scan. Inputs: root, timeout, profiler, cache, project_id, project_fps,
+# rule_files, manifest_fp, on_event, on_tool_done, handle, workers, enabled_tools, bypass_cache.
+# Returns dict[str, dict].
 def run_all(root, timeout: int = TOOL_TIMEOUT, profiler=None, cache=None,
             project_id: str | None = None, project_fps: dict | None = None,
             rule_files=None, manifest_fp: str | None = None,
@@ -1565,6 +1650,8 @@ def run_all(root, timeout: int = TOOL_TIMEOUT, profiler=None, cache=None,
     versions_fp = effective_cache.versions_fp if effective_cache is not None else ""
     manifest_fp = manifest_fp or osv_manifest_fingerprint(project_fps)
 
+    # Forward the event to the registered observer when one is available.
+    # Called by _run_key. Inputs: tool, event, detail. Returns None.
     def _emit(tool, event, detail=None):
         if on_event is not None:
             try:
@@ -1572,6 +1659,8 @@ def run_all(root, timeout: int = TOOL_TIMEOUT, profiler=None, cache=None,
             except Exception:
                 logger.warning("tool event callback failed for %s", tool)
 
+    # Run the selected adapter under the active cache policy and publish its terminal state.
+    # Inputs: key. Returns dict. Raises ToolCancelled.
     def _run_key(key: str) -> dict:
         # Phase 12: a tool the scan mode does not run is reported as
         # skipped (never executed) — the scanner lists it in the

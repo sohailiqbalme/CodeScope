@@ -1,3 +1,5 @@
+# Pytest regression coverage for input, parser, rules, symbol_table. Fixtures supply the inputs.
+# Tests return no value and report mismatches through assertions.
 """Regression tests for audit round 4 (own rules / parser).
 
 Both directions for every fix: the false shape must stop
@@ -8,6 +10,9 @@ from codescope import input as input_mod
 from codescope import parser, rules, symbol_table
 
 
+# Stage isolated input for this regression case so the bundled project stays unchanged.
+# Called by test_b4_undeclared_import_still_fires, test_syntax_typeof_import_generic_call_parses.
+# Inputs: root, rel, text. Returns path. Writes files.
 def _write(root, rel, text):
     path = root / rel
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -15,6 +20,8 @@ def _write(root, rel, text):
     return path
 
 
+# Called by test_b4_undeclared_import_still_fires,
+# test_b4_argon2_cffi_distribution_satisfies_argon2_import. Inputs: root. Returns list.
 def _b4(root):
     files = input_mod.discover_files(root)
     table = symbol_table.build(root, files)
@@ -24,6 +31,7 @@ def _b4(root):
 
 # ------------------------------------------------------------- B4 alias
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_b4_argon2_cffi_distribution_satisfies_argon2_import(tmp_path):
     """argon2-cffi provides the ``argon2`` top-level package,
     including submodules: declaring it must satisfy both
@@ -45,6 +53,7 @@ def test_b4_argon2_cffi_distribution_satisfies_argon2_import(tmp_path):
         {"some-other-package"})
 
 
+# Check that B4 undeclared import still fires.
 def test_b4_undeclared_import_still_fires(tmp_path):
     _write(tmp_path, "pyproject.toml",
            '[project]\nname = "demo"\nversion = "0.1.0"\n'
@@ -60,6 +69,7 @@ def test_b4_undeclared_import_still_fires(tmp_path):
 
 # ------------------------------------------------------------- SYNTAX TS
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_syntax_typeof_import_generic_call_parses(tmp_path):
     """The Vitest generic-call pattern is valid TS/TSX and must
     not produce SYNTAX (round 4: 4 false Low in test files)."""
@@ -89,6 +99,7 @@ def test_syntax_typeof_import_generic_call_parses(tmp_path):
     assert syntax == []
 
 
+# Check that syntax genuinely broken TS still fires.
 def test_syntax_genuinely_broken_ts_still_fires():
     _tree, error = parser.parse_js(
         "broken.test.tsx", "const value = ;\nfunction broken( {\n")

@@ -1,3 +1,4 @@
+/** Validates repository URLs and ZIP selections. Sends the chosen source, sample and mode back to App through callbacks. */
 import { useRef, useState } from 'react';
 import { MODE_INFO, SCAN_MODES, formatBytes, validateGithubUrl, validateZipFile } from '../api';
 import type { ScanMode } from '../api';
@@ -25,6 +26,10 @@ const SAMPLES = [
   { id: 'sample-deps', label: 'Try sample-deps', hint: 'Project with dependency problems' },
 ];
 
+/**
+ * Validates repository URLs and ZIP selections. Sends the chosen source, sample and mode
+ * back to App through callbacks.
+ */
 export default function InputScreen({ onGithub, onZip, onSample, submitting, submittingSample, mode, onModeChange }: InputScreenProps) {
   const [url, setUrl] = useState('');
   const [urlError, setUrlError] = useState<string | null>(null);
@@ -33,6 +38,9 @@ export default function InputScreen({ onGithub, onZip, onSample, submitting, sub
   const [dragOver, setDragOver] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  /**
+   * Validate a dropped or selected file and store either the candidate or its explanation.
+   */
   function pickZip(file: File | undefined | null) {
     if (!file) return;
     const problem = validateZipFile(file);
@@ -45,6 +53,9 @@ export default function InputScreen({ onGithub, onZip, onSample, submitting, sub
     setZipFile(file);
   }
 
+  /**
+   * Validate the address before handing it to the parent submission callback.
+   */
   function submitGithub() {
     const problem = validateGithubUrl(url);
     if (problem) {

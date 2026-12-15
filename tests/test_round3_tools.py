@@ -1,3 +1,5 @@
+# Pytest regression coverage for models, normalizer, scanner, tools, vendored. Fixtures supply the
+# inputs. Tests return no value and report mismatches through assertions.
 """Regression tests for audit round 3, phase 2 stream B
 (external tools / normalizer).
 
@@ -15,6 +17,9 @@ from codescope.models import dedup_findings
 from codescope.vendored import is_vendored
 
 
+# Stage isolated input for this regression case so the bundled project stays unchanged.
+# Called by _repeated_block_files, test_semgrep_go_mechanisms. Inputs: root, rel, text. Returns
+# path. Writes files.
 def _write(root, rel, text):
     path = root / rel
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -22,6 +27,8 @@ def _write(root, rel, text):
     return path
 
 
+# Called by test_biome_getter_return_is_low, test_biome_parse_errors_one_per_file. Inputs: root,
+# diags. Returns normalize result.
 def _biome(root, diags):
     """diags: [(rel, category, severity, line)]"""
     raw = json.dumps({"diagnostics": [{
@@ -35,6 +42,8 @@ def _biome(root, diags):
     return normalizer.normalize("biome", raw, root)
 
 
+# Called by test_semgrep_go_mechanisms, test_semgrep_js_mechanisms. Inputs: root, rel, check_id,
+# severity, line. Returns normalize result.
 def _semgrep(root, rel, check_id, severity="WARNING", line=1):
     raw = json.dumps({"results": [{
         "check_id": check_id,
@@ -45,6 +54,8 @@ def _semgrep(root, rel, check_id, severity="WARNING", line=1):
     return normalizer.normalize("semgrep", raw, root)
 
 
+# Called by test_trivy_k8s_nested_and_cross_tool_dedup,
+# test_semgrep_go_direct_write_static_and_dedup. Inputs: root, items. Returns normalize result.
 def _semgrep_many(root, items):
     raw = json.dumps({"results": [{
         "check_id": check_id, "path": str(root / rel),
@@ -54,6 +65,9 @@ def _semgrep_many(root, items):
     return normalizer.normalize("semgrep", raw, root)
 
 
+# Convert the synthetic clone pairs to findings using the production normalizer.
+# Called by test_jscpd_dist_clone_dropped, test_jscpd_contained_fragment_deduped. Inputs: root,
+# clones. Returns normalize result.
 def _jscpd(root, clones):
     raw = json.dumps({"duplicates": [{
         "firstFile": {"name": str(root / first), "start": first_start},
@@ -63,6 +77,8 @@ def _jscpd(root, clones):
     return normalizer.normalize("jscpd", raw, root)
 
 
+# Called by test_lizard_iife_wrapper_capped_named_kept. Inputs: root, rel, ccn, func, line. Returns
+# normalize result.
 def _lizard(root, rel, ccn, func="work", line=1):
     csv_text = (
         f"40,{ccn},200,1,40,"
@@ -71,6 +87,8 @@ def _lizard(root, rel, ccn, func="work", line=1):
     return normalizer.normalize("lizard", csv_text, root)
 
 
+# Called by _trivy_advisory, test_trivy_dockerfile_dev_image_caps. Inputs: root, results. Returns
+# normalize result.
 def _trivy(root, results):
     return normalizer.normalize(
         "trivy", json.dumps({"Results": results}), root)
@@ -82,6 +100,7 @@ _LOGIC = "".join(f"    total = total + step_{i}(value)\n"
 
 # ------------------------------------------------------------- context
 
+# Check that underscore prefixed context dirs.
 def test_underscore_prefixed_context_dirs(tmp_path):
     assert normalizer.path_context("_examples/rest/go.mod") == "example"
     assert normalizer.path_context("_testdata/cases.json") == "fixture"
@@ -93,6 +112,7 @@ def test_underscore_prefixed_context_dirs(tmp_path):
     assert normalizer.path_context("lib/server.go") is None
 
 
+# Check that examples context caps semgrep and dependency.
 def test_examples_context_caps_semgrep_and_dependency(tmp_path):
     _write(tmp_path, "_examples/hello/main.go",
            'package main\n\nfunc main() { http.ListenAndServe(":3333", r) }\n')
@@ -126,6 +146,7 @@ def test_examples_context_caps_semgrep_and_dependency(tmp_path):
 
 # ---------------------------------------------------- vendored/generated
 
+# Check that vendored generated asset detection.
 def test_vendored_generated_asset_detection(tmp_path):
     cases = {
         "example/App/wwwroot/lib/bootstrap/dist/js/bootstrap.bundle.js": True,
@@ -148,6 +169,7 @@ def test_vendored_generated_asset_detection(tmp_path):
     assert is_vendored(tmp_path, "src/plain.js") is False
 
 
+# Check that biome vendored findings dropped own kept.
 def test_biome_vendored_findings_dropped_own_kept(tmp_path):
     _write(tmp_path, "example/App/wwwroot/lib/jquery/jquery.js",
            "var x = 1;\n")
@@ -161,6 +183,7 @@ def test_biome_vendored_findings_dropped_own_kept(tmp_path):
     assert findings[0].severity == "Medium"
 
 
+# Expected classification for jscpd dist clone: excluded.
 def test_jscpd_dist_clone_dropped(tmp_path):
     body = "".join(f"value = step_{i}(value);\n" for i in range(12))
     _write(tmp_path, "src/lib.js", body)
@@ -173,6 +196,7 @@ def test_jscpd_dist_clone_dropped(tmp_path):
 
 # ---------------------------------------------------------------- biome
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_biome_parse_errors_one_per_file(tmp_path):
     """Superseded phase 2b: parse/IO errors in fixture DATA
     (fuzz resources, placeholder static assets) drop entirely;
@@ -206,6 +230,7 @@ def test_biome_parse_errors_one_per_file(tmp_path):
     assert "test-context" in test_source.message
 
 
+# Check that biome unknown type selector custom elements.
 def test_biome_unknown_type_selector_custom_elements(tmp_path):
     _write(tmp_path, "wwwroot/css/site.css",
            "app {\n  color: red;\n}\nmy-widget {\n  color: blue;\n}\n"
@@ -221,6 +246,7 @@ def test_biome_unknown_type_selector_custom_elements(tmp_path):
     assert len(kept) == 1 and kept[0].severity == "Low"
 
 
+# Expected classification for biome getter return is: Low.
 def test_biome_getter_return_is_low(tmp_path):
     _write(tmp_path, "lib/request.js",
            "get value() {\n  if (this._v) return this._v;\n}\n")
@@ -236,6 +262,7 @@ def test_biome_getter_return_is_low(tmp_path):
 
 # ---------------------------------------------------------------- jscpd
 
+# Expected classification for jscpd docstring only clone: excluded.
 def test_jscpd_docstring_only_clone_dropped(tmp_path):
     shared = "".join(f"    Shared doc line {i}.\n" for i in range(6))
     own_a = "".join(f"    Alpha detail {i}.\n" for i in range(6))
@@ -247,6 +274,7 @@ def test_jscpd_docstring_only_clone_dropped(tmp_path):
     assert _jscpd(tmp_path, [("src/a.py", 2, "src/b.py", 2, 13)]) == []
 
 
+# Expected classification for jscpd docstring changelog not: Medium.
 def test_jscpd_docstring_changelog_not_medium(tmp_path):
     changelog = "".join(
         f"    .. versionchanged:: 1.{i}\n"
@@ -261,6 +289,7 @@ def test_jscpd_docstring_changelog_not_medium(tmp_path):
     assert all(f.severity == "Low" for f in findings)
 
 
+# Expected classification for jscpd signature parity low logic: Medium.
 def test_jscpd_signature_parity_low_logic_medium(tmp_path):
     parity = (
         "    @Override\n"
@@ -280,6 +309,7 @@ def test_jscpd_signature_parity_low_logic_medium(tmp_path):
     assert len(kept) == 1 and kept[0].severity == "Medium"
 
 
+# Expected classification for jscpd small code inside doc span is: Low.
 def test_jscpd_small_code_inside_doc_span_is_low(tmp_path):
     doc = "".join(f"     * Documentation line {i}.\n" for i in range(8))
     body = ("    public int check(int value) {\n"
@@ -297,6 +327,7 @@ def test_jscpd_small_code_inside_doc_span_is_low(tmp_path):
     assert len(findings) == 1 and findings[0].severity == "Low"
 
 
+# Expected classification for jscpd shape similarity clone: excluded.
 def test_jscpd_shape_similarity_clone_dropped(tmp_path):
     a = ("    for (Item item : items) {\n"
          "        if (item.isReady()) {\n"
@@ -327,6 +358,7 @@ def test_jscpd_shape_similarity_clone_dropped(tmp_path):
     assert _jscpd(tmp_path, [("src/A.java", 1, "src/B.java", 1, 12)]) == []
 
 
+# Check that jscpd contained fragment deduped.
 def test_jscpd_contained_fragment_deduped(tmp_path):
     body = "".join(f"value = step_{i}(value)\n" for i in range(30))
     _write(tmp_path, "src/a.py", body)
@@ -339,6 +371,7 @@ def test_jscpd_contained_fragment_deduped(tmp_path):
     assert findings[0].severity == "Medium"
 
 
+# Check that jscpd build script boilerplate capped.
 def test_jscpd_build_script_boilerplate_capped(tmp_path):
     body = "".join(f"const step{i} = require('step-{i}');\n"
                    for i in range(12))
@@ -354,6 +387,7 @@ def test_jscpd_build_script_boilerplate_capped(tmp_path):
     assert kept[0].severity == "Medium"
 
 
+# Check that jscpd claimed lines clamped to file.
 def test_jscpd_claimed_lines_clamped_to_file(tmp_path):
     body = "".join(f"value = step_{i}(value)\n" for i in range(12))
     _write(tmp_path, "src/a.py", body)
@@ -365,6 +399,7 @@ def test_jscpd_claimed_lines_clamped_to_file(tmp_path):
 
 # --------------------------------------------------------------- lizard
 
+# Check that lizard iife wrapper capped named kept.
 def test_lizard_iife_wrapper_capped_named_kept(tmp_path):
     _write(tmp_path, "lib.js",
            ";(function() {\n  function inner() {}\n})();\n")
@@ -385,6 +420,7 @@ def test_lizard_iife_wrapper_capped_named_kept(tmp_path):
 
 # -------------------------------------------------------------- semgrep
 
+# Check that semgrep ruby mechanisms.
 def test_semgrep_ruby_mechanisms(tmp_path):
     rule = ("ruby.lang.security.model-attributes-attr-accessible."
             "model-attributes-attr-accessible")
@@ -424,6 +460,7 @@ def test_semgrep_ruby_mechanisms(tmp_path):
     assert len(kept) == 1 and kept[0].severity == "Medium"
 
 
+# Check that semgrep go mechanisms.
 def test_semgrep_go_mechanisms(tmp_path):
     clean = "go.lang.security.filepath-clean-misuse.filepath-clean-misuse"
     _write(tmp_path, "middleware/clean.go",
@@ -464,6 +501,7 @@ def test_semgrep_go_mechanisms(tmp_path):
                     line=7) == []
 
 
+# Check that semgrep go direct write static and dedup.
 def test_semgrep_go_direct_write_static_and_dedup(tmp_path):
     write_rule = ("go.lang.security.audit.xss."
                   "no-direct-write-to-responsewriter."
@@ -492,6 +530,7 @@ def test_semgrep_go_direct_write_static_and_dedup(tmp_path):
     assert findings[0].rule_id == "unescaped-response-write"
 
 
+# Check that semgrep JS mechanisms.
 def test_semgrep_js_mechanisms(tmp_path):
     server = ("problem-based-packs.insecure-transport.js-node."
               "using-http-server.using-http-server")
@@ -544,6 +583,7 @@ def test_semgrep_js_mechanisms(tmp_path):
     assert len(kept) == 1
 
 
+# Check that semgrep python mechanisms.
 def test_semgrep_python_mechanisms(tmp_path):
     jinja = ("python.flask.security.xss.audit.direct-use-of-jinja2."
              "direct-use-of-jinja2")
@@ -587,6 +627,7 @@ def test_semgrep_python_mechanisms(tmp_path):
     assert len(capped) == 1 and capped[0].severity == "Low"
 
 
+# Check that semgrep csharp java mechanisms.
 def test_semgrep_csharp_java_mechanisms(tmp_path):
     span = ("csharp.lang.security.memory.memory-marshal-create-span."
             "memory-marshal-create-span")
@@ -629,6 +670,7 @@ def test_semgrep_csharp_java_mechanisms(tmp_path):
     assert len(kept) == 1 and kept[0].severity == "Medium"
 
 
+# Expected classification for gitleaks docs sample localhost: excluded.
 def test_gitleaks_docs_sample_localhost_dropped(tmp_path):
     value = "A" * 24
     _write(tmp_path, "src/Config/README.md",
@@ -658,6 +700,7 @@ def test_gitleaks_docs_sample_localhost_dropped(tmp_path):
 
 # ---------------------------------------------------------------- trivy
 
+# Check that trivy dockerfile dev image caps.
 def test_trivy_dockerfile_dev_image_caps(tmp_path):
     _write(tmp_path, "Dockerfile",
            "FROM composer:latest\nRUN composer require lib\n")
@@ -689,6 +732,7 @@ def test_trivy_dockerfile_dev_image_caps(tmp_path):
     assert "DS-0026" in by_id
 
 
+# Check that trivy k8s nested and cross tool dedup.
 def test_trivy_k8s_nested_and_cross_tool_dedup(tmp_path):
     _write(tmp_path, "k8s/pod.yaml", "spec:\n  containers: []\n")
     findings = _trivy(tmp_path, [{
@@ -733,6 +777,7 @@ def test_trivy_k8s_nested_and_cross_tool_dedup(tmp_path):
     assert len(merged) == 1 and merged[0].severity == "Low"
 
 
+# Check that trivy advisory alias canonicalised.
 def test_trivy_advisory_alias_canonicalised(tmp_path):
     _write(tmp_path, "go.mod",
            "module example/app\n\nrequire example.com/lib v1.0.0\n")
@@ -773,6 +818,7 @@ def test_trivy_advisory_alias_canonicalised(tmp_path):
 
 # ------------------------------------------------------- silent failure
 
+# Check that tool failure surfaces as skipped reason.
 def test_tool_failure_surfaces_as_skipped_reason(tmp_path):
     failed = tools._run_one(
         sys.executable, ["-c", "import sys; sys.exit(137)"],
@@ -789,6 +835,7 @@ def test_tool_failure_surfaces_as_skipped_reason(tmp_path):
     assert ok["ok"] is True and ok["skipped_reason"] is None
 
 
+# Check that scanner tool failure warning and skipped entry.
 def test_scanner_tool_failure_warning_and_skipped_entry():
     failure = scanner._tool_failure("biome", {
         "ok": False, "returncode": 137,
@@ -818,6 +865,7 @@ def test_scanner_tool_failure_warning_and_skipped_entry():
     ) is None
 
 
+# Check that biome targets exclude generated input.
 def test_biome_targets_exclude_generated_input(tmp_path):
     _write(tmp_path, "src/app.js", "var x = 1;\n")
     _write(tmp_path, "src/site.css", "body { color: red; }\n")
@@ -839,6 +887,9 @@ def test_biome_targets_exclude_generated_input(tmp_path):
 
 # ------------------------------------------------- phase 2b residuals
 
+# Preserve each clone span when constructing the synthetic duplication report.
+# Called by test_jscpd_accessor_parity_low_logic_medium,
+# test_jscpd_enum_boilerplate_low_logic_medium. Inputs: root, clones. Returns normalize result.
 def _jscpd_ends(root, clones):
     """clones: [(first, first_start, first_end, second, second_start,
     second_end)] with each side's real end line, as jscpd reports."""
@@ -855,6 +906,7 @@ def _jscpd_ends(root, clones):
     return normalizer.normalize("jscpd", raw, root)
 
 
+# Expected classification for jscpd header javadoc interface scaffold: excluded.
 def test_jscpd_header_javadoc_interface_scaffold_dropped(tmp_path):
     header = "".join(f"// License line {i} of the shared header.\n"
                      for i in range(12))
@@ -908,6 +960,7 @@ def test_jscpd_header_javadoc_interface_scaffold_dropped(tmp_path):
     assert len(kept) == 1 and kept[0].severity == "Low"
 
 
+# Expected classification for jscpd renamed variable logic kept: Medium.
 def test_jscpd_renamed_variable_logic_kept_medium(tmp_path):
     body_a = (
         "        if (alpha == null) throw new ArgumentNullException(nameof(alpha));\n"
@@ -970,6 +1023,7 @@ def test_jscpd_renamed_variable_logic_kept_medium(tmp_path):
     assert len(kept) == 1 and kept[0].severity == "Medium"
 
 
+# Check that jscpd contained cluster deduped neighbour kept.
 def test_jscpd_contained_cluster_deduped_neighbour_kept(tmp_path):
     body = "".join(f"value = step_{i}(value)\n" for i in range(30))
     _write(tmp_path, "src/a.py", body)
@@ -986,6 +1040,7 @@ def test_jscpd_contained_cluster_deduped_neighbour_kept(tmp_path):
     assert {f.file for f in findings} == {"src/a.py", "src/c.py"}
 
 
+# Expected classification for jscpd accessor parity low logic: Medium.
 def test_jscpd_accessor_parity_low_logic_medium(tmp_path):
     enum_a = (
         "public enum Alpha {\n"
@@ -1023,6 +1078,7 @@ def test_jscpd_accessor_parity_low_logic_medium(tmp_path):
     assert len(kept) == 1 and kept[0].severity == "Medium"
 
 
+# Check that fixture data paths both directions.
 def test_fixture_data_paths_both_directions():
     fixture_data = [
         "test/cgi/assets/folder/test.js",
@@ -1048,6 +1104,7 @@ def test_fixture_data_paths_both_directions():
         assert not normalizer.is_fixture_data_path(path), path
 
 
+# Check that syntax canonical dedup across tools.
 def test_syntax_canonical_dedup_across_tools(tmp_path):
     _write(tmp_path, "src/app.js", "function broken( {\n")
     biome = _biome(tmp_path, [("src/app.js", "parse", "error", 1)])
@@ -1068,6 +1125,8 @@ def test_syntax_canonical_dedup_across_tools(tmp_path):
     assert len(dedup_findings(biome + other)) == 2
 
 
+# Called by test_advisory_ghsa_cve_alias_merge, test_advisory_title_fallback_merge. Inputs: root,
+# ids, aliases, summary, fixed. Returns normalize result.
 def _osv_advisory(root, ids, aliases, summary, fixed="1.0.1"):
     raw = json.dumps({"results": [{
         "source": {"path": str(root / "go.mod")},
@@ -1087,6 +1146,8 @@ def _osv_advisory(root, ids, aliases, summary, fixed="1.0.1"):
     return normalizer.normalize("osv", raw, root)
 
 
+# Called by test_advisory_ghsa_cve_alias_merge, test_advisory_title_fallback_merge. Inputs: root,
+# vuln_id, title, fixed. Returns _trivy result.
 def _trivy_advisory(root, vuln_id, title, fixed="1.0.1"):
     return _trivy(root, [{
         "Target": "go.mod",
@@ -1098,6 +1159,7 @@ def _trivy_advisory(root, vuln_id, title, fixed="1.0.1"):
         }]}])
 
 
+# Check that advisory ghsa cve alias merge.
 def test_advisory_ghsa_cve_alias_merge(tmp_path):
     _write(tmp_path, "go.mod",
            "module example/app\n\nrequire example.com/lib v1.0.0\n")
@@ -1125,6 +1187,7 @@ def test_advisory_ghsa_cve_alias_merge(tmp_path):
     assert len(normalizer.merge_advisory_findings(trivy + other)) == 2
 
 
+# Check that advisory title fallback merge.
 def test_advisory_title_fallback_merge(tmp_path):
     _write(tmp_path, "go.mod",
            "module example/app\n\nrequire example.com/lib v1.0.0\n")
@@ -1146,9 +1209,11 @@ def test_advisory_title_fallback_merge(tmp_path):
         trivy + distinct)) == 2
 
 
+# Check that trivy remote failure offline fallback.
 def test_trivy_remote_failure_offline_fallback(tmp_path, monkeypatch):
     calls = []
 
+    # Called by local test harness. Inputs: binary, args, root, timeout, handle. Returns mapping.
     def fake_run_one(binary, args, root, timeout, handle=None):
         calls.append(args)
         if "--offline-scan" in args:
@@ -1173,6 +1238,7 @@ def test_trivy_remote_failure_offline_fallback(tmp_path, monkeypatch):
     # A non-remote failure does not retry offline.
     calls.clear()
 
+    # Called by local test harness. Inputs: binary, args, root, timeout, handle. Returns mapping.
     def fake_crash(binary, args, root, timeout, handle=None):
         calls.append(args)
         return {"ok": False, "returncode": 1, "stdout": "",
@@ -1185,6 +1251,7 @@ def test_trivy_remote_failure_offline_fallback(tmp_path, monkeypatch):
     assert "trivy_offline_fallback" not in result
 
 
+# Check that biome chunks size aware.
 def test_biome_chunks_size_aware():
     targets = ["a.js", "big.js", "b.js", "c.js"]
     sizes = {"a.js": 1000, "big.js": 600_000, "b.js": 1000,
@@ -1202,6 +1269,7 @@ def test_biome_chunks_size_aware():
     assert [t for chunk in chunks for t in chunk] == many
 
 
+# Check that biome failed file skipped others survive.
 def test_biome_failed_file_skipped_others_survive(tmp_path, monkeypatch):
     _write(tmp_path, "src/good.js", "var x = 1;\n")
     _write(tmp_path, "src/bad.js", "var y = 2;\n")
@@ -1209,6 +1277,7 @@ def test_biome_failed_file_skipped_others_survive(tmp_path, monkeypatch):
         tools, "_biome_targets",
         lambda root: ["src/bad.js", "src/good.js"])
 
+    # Called by local test harness. Inputs: binary, args, root, timeout, handle. Returns mapping.
     def fake_run_one(binary, args, root, timeout, handle=None):
         if "src/bad.js" in args:
             return {"ok": False, "returncode": None, "stdout": "",
@@ -1242,6 +1311,7 @@ def test_biome_failed_file_skipped_others_survive(tmp_path, monkeypatch):
     assert "timeout" in result["skipped_reason"]
 
 
+# Check that vendored own namespace not foreign.
 def test_vendored_own_namespace_not_foreign(tmp_path):
     # Project holder dominates; one file's copyright names an
     # upstream contributor but it declares the project's own
@@ -1264,6 +1334,7 @@ def test_vendored_own_namespace_not_foreign(tmp_path):
 
 # ------------------------------------------- round 3 phase 2c residuals
 
+# Check that biome idiom rules low real bugs keep severity.
 def test_biome_idiom_rules_low_real_bugs_keep_severity(tmp_path):
     _write(tmp_path, "lib/a.js",
            "if (value == null) { use(value); }\n"
@@ -1295,6 +1366,7 @@ def test_biome_idiom_rules_low_real_bugs_keep_severity(tmp_path):
     assert by_rule["lint/security/noGlobalEval"] == "High"
 
 
+# Expected classification for biome use before declaration var low tdz: Medium.
 def test_biome_use_before_declaration_var_low_tdz_medium(tmp_path):
     # var hoisting: legal, deliberate idiom, Low.
     _write(tmp_path, "lib/a.js",
@@ -1317,6 +1389,7 @@ def test_biome_use_before_declaration_var_low_tdz_medium(tmp_path):
     assert len(findings) == 1 and findings[0].severity == "Medium"
 
 
+# Check that biome template curly placeholder dropped defined kept.
 def test_biome_template_curly_placeholder_dropped_defined_kept(tmp_path):
     # Undefined placeholder name: deliberate template for a
     # later substitution pass, not a forgotten backtick.
@@ -1346,6 +1419,7 @@ def test_biome_template_curly_placeholder_dropped_defined_kept(tmp_path):
     assert len(findings) == 1 and findings[0].severity == "Medium"
 
 
+# Check that jscpd misanchored cluster reanchors to impl pair.
 def test_jscpd_misanchored_cluster_reanchors_to_impl_pair(tmp_path):
     logic = "".join(f"        value = step_{i}(value);\n"
                     for i in range(14))
@@ -1380,6 +1454,7 @@ def test_jscpd_misanchored_cluster_reanchors_to_impl_pair(tmp_path):
     assert kept[0].severity == "Medium"
 
 
+# Expected classification for jscpd enum boilerplate low logic: Medium.
 def test_jscpd_enum_boilerplate_low_logic_medium(tmp_path):
     enum_a = (
         "public enum Alpha {\n"
@@ -1416,6 +1491,7 @@ def test_jscpd_enum_boilerplate_low_logic_medium(tmp_path):
     assert len(kept) == 1 and kept[0].severity == "Medium"
 
 
+# Expected classification for jscpd scaffold zero identical substance: excluded.
 def test_jscpd_scaffold_zero_identical_substance_dropped(tmp_path):
     # Class-header scaffold: implements + serialVersionUID are
     # declaration parity, the rest is differing Javadoc.
@@ -1481,11 +1557,16 @@ def test_jscpd_scaffold_zero_identical_substance_dropped(tmp_path):
     assert len(kept) == 1 and kept[0].severity == "Medium"
 
 
+# Check that jscpd contained cluster actual spans only.
 def test_jscpd_contained_cluster_actual_spans_only(tmp_path):
+    # Called by test_jscpd_contained_cluster_actual_spans_only. Inputs: tag, count. Returns join
+    # result.
     def block(tag, count=12):
         return "".join(f"value = {tag}_{i}(value)\n"
                        for i in range(count))
 
+    # Called by test_jscpd_contained_cluster_actual_spans_only. Inputs: blocks. Returns join
+    # result.
     def padded(blocks):
         lines = []
         for start, text in sorted(blocks.items()):
@@ -1534,6 +1615,7 @@ def test_jscpd_contained_cluster_actual_spans_only(tmp_path):
 
 # ------------------------------------------------- phase 2d residuals
 
+# Check that semgrep non literal regexp safe dropped raw kept.
 def test_semgrep_non_literal_regexp_safe_dropped_raw_kept(tmp_path):
     regexp = ("javascript.lang.security.audit.detect-non-literal-regexp."
               "detect-non-literal-regexp")
@@ -1582,6 +1664,8 @@ def test_semgrep_non_literal_regexp_safe_dropped_raw_kept(tmp_path):
     ]
     _write(tmp_path, "src/app.js", "\n".join(lines) + "\n")
 
+    # Called by test_semgrep_non_literal_regexp_safe_dropped_raw_kept. Inputs: marker. Returns next
+    # result.
     def line_of(marker):
         return next(i + 1 for i, text in enumerate(lines)
                     if marker in text)
@@ -1600,12 +1684,16 @@ def test_semgrep_non_literal_regexp_safe_dropped_raw_kept(tmp_path):
     assert all(finding.severity == "Medium" for finding in kept)
 
 
+# Called by test_jscpd_symmetric_tiling_gaps_merge_asymmetric_kept,
+# test_jscpd_cluster_tiling_across_pairs_merges_neighbours_kept. Inputs: root, names, repeats.
+# Returns None.
 def _repeated_block_files(root, names, repeats=10):
     block = "".join(f"value = step_{i}(value)\n" for i in range(12))
     for name in names:
         _write(root, name, block * repeats)
 
 
+# Check that jscpd symmetric tiling gaps merge asymmetric kept.
 def test_jscpd_symmetric_tiling_gaps_merge_asymmetric_kept(tmp_path):
     _repeated_block_files(tmp_path, ["src/a.py", "src/b.py"])
     # Symmetric signature-sized gaps on both sides (12 and 14):
@@ -1631,6 +1719,7 @@ def test_jscpd_symmetric_tiling_gaps_merge_asymmetric_kept(tmp_path):
     assert len(findings) == 2, findings
 
 
+# Check that jscpd cluster tiling across pairs merges neighbours kept.
 def test_jscpd_cluster_tiling_across_pairs_merges_neighbours_kept(
         tmp_path):
     _repeated_block_files(
@@ -1664,6 +1753,7 @@ def test_jscpd_cluster_tiling_across_pairs_merges_neighbours_kept(
     assert len(findings) == 2, findings
 
 
+# Check that jscpd contained clone both sides deduped third copy kept.
 def test_jscpd_contained_clone_both_sides_deduped_third_copy_kept(
         tmp_path):
     _repeated_block_files(
@@ -1697,6 +1787,7 @@ def test_jscpd_contained_clone_both_sides_deduped_third_copy_kept(
 
 # ------------------------------------------- round 3 phase 2e residuals
 
+# Check that biome template compile arg dropped ordinary string kept.
 def test_biome_template_compile_arg_dropped_ordinary_string_kept(tmp_path):
     # The placeholder is the template compiler's input, on
     # purpose, even though `value` is a defined variable.
@@ -1728,6 +1819,7 @@ def test_biome_template_compile_arg_dropped_ordinary_string_kept(tmp_path):
     assert all(f.severity == "Medium" for f in findings)
 
 
+# Expected classification for biome unused read before reassign: excluded.
 def test_biome_unused_read_before_reassign_dropped(tmp_path):
     # Continuation declarators read before a later
     # redeclaration overwrites them (the lodash shape).
@@ -1759,6 +1851,7 @@ def test_biome_unused_read_before_reassign_dropped(tmp_path):
          "error", line) for line in (1, 3, 5)]) == []
 
 
+# Check that biome unused truly unused and lookalikes kept.
 def test_biome_unused_truly_unused_and_lookalikes_kept(tmp_path):
     cases = {
         # Never read at all.

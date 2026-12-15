@@ -1,3 +1,5 @@
+# Pytest regression coverage for input, rules, symbol_table. Fixtures supply the inputs. Tests
+# return no value and report mismatches through assertions.
 """End-to-end rule checks on the real sample repos in samples/.
 
 These prove every planted error in each sample is found by its rule,
@@ -11,6 +13,8 @@ from codescope import rules, symbol_table
 from conftest import SAMPLES_DIR
 
 
+# Collect analysis results for the fixture so assertions can compare locations and rule decisions.
+# Called by test_sample_js_clean_file, test_sample_deps_clean_file. Inputs: name. Returns tuple.
 def _run_sample(name: str):
     root = SAMPLES_DIR / name
     files = input_mod.discover_files(root)
@@ -18,12 +22,16 @@ def _run_sample(name: str):
     return root, rules.run_all(root, files, table)
 
 
+# Check whether the expected rule is present in the fixture results.
+# Called by test_sample_deps_pycrypto_r9, test_sample_js_planted_errors. Inputs: findings, rule_id,
+# file. Returns any result.
 def _has(findings, rule_id, file):
     return any(
         f.rule_id == rule_id and f.file == file for f in findings
     )
 
 
+# Check that sample python planted errors.
 def test_sample_python_planted_errors():
     root, findings = _run_sample("sample-python")
     assert root.is_dir()
@@ -42,12 +50,14 @@ def test_sample_python_planted_errors():
     assert not missing, f"planted errors not found: {missing}\n{findings}"
 
 
+# Check that sample python clean file.
 def test_sample_python_clean_file():
     _, findings = _run_sample("sample-python")
     flagged = [f for f in findings if f.file == "clean.py"]
     assert not flagged, f"clean.py wrongly flagged: {flagged}"
 
 
+# Check that sample JS planted errors.
 def test_sample_js_planted_errors():
     _, findings = _run_sample("sample-js")
     expected = [
@@ -60,12 +70,14 @@ def test_sample_js_planted_errors():
     assert not missing, f"planted errors not found: {missing}\n{findings}"
 
 
+# Check that sample JS clean file.
 def test_sample_js_clean_file():
     _, findings = _run_sample("sample-js")
     flagged = [f for f in findings if f.file == "clean.js"]
     assert not flagged, f"clean.js wrongly flagged: {flagged}"
 
 
+# Check that sample deps planted errors.
 def test_sample_deps_planted_errors():
     _, findings = _run_sample("sample-deps")
     expected = [
@@ -76,6 +88,7 @@ def test_sample_deps_planted_errors():
     assert not missing, f"planted errors not found: {missing}\n{findings}"
 
 
+# Check that sample deps clean file.
 def test_sample_deps_clean_file():
     _, findings = _run_sample("sample-deps")
     flagged = [f for f in findings if f.file == "clean.py"]

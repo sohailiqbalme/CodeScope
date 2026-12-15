@@ -1,3 +1,5 @@
+# Pytest regression coverage for future, input, rules, scan_context, symbol_table. Fixtures supply
+# the inputs. Tests return no value and report mismatches through assertions.
 """Speed programme regression tests (Phases 3/5/6 + hot fixes, 2026-12-01).
 
 Each test pins one fix against its old behaviour:
@@ -29,12 +31,18 @@ from codescope import future, input as input_mod, rules, symbol_table
 from codescope.scan_context import build_scan_context
 
 
+# Stage isolated input for this regression case so the bundled project stays unchanged.
+# Called by _write_chain, test_symbol_table_records_roundtrip. Inputs: root, name, text. Returns
+# None. Writes files.
 def _write(root: Path, name: str, text: str) -> None:
     path = root / name
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
 
 
+# Collect analysis results for the fixture so assertions can compare locations and rule decisions.
+# Called by test_b4_suffix_import_still_resolves,
+# test_r3_shared_importer_fires_and_wrapper_does_not. Inputs: root, kwargs. Returns run_all result.
 def _run(root: Path, **kwargs):
     files = input_mod.discover_files(root)
     table = symbol_table.build(root, files)
@@ -46,6 +54,7 @@ def _run(root: Path, **kwargs):
 # ---------------------------------------------------------------------------
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r3_repeated_name_in_400_files_is_fast_and_exact(tmp_path):
     """R3: `main` defined in 400 files chained by imports.
 
@@ -78,6 +87,7 @@ def test_r3_repeated_name_in_400_files_is_fast_and_exact(tmp_path):
     assert elapsed < 5.0, f"R3 took {elapsed:.2f}s on 400 files (was 6.19s)"
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r3_shared_importer_fires_and_wrapper_does_not(tmp_path):
     """R3: a third file importing the name from both files collides;
     a file importing the name from the other and defining it itself
@@ -103,6 +113,8 @@ def test_r3_shared_importer_fires_and_wrapper_does_not(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+# Called by test_r4_deep_cycle_is_found_once, test_r4_deep_import_chain_does_not_recurse. Inputs:
+# root, n, cycle. Returns None.
 def _write_chain(root: Path, n: int, cycle: bool = False) -> None:
     """n files in an import chain (mod000 -> mod001 -> ...).
 
@@ -118,6 +130,7 @@ def _write_chain(root: Path, n: int, cycle: bool = False) -> None:
         _write(root, f"mod{i:03d}.py", text)
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r4_deep_import_chain_does_not_recurse(tmp_path):
     """R4: a 1,200-file import chain (deeper than the ~1,000-frame
     recursion limit) must not raise RecursionError — and must report
@@ -129,6 +142,7 @@ def test_r4_deep_import_chain_does_not_recurse(tmp_path):
     assert findings == [], f"chain wrongly reported as cycle: {findings[:1]}"
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r4_deep_cycle_is_found_once(tmp_path):
     """R4: a 1,200-file import cycle is found exactly once, with no
     RecursionError."""
@@ -141,6 +155,7 @@ def test_r4_deep_cycle_is_found_once(tmp_path):
     assert "mod000" in findings[0].message
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_run_all_isolates_a_crashing_rule(tmp_path, monkeypatch):
     """One crashing rule must never again discard the other rules'
     findings (the old R4 RecursionError threw away R3's 6,198)."""
@@ -150,6 +165,7 @@ def test_run_all_isolates_a_crashing_rule(tmp_path, monkeypatch):
     files = input_mod.discover_files(tmp_path)
     table = symbol_table.build(tmp_path, files)
 
+    # Called by local test harness. Inputs: _table. Returns None. Raises RuntimeError.
     def _boom(_table):
         raise RuntimeError("simulated rule crash")
 
@@ -167,6 +183,7 @@ def test_run_all_isolates_a_crashing_rule(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_b4_find_spec_cached_per_top_module(tmp_path, monkeypatch):
     """B4: importlib.util.find_spec is called once per distinct top
     module, not once per import (the old code called it per import)."""
@@ -175,6 +192,7 @@ def test_b4_find_spec_cached_per_top_module(tmp_path, monkeypatch):
     calls: list[str] = []
     real_find_spec = importlib.util.find_spec
 
+    # Called by local test harness. Inputs: name, args, kwargs. Returns real_find_spec result.
     def _counting(name, *args, **kwargs):
         calls.append(name)
         return real_find_spec(name, *args, **kwargs)
@@ -196,6 +214,7 @@ def test_b4_find_spec_cached_per_top_module(tmp_path, monkeypatch):
         f"{len(calls)} calls")
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_b4_suffix_import_still_resolves(tmp_path):
     """B4: a dotted import matching a project file by suffix is fine."""
     _write(tmp_path, "pkg/sub/mod.py", "def f():\n    return 1\n")
@@ -210,6 +229,7 @@ def test_b4_suffix_import_still_resolves(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_scan_usage_matches_is_used_including_prefix_names(tmp_path):
     """scan_usage agrees with is_used per dependency — including the
     prefix edge case: a comment mentioning only 'alpha-beta' is not
@@ -234,6 +254,7 @@ def test_scan_usage_matches_is_used_including_prefix_names(tmp_path):
         f"scan_usage {used} != is_used {expected}")
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_registry_lookups_parallel_and_budget(tmp_path, monkeypatch):
     """Registry lookups overlap (thread pool) and respect the stage
     budget: a lookup that never returns is skipped, not waited on."""
@@ -241,15 +262,19 @@ def test_registry_lookups_parallel_and_budget(tmp_path, monkeypatch):
            "aaa==1.0\nbbb==1.0\nccc==1.0\n")
     deps = future.parse_manifests(tmp_path)
 
+    # Called by _lookup. Inputs: name. Returns mapping.
     def _fast(name):
         return {"latest": "2.0", "yanked": False, "last_release": None}
 
+    # Called by _lookup. Inputs: name. Returns mapping.
     def _slow(name):
         time.sleep(3)
         return {"latest": "2.0", "yanked": False, "last_release": None}
 
     calls = {"n": 0}
 
+    # Called by local test harness. Inputs: name. Returns _slow(name) if name == 'bbb' else
+    # _fast(name).
     def _lookup(name):
         calls["n"] += 1
         return _slow(name) if name == "bbb" else _fast(name)
@@ -265,6 +290,7 @@ def test_registry_lookups_parallel_and_budget(tmp_path, monkeypatch):
     assert calls["n"] == 3
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_check_dependencies_reports_incomplete_registries(tmp_path, monkeypatch):
     """An offline registry degrades gracefully: no crash, findings
     still returned, and the incomplete checks are reported."""
@@ -286,6 +312,7 @@ def test_check_dependencies_reports_incomplete_registries(tmp_path, monkeypatch)
 # ---------------------------------------------------------------------------
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_discover_project_single_pass_and_reasons(tmp_path):
     """One traversal returns the rule list, the vendored-included
     list, the total count and the manifests — with an exact reason
@@ -296,9 +323,14 @@ def test_discover_project_single_pass_and_reasons(tmp_path):
     _write(tmp_path, "vendor/lib.py", "def g():\n    return 2\n")
     _write(tmp_path, "sub/requirements.txt", "requests==2.0\n")
     _write(tmp_path, ".venv/lib/code.py", "x = 1\n")
-    os.symlink(str(tmp_path / "app.py"), str(tmp_path / "link.py"))
-    os.symlink("/etc/hostname", str(tmp_path / "outside.py"))
-    os.symlink(str(tmp_path), str(tmp_path / "loop"))
+    try:
+        os.symlink(str(tmp_path / "app.py"), str(tmp_path / "link.py"))
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows denied symbolic link creation (WinError 1314)")
+        raise
+    os.symlink(str(Path(__file__).resolve()), str(tmp_path / "outside.py"))
+    os.symlink(str(tmp_path), str(tmp_path / "loop"), target_is_directory=True)
     _write(tmp_path, "min.js", "var x=" + "1," * 3000 + "2;\n")
     result = input_mod.discover_project(tmp_path)
     assert [p.as_posix() for p in result.files] == [
@@ -329,6 +361,7 @@ def test_discover_project_single_pass_and_reasons(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_parse_once_across_table_and_rules(tmp_path, monkeypatch):
     """With a scan context, each Python/JS file is parsed exactly
     once across the symbol table + SYNTAX + B-rules — and the
@@ -345,10 +378,12 @@ def test_parse_once_across_table_and_rules(tmp_path, monkeypatch):
     counts = {"py": 0, "js": 0}
     real_py, real_js = parser_mod.parse_python, parser_mod.parse_js
 
+    # Called by local test harness. Inputs: args, kwargs. Returns real_py result.
     def _count_py(*args, **kwargs):
         counts["py"] += 1
         return real_py(*args, **kwargs)
 
+    # Called by local test harness. Inputs: args, kwargs. Returns real_js result.
     def _count_js(*args, **kwargs):
         counts["js"] += 1
         return real_js(*args, **kwargs)
@@ -386,6 +421,7 @@ def test_parse_once_across_table_and_rules(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_symbol_table_records_roundtrip(tmp_path):
     """Per-file records are compact + JSON-serialisable, and a table
     rebuilt from them matches the original (rules included)."""
@@ -410,6 +446,7 @@ def test_symbol_table_records_roundtrip(tmp_path):
     assert rebuilt.imports.keys() == table.imports.keys()
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_symbol_table_purge_file_and_reverse_indexes(tmp_path):
     """Purging a deleted file removes its symbols and updates the
     reverse indexes; other files are untouched."""

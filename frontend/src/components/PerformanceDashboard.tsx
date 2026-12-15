@@ -1,3 +1,4 @@
+/** Renders mode coverage, timing, cache and memory data from the selected scan for App and ResultsScreen. */
 import type { ScanResults } from '../api';
 
 interface PerformanceDashboardProps {
@@ -10,22 +11,35 @@ const MODE_LABEL: Record<string, string> = {
   deep: 'Deep',
 };
 
+/**
+ * Format measured milliseconds consistently across short and long stages.
+ */
 function formatMs(ms: number | null | undefined): string {
   if (ms == null) return 'not recorded';
   if (ms < 1000) return `${Math.round(ms)} ms`;
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
+/**
+ * Convert profiler KiB into MiB for the memory display.
+ */
 function formatMib(kib: number | null | undefined): string {
   if (kib == null) return 'not recorded';
   return `${(kib / 1024).toFixed(0)} MiB`;
 }
 
+/**
+ * Scale the byte count for a readable size label without changing the stored count.
+ */
 function formatBytes(n: number | null | undefined): string {
   if (n == null) return 'not recorded';
   return `${n.toLocaleString()} B`;
 }
 
+/**
+ * Renders mode coverage, timing, cache and memory data from the selected scan for App and
+ * ResultsScreen.
+ */
 export default function PerformanceDashboard({ results }: PerformanceDashboardProps) {
   if (results === null) {
     return (

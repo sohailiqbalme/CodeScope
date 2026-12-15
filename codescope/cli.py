@@ -1,3 +1,5 @@
+# Turns command-line options into scanner, fixer, server and maintenance calls. Prints summaries
+# and returns a process status.
 """CodeScope command-line interface (Wave 4).
 
 Usage:
@@ -23,6 +25,8 @@ DEFAULT_DB = "codescope.db"
 DEFAULT_PORT = 8000
 
 
+# Load the scanner lazily so even an incomplete installation can display CLI help.
+# Called by cmd_scan, cmd_rescan.
 def _import_scanner():
     try:
         from . import scanner
@@ -31,6 +35,8 @@ def _import_scanner():
         return None, exc
 
 
+# Keep persistence import failures available for a CLI diagnostic.
+# Called by _resolve_work_dir.
 def _import_store():
     try:
         from . import store
@@ -39,6 +45,7 @@ def _import_store():
         return None, exc
 
 
+# Called by cmd_apply. Inputs: db_path, scan_id. Returns list.
 def _load_findings_from_db(db_path, scan_id):
     """Load one scan's findings as Finding objects, via store or raw SQLite."""
     from .fixer import _load_scan_findings
@@ -47,6 +54,8 @@ def _load_findings_from_db(db_path, scan_id):
     return [Finding.from_dict(r) for r in rows]
 
 
+# Group findings by severity and category and count affected paths only once.
+# Called by cmd_scan. Inputs: findings. Returns tuple.
 def _scan_summary(findings):
     sev = Counter(f.severity for f in findings)
     cat = Counter(f.category for f in findings)
@@ -54,6 +63,7 @@ def _scan_summary(findings):
     return sev, cat, files
 
 
+# Called by CLI dispatch. Inputs: args. Returns int. Prints output.
 def cmd_scan(args) -> int:
     """Run a scan and print a short summary plus the top 10 findings."""
     scanner = _import_scanner()
@@ -132,6 +142,7 @@ def cmd_scan(args) -> int:
     return 0
 
 
+# Called by CLI dispatch. Inputs: args. Returns int. Prints output.
 def cmd_serve(args) -> int:
     """Start the CodeScope API server (FastAPI + uvicorn).
 
@@ -153,6 +164,7 @@ def cmd_serve(args) -> int:
     return 0
 
 
+# Called by cmd_apply, cmd_rescan. Inputs: args, scan_id.
 def _resolve_work_dir(args, scan_id):
     """Work out the working-copy root for a stored scan."""
     if getattr(args, "work_dir", None):
@@ -178,6 +190,7 @@ def _resolve_work_dir(args, scan_id):
     return None
 
 
+# Called by CLI dispatch. Inputs: args. Returns int. Prints output.
 def cmd_apply(args) -> int:
     """Apply the safe fix for one finding from a stored scan."""
     from . import fixer
@@ -224,6 +237,7 @@ def cmd_apply(args) -> int:
     return 0
 
 
+# Called by CLI dispatch. Inputs: args. Returns int. Prints output.
 def cmd_rescan(args) -> int:
     """Re-scan the working copy incrementally and compare with a previous scan.
 
@@ -280,6 +294,7 @@ def cmd_rescan(args) -> int:
     return 0
 
 
+# Called by CLI dispatch. Inputs: args. Returns int. Prints output.
 def cmd_trivy_db_update(args) -> int:
     """Update the Trivy vulnerability DB (Phase 7).
 
@@ -302,6 +317,7 @@ def cmd_trivy_db_update(args) -> int:
     return 0
 
 
+# Called by CLI dispatch. Inputs: args. Returns int. Prints output.
 def cmd_update_semgrep_rules(args) -> int:
     """Refresh the pinned Semgrep ruleset snapshot (Phase 7).
 
@@ -324,6 +340,7 @@ def cmd_update_semgrep_rules(args) -> int:
     return 0
 
 
+# Called by main. Returns argparse.ArgumentParser.
 def build_parser() -> argparse.ArgumentParser:
     """Build the CodeScope argument parser."""
     parser = argparse.ArgumentParser(

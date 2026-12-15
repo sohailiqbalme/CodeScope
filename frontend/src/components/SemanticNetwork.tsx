@@ -1,3 +1,4 @@
+/** Requests symbol nodes and edges from the API and projects selected graph relationships and flags into the inspection view. */
 import { useEffect, useMemo, useState } from 'react';
 import { api } from '../api';
 import type { Finding, SemanticEdge, SemanticNode, SemanticResponse } from '../api';
@@ -29,6 +30,9 @@ const ROW_HEIGHT = 92;
 const NODE_R = 16;
 
 /** Pull every string value out of a flag record, for name matching. */
+/**
+ * Collect the rule markers attached to a symbol for labels and filtering.
+ */
 function flagStrings(rec: Record<string, unknown>): string[] {
   const out: string[] = [];
   for (const v of Object.values(rec)) {
@@ -40,6 +44,9 @@ function flagStrings(rec: Record<string, unknown>): string[] {
   return out;
 }
 
+/**
+ * Build a membership index so repeated graph checks can look up flags directly.
+ */
 function flagNameSet(records: Array<Record<string, unknown>> | undefined): Set<string> {
   const set = new Set<string>();
   for (const rec of records ?? []) {
@@ -53,6 +60,10 @@ interface PlacedNode extends SemanticNode {
   y: number;
 }
 
+/**
+ * Compute display positions from graph records without changing server-side symbol
+ * identities.
+ */
 function layout(nodes: SemanticNode[]): PlacedNode[] {
   const byFile = new Map<string, SemanticNode[]>();
   for (const n of nodes) {
@@ -75,6 +86,9 @@ function layout(nodes: SemanticNode[]): PlacedNode[] {
   return placed;
 }
 
+/**
+ * Render a distinct symbol shape for each node kind using the computed coordinates.
+ */
 function nodeShape(node: PlacedNode, color: string, ring: string | null, muted: boolean) {
   const opacity = muted ? 0.35 : 1;
   const ringProps = ring
@@ -138,6 +152,10 @@ function nodeShape(node: PlacedNode, color: string, ring: string | null, muted: 
   }
 }
 
+/**
+ * Requests symbol nodes and edges from the API and projects selected graph relationships and
+ * flags into the inspection view.
+ */
 export default function SemanticNetwork({ jobId }: SemanticNetworkProps) {
   const [data, setData] = useState<SemanticResponse | null>(null);
   const [fileFilter, setFileFilter] = useState('');
@@ -212,6 +230,9 @@ export default function SemanticNetwork({ jobId }: SemanticNetworkProps) {
     return edges.filter((e) => e.from === selected.id || e.to === selected.id);
   }, [edges, selected]);
 
+  /**
+   * Update the detail pane for the chosen record without re-running the scan.
+   */
   function handleSelect(node: PlacedNode) {
     setSelectedId(node.id);
     setRelated(null);
@@ -223,6 +244,9 @@ export default function SemanticNetwork({ jobId }: SemanticNetworkProps) {
       .finally(() => setRelatedLoading(false));
   }
 
+  /**
+   * Use the import-cycle evidence to distinguish circular edges from ordinary relationships.
+   */
   function edgeIsCircular(e: SemanticEdge): boolean {
     if (e.kind !== 'imports') return false;
     const fromNode = e.from ? byId.get(e.from) : null;

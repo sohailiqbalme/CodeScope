@@ -1,3 +1,5 @@
+# Reads, hashes and parses each requested file once. Shares text, trees and errors with
+# symbol_table and rules until clear releases them.
 """CodeScope — single-pass parse context (speed programme, Phase 5).
 
 One read per file, one parse per file, reused by every later stage.
@@ -47,6 +49,8 @@ __all__ = ["ParsedFile", "ScanContext", "build_scan_context"]
 _PARSEABLE = {".py", ".js", ".jsx", ".ts", ".tsx"}
 
 
+# Fields: rel, language, text, tree, error, sha256.
+# Used by build_scan_context.
 @dataclass
 class ParsedFile:
     """One file's single-pass parse result."""
@@ -59,6 +63,8 @@ class ParsedFile:
     sha256: str | None  # hex digest of the raw bytes (None if unreadable)
 
 
+# Fields: files, parsed, fingerprints, total_bytes.
+# Used by build_scan_context.
 @dataclass
 class ScanContext:
     """The shared parse context for one scan.
@@ -75,6 +81,7 @@ class ScanContext:
     fingerprints: dict[str, str] = field(default_factory=dict)
     total_bytes: int = 0
 
+    # Called by tree, text. Inputs: rel. Returns ParsedFile | None.
     def get(self, rel: str) -> ParsedFile | None:
         """The parse result for *rel*, or None if it was never parsed."""
         return self.parsed.get(rel)
@@ -94,6 +101,7 @@ class ScanContext:
         entry = self.parsed.get(rel)
         return entry.error if entry is not None else None
 
+    # Returns None. Updates instance state.
     def clear(self) -> None:
         """Drop every tree and text, keeping only fingerprints.
 
@@ -109,6 +117,8 @@ class ScanContext:
         self.parsed = {}
 
 
+# Classify a relative path for parser dispatch or leave non-source inputs unclassified.
+# Called by build_scan_context. Inputs: rel. Returns str | None.
 def _language_for(rel: str) -> str | None:
     suffix = Path(rel).suffix.lower()
     if suffix == ".py":
@@ -120,6 +130,7 @@ def _language_for(rel: str) -> str | None:
     return None
 
 
+# Called by scanner.scan. Inputs: root, files, profiler. Returns ScanContext.
 def build_scan_context(root, files, profiler=None) -> ScanContext:
     """Read + fingerprint + parse every file in *files* exactly once.
 
@@ -164,6 +175,8 @@ def build_scan_context(root, files, profiler=None) -> ScanContext:
         hash_ms += (time.monotonic() - t0) * 1000.0
         context.fingerprints[rel] = digest
         context.total_bytes += len(raw)
+        # Hash raw bytes first. Replacement characters let malformed input remain inspectable
+        # without changing the cache identity.
         text = raw.decode("utf-8", errors="replace")
         language = _language_for(rel)
         tree: object | None = None
@@ -178,6 +191,8 @@ def build_scan_context(root, files, profiler=None) -> ScanContext:
                              n_bytes=len(raw))
         elif language in ("javascript", "typescript"):
             t0 = time.monotonic()
+            # Keep the Tree object on ParsedFile while symbol visitors borrow its nodes and byte
+            # ranges.
             parsed, error = parser_mod.parse_js(rel, text)
             tree = parsed
             if profiler is not None:

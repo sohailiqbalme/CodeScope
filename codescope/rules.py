@@ -1,3 +1,5 @@
+# Checks syntax trees and project symbols for local B rules and cross-file R rules. Sends Finding
+# records to scanner.
 """CodeScope rule engine — own compiler rules R1-R10 + B1-B6 + SYNTAX.
 
 Every rule is one small function returning ``list[Finding]``; all
@@ -106,6 +108,8 @@ _ENTRY_POINT_NAMES = {
 _SEVERITY_RANK = {"Low": 0, "Medium": 1, "High": 2, "Critical": 3}
 
 
+# Called by _add_def, visit_Name. Inputs: rule_id, category, severity, file, line, message, fix,
+# col. Returns Finding.
 def _finding(rule_id: str, category: str, severity: str, file: str,
              line: int, message: str, fix: str = "", col: int = 0) -> Finding:
     """Build one own-rule finding, with the context severity cap.
@@ -136,6 +140,7 @@ def _finding(rule_id: str, category: str, severity: str, file: str,
     )
 
 
+# Called by visit_Match, _bound_names_in_block. Inputs: pattern. Returns set[str].
 def _pattern_capture_names(pattern) -> set[str]:
     """Names a ``match`` case pattern binds (capture patterns).
 
@@ -158,6 +163,7 @@ def _pattern_capture_names(pattern) -> set[str]:
     return names
 
 
+# Called by visit_FunctionDef, rule_b1_b2_b3_b5_b6. Inputs: stmts. Returns set[str].
 def _bound_names_in_block(stmts: list[ast.stmt]) -> set[str]:
     """Names bound anywhere in these statements.
 
@@ -220,6 +226,7 @@ def _bound_names_in_block(stmts: list[ast.stmt]) -> set[str]:
     return names
 
 
+# Called by _add_def. Inputs: node. Returns bool.
 def _has_overload_decorator(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     """True when a function is a ``@typing.overload`` variant.
 
@@ -235,6 +242,7 @@ def _has_overload_decorator(node: ast.FunctionDef | ast.AsyncFunctionDef) -> boo
     return False
 
 
+# Called by visit_BinOp, rule_r5_dead_function. Inputs: rel_path. Returns bool.
 def _is_test_file(rel_path: str) -> bool:
     """True for test files (same rule as the jscpd filter)."""
     parts = Path(rel_path).parts
@@ -249,6 +257,8 @@ def _is_test_file(rel_path: str) -> bool:
     )
 
 
+# Read the source evidence used by this analysis pass, keeping decoding policy local.
+# Called by rule_syntax, rule_b1_b2_b3_b5_b6. Inputs: root, rel. Returns str.
 def _read_text(root: Path, rel: str) -> str:
     try:
         return (root / rel).read_text(encoding="utf-8", errors="replace")
@@ -256,10 +266,14 @@ def _read_text(root: Path, rel: str) -> str:
         return ""
 
 
+# Select Python inputs for the AST-based checks.
+# Called by rule_syntax, rule_b1_b2_b3_b5_b6. Inputs: rel. Returns bool.
 def _is_python(rel: str) -> bool:
     return Path(rel).suffix.lower() == ".py"
 
 
+# Select JavaScript-family inputs for the corresponding checks.
+# Called by wraps_dir, importable. Inputs: rel. Returns bool.
 def _is_js(rel: str) -> bool:
     return Path(rel).suffix.lower() in {".js", ".jsx", ".ts", ".tsx"}
 
@@ -269,6 +283,7 @@ def _is_js(rel: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+# Called by run_per_file_rules. Inputs: root, files, context. Returns list[Finding].
 def rule_syntax(root: Path, files: list[str], context=None) -> list[Finding]:
     """SYNTAX: one finding per file that fails to parse.
 
@@ -317,6 +332,7 @@ def rule_syntax(root: Path, files: list[str], context=None) -> list[Finding]:
 # ---------------------------------------------------------------------------
 
 
+# Called by rule_r1_undefined_function. Inputs: table. Returns set[str].
 def _defined_names(table: SymbolTable) -> set[str]:
     """Every function / variable / class name defined anywhere."""
     names = set(table.functions.keys())
@@ -325,6 +341,7 @@ def _defined_names(table: SymbolTable) -> set[str]:
     return names
 
 
+# Called by visit_Call, rule_r1_undefined_function. Inputs: table, file. Returns set[str].
 def _imported_names(table: SymbolTable, file: str) -> set[str]:
     """Names brought into *file* by its import statements.
 
@@ -344,6 +361,7 @@ def _imported_names(table: SymbolTable, file: str) -> set[str]:
     return names
 
 
+# Called by run_cross_file_rules. Inputs: table. Returns list[Finding].
 def rule_r1_undefined_function(table: SymbolTable) -> list[Finding]:
     """R1: a function called here is defined in no file of the project.
 
@@ -377,6 +395,7 @@ def rule_r1_undefined_function(table: SymbolTable) -> list[Finding]:
     return findings
 
 
+# Called by _arity_ok, visit_Call. Inputs: funcdef. Returns int.
 def _max_args(funcdef) -> int:
     """Maximum number of arguments a call to *funcdef* may pass.
 
@@ -392,6 +411,7 @@ def _max_args(funcdef) -> int:
     return funcdef.positional_count + funcdef.kwonly_count
 
 
+# Called by visit_Call, rule_r2_wrong_arg_count. Inputs: site_arg_count, funcdef. Returns bool.
 def _arity_ok(site_arg_count: int, funcdef) -> bool:
     """True if *site_arg_count* fits the definition's arity."""
     if funcdef.has_varargs:
@@ -399,6 +419,7 @@ def _arity_ok(site_arg_count: int, funcdef) -> bool:
     return funcdef.min_args <= site_arg_count <= _max_args(funcdef)
 
 
+# Called by visit_Call, rule_r2_wrong_arg_count. Inputs: funcdef. Returns str.
 def _arity_text(funcdef) -> str:
     if funcdef.has_varargs:
         return f"at least {funcdef.min_args}"
@@ -407,6 +428,7 @@ def _arity_text(funcdef) -> str:
     return f"{funcdef.min_args}-{_max_args(funcdef)}"
 
 
+# Called by run_cross_file_rules. Inputs: table, resolver. Returns list[Finding].
 def rule_r2_wrong_arg_count(table: SymbolTable,
                             resolver: ImportResolver | None = None,
                             ) -> list[Finding]:
@@ -516,6 +538,7 @@ def rule_r2_wrong_arg_count(table: SymbolTable,
     return findings
 
 
+# Called by rule_r2_wrong_arg_count. Inputs: table, files, resolver. Returns dict[str, int].
 def _import_components(table: SymbolTable, files: list[str],
                        resolver: ImportResolver | None = None) -> dict[str, int]:
     """Connected components of the project's local-import graph.
@@ -553,6 +576,7 @@ def _import_components(table: SymbolTable, files: list[str],
     return component
 
 
+# Called by run_cross_file_rules. Inputs: table, resolver. Returns list[Finding].
 def rule_r3_duplicate_definition(table: SymbolTable,
                                  resolver: ImportResolver | None = None,
                                  ) -> list[Finding]:
@@ -681,6 +705,8 @@ def rule_r3_duplicate_definition(table: SymbolTable,
         def_set = set(def_files)
         parent = {f: f for f in def_files}
 
+        # Locate the representative of a connected group for the disjoint-set comparison.
+        # Called by union, rule_r3_duplicate_definition. Inputs: x. Returns str.
         def find(x: str) -> str:
             root = x
             while parent[root] != root:
@@ -689,11 +715,14 @@ def rule_r3_duplicate_definition(table: SymbolTable,
                 parent[x], x = root, parent[x]
             return root
 
+        # Join related definitions into one disjoint set instead of comparing unrelated pairs.
+        # Called by rule_r3_duplicate_definition. Inputs: a, b. Returns None.
         def union(a: str, b: str) -> None:
             ra, rb = find(a), find(b)
             if ra != rb:
                 parent[rb] = ra
 
+        # Called by wraps. Inputs: importer, target. Returns bool.
         def wraps_dir(importer: str, target: str) -> bool:
             # Python wrapper / re-export: the importer brings the
             # name in by name and defines it itself, deliberately.
@@ -704,6 +733,7 @@ def rule_r3_duplicate_definition(table: SymbolTable,
             return target in wrapper_targets.get(importer, {}).get(
                 name, set())
 
+        # Called by rule_r3_duplicate_definition. Inputs: a, b. Returns bool.
         def wraps(a: str, b: str) -> bool:
             return wraps_dir(a, b) or wraps_dir(b, a)
 
@@ -711,6 +741,7 @@ def rule_r3_duplicate_definition(table: SymbolTable,
         for d in top_level:
             defs_by_file.setdefault(d.file, []).append(d)
 
+        # Called by rule_r3_duplicate_definition. Inputs: def_file. Returns bool.
         def importable(def_file: str) -> bool:
             """Can this file's definition of *name* be brought into
             another file's namespace by an import? A module-private
@@ -727,6 +758,7 @@ def rule_r3_duplicate_definition(table: SymbolTable,
                 return name in table.dunder_all_by_file.get(def_file, set())
             return True
 
+        # Called by rule_r3_duplicate_definition. Inputs: def_file. Returns bool.
         def undecorated(def_file: str) -> bool:
             return any(not d.decorated for d in defs_by_file[def_file])
 
@@ -798,6 +830,8 @@ def rule_r3_duplicate_definition(table: SymbolTable,
     return findings
 
 
+# Called by _direct_import_pairs, rule_r3_duplicate_definition. Inputs: table, files, resolver.
+# Returns set[tuple[str, str]].
 def _direct_import_edges(table: SymbolTable,
                          files: list[str],
                          resolver: ImportResolver | None = None,
@@ -833,6 +867,8 @@ def _direct_import_pairs(table: SymbolTable,
     }
 
 
+# Called by rule_r3_duplicate_definition. Inputs: table, files, unguarded_only, resolver,
+# expand_star. Returns dict[str, dict[str, set[str]]].
 def _name_import_targets(table: SymbolTable, files: list[str],
                          unguarded_only: bool,
                          resolver: ImportResolver | None = None,
@@ -881,6 +917,7 @@ def _name_import_targets(table: SymbolTable, files: list[str],
     return targets
 
 
+# Called by run_cross_file_rules. Inputs: table, resolver. Returns list[Finding].
 def rule_r4_circular_import(table: SymbolTable,
                             resolver: ImportResolver | None = None,
                             ) -> list[Finding]:
@@ -964,6 +1001,7 @@ def rule_r4_circular_import(table: SymbolTable,
     return findings
 
 
+# Called by run_cross_file_rules. Inputs: table. Returns list[Finding].
 def rule_r5_dead_function(table: SymbolTable) -> list[Finding]:
     """R5: a top-level function defined in the project is never called
     anywhere — and is not part of the project's public surface.
@@ -1045,6 +1083,7 @@ def rule_r5_dead_function(table: SymbolTable) -> list[Finding]:
     return findings
 
 
+# Called by run_cross_file_rules. Inputs: table. Returns list[Finding].
 def rule_r6_banned_function(table: SymbolTable) -> list[Finding]:
     """R6: a company-banned old function is used; the message names the replacement."""
     findings: list[Finding] = []
@@ -1063,6 +1102,7 @@ def rule_r6_banned_function(table: SymbolTable) -> list[Finding]:
     return findings
 
 
+# Called by run_cross_file_rules. Inputs: table. Returns list[Finding].
 def rule_r7_missing_config_key(table: SymbolTable) -> list[Finding]:
     """R7: config["KEY"] / config.KEY where KEY is not in config.json.
 
@@ -1083,6 +1123,7 @@ def rule_r7_missing_config_key(table: SymbolTable) -> list[Finding]:
     return findings
 
 
+# Called by run_cross_file_rules. Inputs: table. Returns list[Finding].
 def rule_r8_missing_db_table(table: SymbolTable) -> list[Finding]:
     """R8: SQL in code names a table that no schema / migration creates.
 
@@ -1118,6 +1159,7 @@ _R9_IMPORT_ALIASES = {
 }
 
 
+# Called by run_cross_file_rules. Inputs: table. Returns list[Finding].
 def rule_r9_deprecated_package(table: SymbolTable) -> list[Finding]:
     """R9: a deprecated package that is actually imported and used.
 
@@ -1151,6 +1193,7 @@ def rule_r9_deprecated_package(table: SymbolTable) -> list[Finding]:
     return findings
 
 
+# Called by run_cross_file_rules. Inputs: table. Returns list[Finding].
 def rule_r10_old_api_version(table: SymbolTable) -> list[Finding]:
     """R10: code consumes an external API through a /v1/ URL.
 
@@ -1196,9 +1239,11 @@ def rule_r10_old_api_version(table: SymbolTable) -> list[Finding]:
 # ---------------------------------------------------------------------------
 
 
+# Used by rule_b1_b2_b3_b5_b6.
 class _ScopeChecker(ast.NodeVisitor):
     """Check one Python file's scopes for B1, B2, B3, B5, B6."""
 
+    # Inputs: file, table. Returns None. Updates instance state.
     def __init__(self, file: str, table: SymbolTable):
         self.file = file
         self.table = table
@@ -1228,20 +1273,29 @@ class _ScopeChecker(ast.NodeVisitor):
         self._class_depth = 0
 
     # -- scope helpers ------------------------------------------------------
+    # Bind this name only in the active lexical frame.
+    # Called by _add_def, visit_For. Inputs: name. Returns None.
     def _define(self, name: str):
         self.scopes[-1].add(name)
 
+    # Search from the innermost frame outward so a local binding shadows an outer one.
+    # Called by visit_Name. Inputs: name. Returns bool.
     def _is_defined(self, name: str) -> bool:
         return any(name in scope for scope in reversed(self.scopes))
 
+    # Open matching name and definition frames so shadowing does not overwrite the parent.
+    # Called by visit_Lambda, visit_ClassDef. Returns None.
     def _push_scope(self):
         self.scopes.append(set())
         self.scope_defs.append({})
 
+    # Discard both frames together to restore the enclosing definition history.
+    # Called by visit_Lambda, visit_ClassDef. Returns None.
     def _pop_scope(self):
         self.scopes.pop()
         self.scope_defs.pop()
 
+    # Called by visit_Name, visit_Call. Inputs: name. Returns None.
     def _mark_used(self, name: str):
         """Record that *name* was loaded: the innermost scope that
         defines it counts its current definition as used (B2)."""
@@ -1251,6 +1305,9 @@ class _ScopeChecker(ast.NodeVisitor):
                 defs[name] = (record[0], record[1], True, record[3])
                 return
 
+    # Compare live definitions in the same branch before recording the new binding for B2.
+    # Called by visit_ClassDef, visit_FunctionDef. Inputs: node, name. Returns None. Updates
+    # instance state.
     def _add_def(self, node, name: str):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) \
                 and _has_overload_decorator(node):
@@ -1280,9 +1337,15 @@ class _ScopeChecker(ast.NodeVisitor):
         self._define(name)
 
     # -- generic visiting ---------------------------------------------------
+    # Use the AST context to distinguish a reference from a binding.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None.
     def visit_Name(self, node: ast.Name):
         if isinstance(node.ctx, ast.Load):
+            # A real read consumes the earlier definition. A later redefinition need not mean that
+            # the original was lost.
             self._mark_used(node.id)
+            # B1 checks name visibility. An assignment can still have an incompatible annotated
+            # type.
             if not self._is_defined(node.id):
                 self.findings.append(_finding(
                     "B1", "error", "High", self.file, node.lineno,
@@ -1292,6 +1355,9 @@ class _ScopeChecker(ast.NodeVisitor):
                     col=node.col_offset,
                 ))
 
+    # Read the right side before binding its targets so a later definition cannot justify an
+    # earlier use.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None.
     def visit_Assign(self, node: ast.Assign):
         self.visit(node.value)
         if (
@@ -1302,26 +1368,38 @@ class _ScopeChecker(ast.NodeVisitor):
         ):
             for target in node.targets:
                 for name in _assign_target_names(target):
+                    # B6 tracks a literal zero as a warning heuristic. This is not a general
+                    # constant-propagation pass.
                     self.zero_vars.add(name)
         for target in node.targets:
             for name in _assign_target_names(target):
                 self._define(name)
 
+    # Separate the annotated binding from its optional value. The annotation does not enforce a
+    # runtime type here.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None.
     def visit_AnnAssign(self, node: ast.AnnAssign):
         if node.value is not None:
             self.visit(node.value)
         for name in _assign_target_names(node.target):
             self._define(name)
 
+    # Track the value and the target binding for a read-modify-write expression.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None.
     def visit_AugAssign(self, node: ast.AugAssign):
         self.visit(node.value)
         for name in _assign_target_names(node.target):
             self._define(name)
 
+    # Make a walrus binding visible to subsequent expressions in this scope.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None.
     def visit_NamedExpr(self, node: ast.NamedExpr):
         self.visit(node.value)
         self._define(node.target.id)
 
+    # Keep parameters and local definitions inside the function scope while exposing the function
+    # name to its parent.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None.
     def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef):
         self._add_def(node, node.name)
         # Defaults and decorators belong to the enclosing scope.
@@ -1358,6 +1436,8 @@ class _ScopeChecker(ast.NodeVisitor):
 
     visit_AsyncFunctionDef = visit_FunctionDef
 
+    # Separate class-level definitions from module names and method locals.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None. Updates instance state.
     def visit_ClassDef(self, node: ast.ClassDef):
         self._add_def(node, node.name)
         for decorator in node.decorator_list:
@@ -1372,6 +1452,8 @@ class _ScopeChecker(ast.NodeVisitor):
             self._class_depth -= 1
         self._pop_scope()
 
+    # Record names introduced by patterns before inspecting the corresponding case bodies.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None.
     def visit_Match(self, node: ast.Match):
         # Capture patterns bind names in the enclosing scope (see
         # _pattern_capture_names); the pattern's value/class/key
@@ -1394,6 +1476,8 @@ class _ScopeChecker(ast.NodeVisitor):
                 self.visit(case.guard)
             self._check_block(case.body)
 
+    # Limit parameter bindings to the anonymous function body.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None.
     def visit_Lambda(self, node: ast.Lambda):
         self._push_scope()
         for arg in node.args.args + node.args.kwonlyargs:
@@ -1405,6 +1489,8 @@ class _ScopeChecker(ast.NodeVisitor):
         self.visit(node.body)
         self._pop_scope()
 
+    # Keep conditional alternatives distinct when recording bindings and references.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None.
     def visit_If(self, node: ast.If):
         # Each branch gets its own B2 tag: definitions in different
         # branches are alternatives, not duplicates. _check_block also
@@ -1417,6 +1503,8 @@ class _ScopeChecker(ast.NodeVisitor):
         self._check_block(node.orelse)
         self._branch.pop()
 
+    # Distinguish guarded code from its fallback handlers when resolving definitions.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None.
     def visit_Try(self, node: ast.Try | ast.TryStar):
         self._branch.append(("try", id(node)))
         self._check_block(node.body)
@@ -1434,6 +1522,9 @@ class _ScopeChecker(ast.NodeVisitor):
 
     visit_TryStar = visit_Try
 
+    # Confine generator target names to the comprehension so they do not leak into the next
+    # statement.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None.
     def visit_ListComp(self, node):
         self._visit_comprehension(node)
 
@@ -1441,6 +1532,7 @@ class _ScopeChecker(ast.NodeVisitor):
     visit_DictComp = visit_ListComp
     visit_GeneratorExp = visit_ListComp
 
+    # Called by visit_ListComp. Inputs: node. Returns None.
     def _visit_comprehension(self, node):
         self._push_scope()
         for gen in node.generators:
@@ -1456,6 +1548,8 @@ class _ScopeChecker(ast.NodeVisitor):
             self.visit(node.elt)
         self._pop_scope()
 
+    # Use the iterable and target separately so the loop body sees its iteration variables.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None.
     def visit_For(self, node: ast.For | ast.AsyncFor):
         self.visit(node.iter)
         for name in _assign_target_names(node.target):
@@ -1465,6 +1559,8 @@ class _ScopeChecker(ast.NodeVisitor):
 
     visit_AsyncFor = visit_For
 
+    # Bind context manager aliases for the body that consumes them.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None.
     def visit_With(self, node: ast.With | ast.AsyncWith):
         for item in node.items:
             self.visit(item.context_expr)
@@ -1475,20 +1571,27 @@ class _ScopeChecker(ast.NodeVisitor):
 
     visit_AsyncWith = visit_With
 
+    # Account for the optional exception alias in its handler.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None.
     def visit_ExceptHandler(self, node: ast.ExceptHandler):
         if node.name:
             self._define(node.name)
         self.generic_visit(node)
 
+    # Record the visible alias separately from the module being imported.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None.
     def visit_Import(self, node: ast.Import):
         for alias in node.names:
             self._define(alias.asname or alias.name.split(".")[0])
 
+    # Resolve the locally visible name even when the imported symbol was renamed.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None.
     def visit_ImportFrom(self, node: ast.ImportFrom):
         for alias in node.names:
             if alias.name != "*":
                 self._define(alias.asname or alias.name)
 
+    # Called by visit_Call. Inputs: name, line. Returns bool.
     def _call_is_locally_bound(self, name: str, line: int) -> bool:
         """True when the collector recorded a call to *name* on *line*
         as resolving to a local binding (parameter / assignment /
@@ -1499,6 +1602,9 @@ class _ScopeChecker(ast.NodeVisitor):
                 return True
         return False
 
+    # Use the callee form and its arguments to distinguish a direct call from a method or dynamic
+    # dispatch.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None.
     def visit_Call(self, node: ast.Call):
         # B3: same-file wrong argument count (definition in this file).
         func = node.func
@@ -1551,6 +1657,9 @@ class _ScopeChecker(ast.NodeVisitor):
         else:
             self.generic_visit(node)
 
+    # Inspect the divisor for B6 without evaluating the expression. Python already encoded
+    # precedence in the AST.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None.
     def visit_BinOp(self, node: ast.BinOp):
         if isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)):
             divisor = node.right
@@ -1573,6 +1682,7 @@ class _ScopeChecker(ast.NodeVisitor):
                 ))
         self.generic_visit(node)
 
+    # Called by visit_If, visit_Try. Inputs: stmts. Returns None.
     def _check_block(self, stmts: list[ast.stmt]):
         """Visit a statement list; flag statements after a terminator (B5)."""
         terminated = False
@@ -1600,6 +1710,7 @@ class _ScopeChecker(ast.NodeVisitor):
                 terminated = True
 
 
+# Called by visit_For, visit_With. Inputs: node. Returns list[str].
 def _assign_target_names(node) -> list[str]:
     names: list[str] = []
     if isinstance(node, ast.Name):
@@ -1612,6 +1723,7 @@ def _assign_target_names(node) -> list[str]:
     return names
 
 
+# Called by run_per_file_rules. Inputs: root, files, table, context. Returns list[Finding].
 def rule_b1_b2_b3_b5_b6(root: Path, files: list[str],
                       table: SymbolTable, context=None) -> list[Finding]:
     """B1/B2/B3/B5/B6: single-file checks on each Python file's AST.
@@ -1648,6 +1760,7 @@ def rule_b1_b2_b3_b5_b6(root: Path, files: list[str],
 # ---------------------------------------------------------------------------
 
 
+# Called by run_cross_file_rules. Inputs: table, resolver. Returns list[Finding].
 def rule_b4_missing_import(table: SymbolTable,
                            resolver: ImportResolver | None = None,
                            ) -> list[Finding]:
@@ -1711,6 +1824,8 @@ def rule_b4_missing_import(table: SymbolTable,
                 module_stems.add("/".join(parts[i:]))
     spec_cache: dict[str, bool] = {}
 
+    # Consult module discovery for B4 without importing the project under analysis.
+    # Called by rule_b4_missing_import. Inputs: top. Returns bool.
     def _spec_exists(top: str) -> bool:
         if top not in spec_cache:
             try:
@@ -1789,6 +1904,8 @@ def rule_b4_missing_import(table: SymbolTable,
 # ---------------------------------------------------------------------------
 
 
+# Called by run_all. Inputs: root, files, table, profiler, context, rule_errors, sink. Returns
+# list[Finding].
 def run_per_file_rules(root: str | Path, files, table: SymbolTable,
                        profiler=None, context=None,
                        rule_errors=None, sink=None) -> list[Finding]:
@@ -1816,6 +1933,8 @@ def run_per_file_rules(root: str | Path, files, table: SymbolTable,
         rule_errors = []
     resolver = ImportResolver(rel_files)
 
+    # Isolate one rule’s duration and exceptions so other diagnostics survive a failed rule.
+    # Called by run_per_file_rules, run_cross_file_rules. Inputs: name, fn.
     def _timed(name, fn):
         if profiler is None:
             try:
@@ -1846,6 +1965,7 @@ def run_per_file_rules(root: str | Path, files, table: SymbolTable,
     return findings
 
 
+# Called by run_all. Inputs: table, profiler, rule_errors, sink. Returns list[Finding].
 def run_cross_file_rules(table: SymbolTable, profiler=None,
                          rule_errors=None, sink=None) -> list[Finding]:
     """R1–R10 + B4 — the rules that depend on the whole project.
@@ -1870,6 +1990,8 @@ def run_cross_file_rules(table: SymbolTable, profiler=None,
     rel_files = list(table.files)
     resolver = ImportResolver(rel_files)
 
+    # Isolate one rule’s duration and exceptions so other diagnostics survive a failed rule.
+    # Called by run_per_file_rules, run_cross_file_rules. Inputs: name, fn.
     def _timed(name, fn):
         if profiler is None:
             try:

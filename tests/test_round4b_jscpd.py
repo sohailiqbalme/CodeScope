@@ -1,3 +1,5 @@
+# Pytest regression coverage for normalizer. Fixtures supply the inputs. Tests return no value and
+# report mismatches through assertions.
 """Regression tests for audit round 4b jscpd residuals.
 
 Both directions: scaffold/fragment residuals must drop and
@@ -11,6 +13,9 @@ import json
 from codescope import normalizer
 
 
+# Stage isolated input for this regression case so the bundled project stays unchanged.
+# Called by test_jscpd_dense_unit_medium, test_jscpd_dense_jsx_unit_medium. Inputs: root, rel,
+# text. Returns path. Writes files.
 def _write(root, rel, text):
     path = root / rel
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -18,6 +23,9 @@ def _write(root, rel, text):
     return path
 
 
+# Convert the synthetic clone pairs to findings using the production normalizer.
+# Called by test_jscpd_dense_unit_medium, test_jscpd_dense_jsx_unit_medium. Inputs: root, clones.
+# Returns normalize result.
 def _jscpd(root, clones):
     """clones: [(first, first_start, second, second_start, lines)]"""
     raw = json.dumps({"duplicates": [{
@@ -33,6 +41,7 @@ def _jscpd(root, clones):
 
 # --------------------------------- residual 3: scaffold fragments
 
+# Expected classification for jscpd docstring empty init fragment: excluded.
 def test_jscpd_docstring_empty_init_fragment_dropped(tmp_path):
     side_a = ('def rule_a(items):\n'
               '    """Rule A: flag stale items."""\n'
@@ -51,6 +60,7 @@ def test_jscpd_docstring_empty_init_fragment_dropped(tmp_path):
     assert _jscpd(tmp_path, [("src/a.py", 2, "src/b.py", 2, 3)]) == []
 
 
+# Expected classification for jscpd orm columns multiline: excluded.
 def test_jscpd_orm_columns_multiline_dropped(tmp_path):
     columns = (
         "    id: Mapped[str] = mapped_column(String(36),"
@@ -74,10 +84,12 @@ def test_jscpd_orm_columns_multiline_dropped(tmp_path):
     assert _jscpd(tmp_path, [("src/a.py", 1, "src/b.py", 1, 10)]) == []
 
 
+# Expected classification for jscpd orm surface with stray code: excluded.
 def test_jscpd_orm_surface_with_stray_code_dropped(tmp_path):
     # A whole ORM model surface (field declarations plus the
     # _utc_now helper and listener registration) is scaffold,
     # not a duplicated logic unit.
+    # Called by test_jscpd_orm_surface_with_stray_code_dropped. Inputs: name, table.
     def model(name, table):
         fields = "".join(
             f"    field_{i}: Mapped[str] = mapped_column("
@@ -103,6 +115,7 @@ def test_jscpd_orm_surface_with_stray_code_dropped(tmp_path):
     assert _jscpd(tmp_path, [("src/a.py", 1, "src/b.py", 1, 24)]) == []
 
 
+# Check that jscpd type declarations dropped logic kept.
 def test_jscpd_type_declarations_dropped_logic_kept(tmp_path):
     fields = "".join(f"  field_{i}: string;\n" for i in range(12))
     _write(tmp_path, "src/a.ts",
@@ -120,6 +133,7 @@ def test_jscpd_type_declarations_dropped_logic_kept(tmp_path):
     assert len(kept) == 1 and kept[0].severity == "Medium"
 
 
+# Expected classification for jscpd kwargs tail fragment: excluded.
 def test_jscpd_kwargs_tail_fragment_dropped(tmp_path):
     tail_a = ("        return build_finding(\n"
               "            rule_id=\"RULE-001\",\n"
@@ -135,6 +149,7 @@ def test_jscpd_kwargs_tail_fragment_dropped(tmp_path):
     assert _jscpd(tmp_path, [("src/a.py", 3, "src/b.py", 3, 4)]) == []
 
 
+# Expected classification for jscpd signature docstring fragment: excluded.
 def test_jscpd_signature_docstring_fragment_dropped(tmp_path):
     side_a = ("    def describe_call(\n"
               "        self, prompt: Prompt, draft: Draft,"
@@ -154,6 +169,7 @@ def test_jscpd_signature_docstring_fragment_dropped(tmp_path):
     assert _jscpd(tmp_path, [("src/a.py", 2, "src/b.py", 2, 4)]) == []
 
 
+# Expected classification for jscpd effect cleanup fragment: excluded.
 def test_jscpd_effect_cleanup_fragment_dropped(tmp_path):
     side_a = ("  useEffect(() => {\n"
               "    let active = true;\n"
@@ -185,6 +201,7 @@ def test_jscpd_effect_cleanup_fragment_dropped(tmp_path):
     assert _jscpd(tmp_path, [("src/a.tsx", 8, "src/b.tsx", 8, 5)]) == []
 
 
+# Expected classification for jscpd single t call fragment: excluded.
 def test_jscpd_single_t_call_fragment_dropped(tmp_path):
     side_a = ("      <p>\n"
               "        {t(\"market.unavailable\", {\n"
@@ -201,6 +218,7 @@ def test_jscpd_single_t_call_fragment_dropped(tmp_path):
     assert _jscpd(tmp_path, [("src/a.tsx", 4, "src/b.tsx", 4, 4)]) == []
 
 
+# Expected classification for jscpd generic error ternary fragment: excluded.
 def test_jscpd_generic_error_ternary_fragment_dropped(tmp_path):
     side_a = ("        setSignOutError(\n"
               "          err instanceof ApiError\n"
@@ -217,6 +235,7 @@ def test_jscpd_generic_error_ternary_fragment_dropped(tmp_path):
     assert _jscpd(tmp_path, [("src/a.tsx", 3, "src/b.tsx", 3, 5)]) == []
 
 
+# Expected classification for jscpd import utc now fragment: excluded.
 def test_jscpd_import_utc_now_fragment_dropped(tmp_path):
     side_a = ("from sqlalchemy.orm import Mapped, mapped_column\n"
               "\n"
@@ -232,10 +251,12 @@ def test_jscpd_import_utc_now_fragment_dropped(tmp_path):
     assert _jscpd(tmp_path, [("src/a.py", 1, "src/b.py", 1, 7)]) == []
 
 
+# Expected classification for jscpd error class cluster kept once: Low.
 def test_jscpd_error_class_cluster_kept_once_low(tmp_path):
     # The same error-class __init__ in many files is one
     # boilerplate unit: reported once at Low, not dropped and
     # not pairwise.
+    # Called by test_jscpd_error_class_cluster_kept_once_low. Inputs: name, label.
     def error_file(name, label):
         return (
             f"class {name}(Exception):\n"
@@ -259,6 +280,7 @@ def test_jscpd_error_class_cluster_kept_once_low(tmp_path):
     assert findings[0].severity == "Low"
 
 
+# Expected classification for jscpd jsx form field unit: Low.
 def test_jscpd_jsx_form_field_unit_kept_low(tmp_path):
     # A duplicated email field is a real UI unit even though
     # its lines are declaration-shaped and the handlers differ.
@@ -291,6 +313,7 @@ def test_jscpd_jsx_form_field_unit_kept_low(tmp_path):
     assert findings[0].severity == "Low"
 
 
+# Check that jscpd small logic clone two lines kept.
 def test_jscpd_small_logic_clone_two_lines_kept(tmp_path):
     body = "    total = compute(value)\n    return total + 1\n"
     _write(tmp_path, "src/a.py", "def a(value):\n" + body)
@@ -302,10 +325,13 @@ def test_jscpd_small_logic_clone_two_lines_kept(tmp_path):
 
 # --------------------------------- residual 4: severity scale
 
+# Expected classification for jscpd scaffold span not: Medium.
 def test_jscpd_scaffold_span_not_medium(tmp_path):
     # Long screen-scaffold span: hook bindings, effect frame
     # and generic setters shared, bodies unlike. Low, never
     # Medium on span/frame lines.
+    # Called by test_jscpd_scaffold_span_not_medium. Inputs: name, fetch, setter. Returns
+    # '\n'.join(lines) + '\n'.
     def screen(name, fetch, setter):
         lines = [
             f"export function {name}Screen() {{",
@@ -365,6 +391,7 @@ def test_jscpd_scaffold_span_not_medium(tmp_path):
     assert all(f.severity == "Low" for f in findings), findings
 
 
+# Expected classification for jscpd dense unit: Medium.
 def test_jscpd_dense_unit_medium(tmp_path):
     # A copied error class: >=15 identical lines forming one
     # dense unit, many declaration-shaped. Medium.
@@ -399,6 +426,7 @@ def test_jscpd_dense_unit_medium(tmp_path):
     assert findings[0].severity == "Medium"
 
 
+# Expected classification for jscpd dense jsx unit: Medium.
 def test_jscpd_dense_jsx_unit_medium(tmp_path):
     # A copied pill-row JSX unit: >=15 identical lines, mostly
     # JSX frame. Medium.
@@ -437,6 +465,7 @@ def test_jscpd_dense_jsx_unit_medium(tmp_path):
     assert findings[0].severity == "Medium"
 
 
+# Check that jscpd absolute substantive medium in long span.
 def test_jscpd_absolute_substantive_medium_in_long_span(tmp_path):
     # >=15 identical logic lines inside a longer, partly
     # divergent span is Medium even at moderate density.
@@ -458,6 +487,7 @@ def test_jscpd_absolute_substantive_medium_in_long_span(tmp_path):
     assert findings[0].severity == "Medium"
 
 
+# Expected classification for jscpd small exact clone: Low.
 def test_jscpd_small_exact_clone_low(tmp_path):
     # A 9-10 line exact clone with a few code lines is Low on
     # the documented scale (Medium needs the paths above).

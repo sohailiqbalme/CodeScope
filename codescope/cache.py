@@ -1,3 +1,5 @@
+# Hashes source, options and tool versions. Supplies scanner and future with reusable SQLite
+# records and invalidates stale results.
 """CodeScope — persistent content-hash cache (speed programme, Phase 4).
 
 The cache lives in the existing scan SQLite database (see
@@ -73,6 +75,7 @@ import zipfile
 from pathlib import Path
 
 from .config import (
+    TRIVY_DB_DIR,
     BANNED_FUNCTIONS,
     DEPRECATED_PACKAGES,
     FILE_CACHE_MAX_ENTRIES,
@@ -97,10 +100,13 @@ __all__ = [
 CACHE_VERSION = "cache-v1"
 
 
+# Hash the encoded text to make an order-independent fingerprint possible for canonical inputs.
+# Called by _vuln_db_fingerprint, project_id_for_source. Inputs: text. Returns str.
 def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+# Called by __init__. Returns str.
 def compute_config_fingerprint() -> str:
     """Hash of everything that changes what the own rules report.
 
@@ -118,6 +124,7 @@ def compute_config_fingerprint() -> str:
     return _sha256_text(json.dumps(payload, sort_keys=True, default=str))
 
 
+# Called by compute_versions_fingerprint. Returns str.
 def _vuln_db_fingerprint() -> str:
     """Best-effort fingerprint of the local vulnerability databases.
 
@@ -131,7 +138,7 @@ def _vuln_db_fingerprint() -> str:
     from pathlib import Path as _P
 
     candidates = [
-        _P.home() / ".cache" / "trivy" / "db",
+        TRIVY_DB_DIR,
         _P.home() / ".cache" / "osv-scanner",
     ]
     parts: list[str] = []
@@ -150,6 +157,7 @@ def _vuln_db_fingerprint() -> str:
     return _sha256_text("\n".join(parts))
 
 
+# Called by __init__. Returns str.
 def compute_versions_fingerprint() -> str:
     """Hash of everything that changes how files are parsed / analysed.
 
@@ -177,6 +185,7 @@ def compute_versions_fingerprint() -> str:
     return digest.hexdigest()
 
 
+# Called by project_id_for_source. Inputs: zip_path. Returns str.
 def zip_content_hash(zip_path) -> str:
     """Content hash of a ZIP: names + CRC32s + sizes of its entries.
 
@@ -301,6 +310,7 @@ def _locked(method):
     """
     import functools
 
+    # Inputs: args, kwargs. Returns method result.
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
         with self._lock:
@@ -318,6 +328,7 @@ class Cache:
     visible, and a later scan can reuse what committed.
     """
 
+    # Inputs: conn. Returns None. Updates instance state.
     def __init__(self, conn: sqlite3.Connection):
         self.conn = conn
         from . import store as _store
@@ -346,6 +357,7 @@ class Cache:
         self.registry_hits = 0
         self.registry_misses = 0
 
+    # Returns None. Writes sqlite state.
     @_locked
     def flush(self) -> None:
         """Commit pending bulk writes and run the eviction check."""
@@ -355,6 +367,8 @@ class Cache:
         self._dirty_projects.clear()
 
     # ------------------------------------------------------------ file cache
+    # Inputs: project_id, rel, content_hash, commit. Returns dict | None. Writes sqlite state and
+    # updates instance state.
     @_locked
     def lookup_file(self, project_id: str, rel: str,
                     content_hash: str, commit: bool = True) -> dict | None:
@@ -398,6 +412,8 @@ class Cache:
             self._dirty_projects.add(project_id)
         return entry
 
+    # Inputs: project_id, rel, content_hash, size, language, symbol_record, findings, commit.
+    # Returns None. Writes sqlite state.
     @_locked
     def store_file(self, project_id: str, rel: str, content_hash: str,
                    size: int, language: str | None,
@@ -434,6 +450,7 @@ class Cache:
         else:
             self._dirty_projects.add(project_id)
 
+    # Called by purge_missing. Inputs: project_id, rel. Returns None. Writes sqlite state.
     @_locked
     def purge_file(self, project_id: str, rel: str) -> None:
         """Drop every cached entry for *rel* (deleted / renamed file)."""
@@ -463,6 +480,7 @@ class Cache:
             if rel not in present:
                 self.purge_file(project_id, rel)
 
+    # Called by flush, store_file. Inputs: project_id. Returns None. Writes sqlite state.
     @_locked
     def _evict_file_cache(self, project_id: str) -> None:
         """Keep the per-project file cache under its cap (LRU)."""
@@ -503,6 +521,7 @@ class Cache:
         ).fetchone()
         return int(row[0]) if row else None
 
+    # Inputs: project_id, fp_hash, scan_id, manifest_hash, mode. Returns None. Writes sqlite state.
     @_locked
     def store_project(self, project_id: str, fp_hash: str, scan_id: int,
                       manifest_hash: str | None = None,
@@ -550,6 +569,7 @@ class Cache:
         except (ValueError, TypeError):
             return None
 
+    # Inputs: project_id, deps. Returns None. Writes sqlite state.
     @_locked
     def store_manifest_deps(self, project_id: str,
                             deps: set[tuple[str, str]]) -> None:
@@ -574,6 +594,10 @@ class Cache:
         with self._lock:
             return self._registry_lookup_locked(ecosystem, package, version)
 
+    # Treat an age equal to the TTL as expired, even when a zero-TTL write and read share one clock
+    # tick.
+    # Called by registry_lookup. Inputs: ecosystem, package, version. Returns dict | None. Writes
+    # sqlite state and updates instance state.
     def _registry_lookup_locked(self, ecosystem: str, package: str,
                                 version: str | None) -> dict | None:
         row = self.conn.execute(
@@ -585,7 +609,7 @@ class Cache:
             self.registry_misses += 1
             return None
         payload, fetched_at, ttl = row
-        if time.time() - float(fetched_at) > float(ttl):
+        if time.time() - float(fetched_at) >= float(ttl):
             self.conn.execute(
                 "DELETE FROM registry_cache WHERE ecosystem = ?"
                 " AND package = ? AND version = ?",
@@ -613,6 +637,9 @@ class Cache:
             self._registry_store_locked(
                 ecosystem, package, version, payload, ttl_seconds)
 
+    # Keep the registry store inside the cache lock to serialize concurrent scans.
+    # Called by registry_store. Inputs: ecosystem, package, version, payload, ttl_seconds. Returns
+    # None. Writes sqlite state.
     def _registry_store_locked(self, ecosystem: str, package: str,
                                version: str | None, payload: dict,
                                ttl_seconds: int = REGISTRY_CACHE_TTL_SECONDS) -> None:
@@ -648,6 +675,9 @@ class Cache:
         with self._lock:
             return self._registry_purge_locked(ecosystem, packages)
 
+    # Keep the registry purge inside the cache lock to serialize concurrent scans.
+    # Called by registry_purge_packages. Inputs: ecosystem, packages. Returns int. Writes sqlite
+    # state.
     def _registry_purge_locked(self, ecosystem: str,
                                packages: set[str]) -> int:
         if not packages:
@@ -689,6 +719,8 @@ class Cache:
         except (ValueError, TypeError):
             return None
 
+    # Inputs: project_id, tool, rel, content_hash, versions_fp, findings, commit. Returns None.
+    # Writes sqlite state.
     @_locked
     def tool_file_store(self, project_id: str, tool: str, rel: str,
                         content_hash: str, versions_fp: str,
@@ -707,6 +739,7 @@ class Cache:
         else:
             self._dirty_projects.add(project_id)
 
+    # Inputs: project_id, tool, present. Returns None. Writes sqlite state.
     @_locked
     def tool_file_purge_missing(self, project_id: str, tool: str,
                                 present: set[str]) -> None:
@@ -726,6 +759,8 @@ class Cache:
         self.conn.commit()
 
     # ---------------------------------------------------- tool result cache
+    # Inputs: project_id, tool, input_fp, versions_fp, ttl_seconds. Returns str | None. Writes
+    # sqlite state.
     @_locked
     def tool_result_lookup(self, project_id: str, tool: str,
                            input_fp: str, versions_fp: str,
@@ -759,6 +794,8 @@ class Cache:
             return None
         return payload
 
+    # Inputs: project_id, tool, input_fp, versions_fp, payload, ttl_seconds. Returns None. Writes
+    # sqlite state.
     @_locked
     def tool_result_store(self, project_id: str, tool: str,
                           input_fp: str, versions_fp: str, payload: str,
@@ -809,6 +846,7 @@ class Cache:
             if reg_total else None,
         }
 
+    # Inputs: project_id. Returns None. Writes sqlite state.
     @_locked
     def clear_project(self, project_id: str) -> None:
         """Drop every cached entry for one project (explicit invalidation)."""

@@ -1,3 +1,5 @@
+# Uses a selected finding and working directory to preview or apply a mechanical edit. The CLI and
+# server initiate these changes.
 """CodeScope safe fixer (Wave 4).
 
 Mode B from proposal Sections F-G: approved automated fixes only, applied
@@ -42,6 +44,7 @@ _BUMP_RE = re.compile(
 )
 
 
+# Called by preview_fix, apply_safe_fix. Inputs: root, finding. Returns Path.
 def _finding_file(root: Path, finding) -> Path:
     """Resolve a finding's relative file path inside the working copy."""
     rel = getattr(finding, "file", "") or ""
@@ -51,6 +54,7 @@ def _finding_file(root: Path, finding) -> Path:
     return root / path
 
 
+# Called by preview_fix, _apply_dep_bump. Inputs: text.
 def _parse_version(text: str):
     """Parse '1.2.3' (or '1.2') into a (major, minor, patch) tuple, or None."""
     m = _VERSION_RE.match(text.strip().lstrip("^~>=< "))
@@ -62,6 +66,7 @@ def _parse_version(text: str):
     return (major, minor, patch)
 
 
+# Called by preview_fix, apply_safe_fix. Inputs: finding.
 def _parse_bump(finding):
     """Extract (package, old_version, new_version) from a finding, or None.
 
@@ -75,6 +80,7 @@ def _parse_bump(finding):
     return None
 
 
+# Called by _run. Inputs: name. Returns str | None.
 def _resolve_tool(name: str) -> str | None:
     """Find the executable for *name*: system PATH first, then the repo venv.
 
@@ -87,12 +93,15 @@ def _resolve_tool(name: str) -> str | None:
     on_path = shutil.which(name)
     if on_path:
         return on_path
-    venv_bin = Path(__file__).resolve().parent.parent / ".venv" / "bin" / name
+    directory = Path(__file__).resolve().parent.parent / ".venv"
+    venv_bin = directory / ("Scripts" if os.name == "nt" else "bin") / (
+        name + ".exe" if os.name == "nt" else name)
     if venv_bin.is_file() and os.access(venv_bin, os.X_OK):
         return str(venv_bin)
     return None
 
 
+# Called by preview_fix, _apply_ruff. Inputs: cmd, timeout. Returns tuple. Starts a process.
 def _run(cmd: list[str], timeout: int = FIX_TIMEOUT):
     """Run a fixer command without a shell. Returns (returncode, stdout, stderr)."""
     resolved = _resolve_tool(cmd[0])
@@ -100,8 +109,10 @@ def _run(cmd: list[str], timeout: int = FIX_TIMEOUT):
         return None, "", f"tool not found: {cmd[0]}"
     cmd = [resolved, *cmd[1:]]
     try:
+        # Pass a list of arguments. Capture tool output for the preview without interpreting
+        # filenames as shell syntax.
         proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout,
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
         )
         return proc.returncode, proc.stdout, proc.stderr
     except FileNotFoundError:
@@ -171,6 +182,7 @@ def preview_fix(root, finding) -> str:
     return getattr(finding, "fix", "") or ""
 
 
+# Called by apply_safe_fix. Inputs: target, finding. Returns bool. Prints output.
 def _apply_ruff(target: Path, finding) -> bool:
     """Apply a Ruff safe fix to one file. True if the file changed or is clean."""
     before = target.read_bytes() if target.exists() else b""
@@ -198,6 +210,7 @@ def _apply_ruff(target: Path, finding) -> bool:
     return False
 
 
+# Called by apply_safe_fix. Inputs: target, finding. Returns bool. Prints output.
 def _apply_biome(target: Path, finding) -> bool:
     """Apply a Biome safe fix to one file."""
     before = target.read_bytes() if target.exists() else b""
@@ -215,6 +228,7 @@ def _apply_biome(target: Path, finding) -> bool:
     return False
 
 
+# Called by _apply_dep_bump. Inputs: root, pkg, old, new. Returns bool. Writes files.
 def _bump_requirements(root: Path, pkg: str, old: str, new: str) -> bool:
     """Edit only pkg's version string in requirements.txt. True if changed."""
     req = root / "requirements.txt"
@@ -238,6 +252,7 @@ def _bump_requirements(root: Path, pkg: str, old: str, new: str) -> bool:
     return changed
 
 
+# Called by _apply_dep_bump. Inputs: root, pkg, new. Returns bool. Writes files.
 def _bump_package_json(root: Path, pkg: str, new: str) -> bool:
     """Edit only pkg's version string in package.json. True if changed."""
     manifest = root / "package.json"
@@ -257,6 +272,7 @@ def _bump_package_json(root: Path, pkg: str, new: str) -> bool:
     return False
 
 
+# Called by apply_safe_fix. Inputs: root, finding. Returns bool. Prints output.
 def _apply_dep_bump(root: Path, finding) -> bool:
     """Apply a patch/minor dependency version bump. Never a major bump."""
     bump = _parse_bump(finding)
@@ -286,6 +302,7 @@ def _apply_dep_bump(root: Path, finding) -> bool:
     return False
 
 
+# Inputs: root, finding. Returns bool. Prints output.
 def apply_safe_fix(root, finding) -> bool:
     """Apply a safe fix to the working copy. True only if a fix was applied.
 
@@ -324,6 +341,8 @@ def apply_safe_fix(root, finding) -> bool:
     return False
 
 
+# Called by rescan_compare. Inputs: db_path, scan_id. Returns list. Raises FileNotFoundError,
+# ValueError.
 def _load_scan_findings(db_path, scan_id):
     """Load a scan's findings from SQLite, without depending on store.py.
 
@@ -386,6 +405,8 @@ def rescan_compare(db_path, scan_id_before, scan_id_after) -> dict:
     before = _load_scan_findings(db_path, scan_id_before)
     after = _load_scan_findings(db_path, scan_id_after)
 
+    # Select stable identity fields for comparisons independent of result order.
+    # Called by rescan_compare. Inputs: f. Returns tuple.
     def key(f):
         return (f.get("file", ""), f.get("rule_id", ""),
                 (f.get("message") or "").strip().lower())

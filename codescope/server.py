@@ -1,3 +1,5 @@
+# Exposes scanner, store, fixer and exporter over FastAPI. Accepts jobs and returns JSON, downloads
+# and the built frontend.
 """CodeScope — HTTP API server (FastAPI).
 
 Wraps the existing scan engine (``scanner`` / ``store`` / ``fixer``)
@@ -161,6 +163,7 @@ _RECOVERED_FOR: Path | None = None
 
 # ---------------------------------------------------------------- errors
 
+# Called by _get_job, rescan_job. Inputs: code, detail, what_to_do, status. Returns JSONResponse.
 def _err(code: str, detail: str, what_to_do: str,
          status: int = 400) -> JSONResponse:
     """The one error shape every endpoint returns."""
@@ -170,6 +173,8 @@ def _err(code: str, detail: str, what_to_do: str,
     )
 
 
+# Translate the exception into the API error shape consumed by ErrorPanel.
+# Called by FastAPI. Inputs: request, exc. Returns _err result.
 @app.exception_handler(RequestValidationError)
 async def _validation_error(request: Request, exc: RequestValidationError):
     return _err(
@@ -180,6 +185,8 @@ async def _validation_error(request: Request, exc: RequestValidationError):
     )
 
 
+# Translate the exception into the API error shape consumed by ErrorPanel.
+# Called by FastAPI. Inputs: request, exc. Returns _err result.
 @app.exception_handler(StarletteHTTPException)
 async def _http_error(request: Request, exc: StarletteHTTPException):
     if exc.status_code == 404:
@@ -197,6 +204,8 @@ async def _http_error(request: Request, exc: StarletteHTTPException):
     )
 
 
+# Translate the exception into the API error shape consumed by ErrorPanel.
+# Called by FastAPI. Inputs: request, exc. Returns _err result.
 @app.exception_handler(Exception)
 async def _unhandled_error(request: Request, exc: Exception):
     logger.exception("unhandled error on %s %s", request.method, request.url.path)
@@ -210,15 +219,19 @@ async def _unhandled_error(request: Request, exc: Exception):
 
 # ------------------------------------------------------------ data helpers
 
+# Called by _run_scan, _open_conn. Returns Path.
 def db_path() -> Path:
     """SQLite store path for this server process."""
     return DATA_DIR / "codescope.db"
 
 
+# Stamp records in UTC for comparison across requests and saved reports.
+# Called by _new_job, _finish_job. Returns str.
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+# Called by _run_scan. Inputs: seconds. Returns str.
 def _timeout_text(seconds: int) -> str:
     """Plain-words duration for a timeout error ("20 minutes" / "45s")."""
     if seconds >= 60 and seconds % 60 == 0:
@@ -227,10 +240,14 @@ def _timeout_text(seconds: int) -> str:
     return f"{seconds}s"
 
 
+# Open the configured server database with the same migration and concurrency settings as the
+# worker.
+# Called by _get_job, list_scans. Returns sqlite3.Connection.
 def _open_conn() -> sqlite3.Connection:
     return store.init_db(db_path())
 
 
+# Inputs: scan_id, status. Returns None. Writes sqlite state.
 def _mark_scan_status(scan_id: int, status: str) -> None:
     """Best-effort status update for one stored scan row."""
     try:
@@ -247,6 +264,7 @@ def _mark_scan_status(scan_id: int, status: str) -> None:
         logger.warning("could not mark scan %s as %s: %s", scan_id, status, exc)
 
 
+# Called by _run_scan. Inputs: source. Returns None. Writes sqlite state.
 def _mark_latest_running_scan_failed(source: str) -> None:
     """Best effort: mark the newest still-running scan row failed.
 
@@ -275,6 +293,7 @@ def _mark_latest_running_scan_failed(source: str) -> None:
         logger.warning("could not mark running scan failed: %s", exc)
 
 
+# Called by progress, _run_scan. Inputs: job. Returns None.
 def _persist_job(job: dict) -> None:
     """Best-effort: write the job's current state to SQLite.
 
@@ -297,6 +316,7 @@ def _persist_job(job: dict) -> None:
                        job.get("job_id"), exc)
 
 
+# Called by _publish, _run_scan. Inputs: job. Returns EventManager.
 def _events_for(job: dict) -> EventManager:
     """The job's EventManager, created lazily (3D backend).
 
@@ -319,6 +339,7 @@ def _events_for(job: dict) -> EventManager:
     return manager
 
 
+# Called by on_event, _run_scan. Inputs: job, event_type, kwargs. Returns None.
 def _publish(job: dict, event_type: str, **kwargs) -> None:
     """Publish one event for a job; never raises (a scan must not fail
     because its event log hiccuped)."""
@@ -329,6 +350,8 @@ def _publish(job: dict, event_type: str, **kwargs) -> None:
                        event_type, job.get("job_id"), exc)
 
 
+# Called by _transition_3d_stage. Inputs: job_id, stage, files_done, files_total. Returns None.
+# Writes sqlite state.
 def _update_stage_progress(job_id: str, stage: str, files_done: int,
                            files_total: int) -> None:
     """Best-effort: record a 3D stage's file counts (progress reports
@@ -346,6 +369,7 @@ def _update_stage_progress(job_id: str, stage: str, files_done: int,
                        stage, job_id, exc)
 
 
+# Called by _transition_3d_stage. Inputs: job, key, scanner_stage. Returns None.
 def _start_3d_stage(job: dict, key: str, scanner_stage: str) -> None:
     """Open one 3D stage (idempotent — a stage already running stays)."""
     running = job.setdefault("_3d_running", {})
@@ -356,6 +380,7 @@ def _start_3d_stage(job: dict, key: str, scanner_stage: str) -> None:
              metadata={"scanner_stage": scanner_stage})
 
 
+# Called by _transition_3d_stage, _complete_open_3d_stages. Inputs: job, key, files. Returns None.
 def _complete_3d_stage(job: dict, key: str, files: int) -> None:
     """Close one 3D stage with its real duration (no-op if not open)."""
     running = job.get("_3d_running") or {}
@@ -369,12 +394,14 @@ def _complete_3d_stage(job: dict, key: str, files: int) -> None:
                        "files_total": job.get("files_total") or 0})
 
 
+# Called by _transition_3d_stage. Inputs: job, files. Returns None.
 def _complete_open_3d_stages(job: dict, files: int) -> None:
     """Close every open 3D stage (the scan finished)."""
     for key in list((job.get("_3d_running") or {}).keys()):
         _complete_3d_stage(job, key, files)
 
 
+# Called by progress. Inputs: job, scanner_stage, files, findings. Returns None.
 def _transition_3d_stage(job: dict, scanner_stage: str, files: int,
                          findings: int) -> None:
     """Map one progress() report to 3D stage transitions (3D backend).
@@ -410,6 +437,7 @@ def _transition_3d_stage(job: dict, scanner_stage: str, files: int,
                                job.get("files_total") or 0)
 
 
+# Called by _run_scan. Inputs: job, reason. Returns None.
 def _fail_current_3d_stage(job: dict, reason: str) -> None:
     """Mark every open 3D stage failed (cancel / timeout / crash).
 
@@ -425,6 +453,7 @@ def _fail_current_3d_stage(job: dict, reason: str) -> None:
     job["_3d_running"] = {}
 
 
+# Called by _run_scan, rescan_job. Inputs: job_id, scan_id. Returns None. Writes sqlite state.
 def _reconcile_file_findings(job_id: str, scan_id: int) -> None:
     """Fill in per-file finding counts from the findings table.
 
@@ -458,6 +487,7 @@ def _reconcile_file_findings(job_id: str, scan_id: int) -> None:
                        job_id, exc)
 
 
+# Called by get_job_state, _progress_for_job. Inputs: job. Returns list[dict].
 def _synthesized_stages(job: dict) -> list[dict]:
     """Stage rows derived from the job itself (pre-v4 jobs).
 
@@ -484,6 +514,7 @@ def _synthesized_stages(job: dict) -> list[dict]:
     current_key = progress_mod.SCANNER_STAGE_TO_3D.get(
         job.get("stage") or "")
 
+    # Called by _synthesized_stages. Inputs: key. Returns str.
     def _status_for(key: str) -> str:
         # Lexical mirrors AST (see progress.py): no lexical stage
         # exists in the pipeline.
@@ -512,6 +543,7 @@ def _synthesized_stages(job: dict) -> list[dict]:
     ]
 
 
+# Called by _job_status. Inputs: job. Returns dict.
 def _progress_for_job(job: dict) -> dict:
     """The weighted progress snapshot for a job (3D backend).
 
@@ -572,6 +604,8 @@ _SECRET_VALUE_RE = re.compile(
 _BEARER_RE = re.compile(r"(?i)(bearer\s+)\S+")
 
 
+# Mask secret-shaped values before returning excerpts to the browser.
+# Called by _redact_preview, _redact_finding_dict. Inputs: text. Returns str.
 def _redact_text(text: str) -> str:
     if not text:
         return text
@@ -579,6 +613,7 @@ def _redact_text(text: str) -> str:
     return _BEARER_RE.sub(r"\1[REDACTED]", text)
 
 
+# Called by query_findings, get_file_details. Inputs: d. Returns dict.
 def _redact_finding_dict(d: dict) -> dict:
     """A finding dict safe to return: message/fix scrubbed of any
     secret-shaped value. Applied by every NEW findings-returning
@@ -592,6 +627,8 @@ def _redact_finding_dict(d: dict) -> dict:
     return out
 
 
+# Identify a finding across dashboard reruns without relying on its current row position.
+# Called by propose_fix, approve_fix. Inputs: finding. Returns str.
 def _finding_key(finding: dict) -> str:
     """The rescan-compare key: file + rule + normalised message.
 
@@ -606,6 +643,7 @@ def _finding_key(finding: dict) -> str:
     ))
 
 
+# Called by get_file_ast, _fallback_file_row. Inputs: work, file_path. Returns Path | None.
 def _resolve_work_file(work: Path, file_path: str) -> Path | None:
     """A working-copy path that stays inside the working copy.
 
@@ -616,7 +654,7 @@ def _resolve_work_file(work: Path, file_path: str) -> Path | None:
         return None
     candidate = (work / file_path).resolve()
     try:
-        if not str(candidate).startswith(str(work.resolve())):
+        if not candidate.is_relative_to(work.resolve()):
             return None
     except OSError:
         return None
@@ -652,6 +690,7 @@ _SECRET_PREFIX_RE = re.compile(
 _SECRET_TOKEN_RE = re.compile(r"^[A-Za-z0-9_\-+/=]{20,}$")
 
 
+# Called by _redact_ast_value. Inputs: value. Returns bool.
 def _looks_like_secret_value(value: str) -> bool:
     """True when a bare string value looks like a hardcoded secret."""
     if _SECRET_PREFIX_RE.match(value):
@@ -662,6 +701,7 @@ def _looks_like_secret_value(value: str) -> bool:
             and re.search(r"[0-9]", value) is not None)
 
 
+# Called by build. Inputs: value, secret_target. Returns str.
 def _redact_ast_value(value: str, secret_target: bool = False) -> str:
     """An AST string literal safe to return: secret-shaped values and
     values assigned to secret-named targets become "[REDACTED]"."""
@@ -670,6 +710,7 @@ def _redact_ast_value(value: str, secret_target: bool = False) -> str:
     return value
 
 
+# Called by get_file_ast. Inputs: tree, max_nodes, max_depth. Returns dict.
 def _ast_python_to_dict(tree, max_nodes: int = _AST_MAX_NODES,
                         max_depth: int = _AST_MAX_DEPTH) -> dict:
     """A Python ast tree as nested dicts (real parse only).
@@ -686,6 +727,7 @@ def _ast_python_to_dict(tree, max_nodes: int = _AST_MAX_NODES,
     built = [0]
     truncated = [False]
 
+    # Called by _ast_js_to_dict, _build_semantic. Inputs: node, depth, secret_target.
     def build(node, depth: int, secret_target: bool = False):
         max_seen[0] = max(max_seen[0], depth)
         if built[0] >= max_nodes or depth > max_depth:
@@ -748,6 +790,7 @@ def _ast_python_to_dict(tree, max_nodes: int = _AST_MAX_NODES,
             "tree": root}
 
 
+# Called by get_file_ast. Inputs: tree, max_nodes, max_depth. Returns dict.
 def _ast_js_to_dict(tree, max_nodes: int = _AST_MAX_NODES,
                     max_depth: int = _AST_MAX_DEPTH) -> dict:
     """A Tree-sitter tree as nested dicts (same shape as Python)."""
@@ -762,6 +805,7 @@ def _ast_js_to_dict(tree, max_nodes: int = _AST_MAX_NODES,
     built = [0]
     truncated = [False]
 
+    # Called by _ast_js_to_dict, _build_semantic. Inputs: node, depth, secret_target.
     def build(node, depth: int, secret_target: bool = False):
         max_seen[0] = max(max_seen[0], depth)
         if built[0] >= max_nodes or depth > max_depth:
@@ -832,6 +876,7 @@ def _ast_js_to_dict(tree, max_nodes: int = _AST_MAX_NODES,
             "tree": root_dict}
 
 
+# Called by get_semantic_network. Inputs: work, files, findings. Returns dict.
 def _build_semantic(work: Path, files: list[str],
                     findings: list[dict]) -> dict:
     """The semantic network for a working copy (3D backend).
@@ -900,6 +945,8 @@ def _build_semantic(work: Path, files: list[str],
                 "is_local": imp.is_local, "names": list(imp.names),
                 "level": imp.level})
 
+    # Derive a stable graph identity for a definition in its source file.
+    # Called by _build_semantic. Inputs: name.
     def _def_id(name: str):
         defs = table.functions.get(name) or []
         if not defs:
@@ -942,6 +989,8 @@ def _build_semantic(work: Path, files: list[str],
                                   "line": None})
                     break
 
+    # Attach the rule evidence to the matching semantic node.
+    # Called by _build_semantic. Inputs: rule_ids. Returns list[dict].
     def _flag(rule_ids: set[str]) -> list[dict]:
         return [
             {"rule_id": f["rule_id"], "file": f["file"],
@@ -985,6 +1034,7 @@ def _build_semantic(work: Path, files: list[str],
     }
 
 
+# Called by _get_job, _ensure_recovered. Inputs: row. Returns dict.
 def _job_from_persisted(row: dict) -> dict:
     """A stored job row (store.load_job) + the runtime-only fields."""
     job = dict(row)
@@ -999,6 +1049,7 @@ def _job_from_persisted(row: dict) -> dict:
     return job
 
 
+# Called by _get_job, list_scans. Returns None.
 def _ensure_recovered() -> None:
     """Crash recovery, once per DATA_DIR, on the first request.
 
@@ -1029,6 +1080,9 @@ def _ensure_recovered() -> None:
 
 # -------------------------------------------------------------- job model
 
+# Create the initial job record before the worker starts sending progress.
+# Called by _launch_scan. Inputs: job_id, job_dir, display_source, source_type, source_for_scan,
+# mode. Returns dict.
 def _new_job(job_id: str, job_dir: Path, display_source: str,
              source_type: str, source_for_scan: str,
              mode: str = "standard") -> dict:
@@ -1082,6 +1136,8 @@ def _new_job(job_id: str, job_dir: Path, display_source: str,
     }
 
 
+# Finalize status and timing for the job that polling clients are following.
+# Called by _run_scan. Inputs: job, status, error. Returns None.
 def _finish_job(job: dict, status: str, error: dict | None = None) -> None:
     job["status"] = status
     job["finished_mono"] = time.monotonic()
@@ -1106,6 +1162,7 @@ def _finish_job(job: dict, status: str, error: dict | None = None) -> None:
     _persist_job(job)
 
 
+# Called by cancel_job, get_job_status. Inputs: job. Returns dict.
 def _job_status(job: dict) -> dict:
     """The pollable status shape (a copy; never the live dict)."""
     with _JOBS_LOCK:
@@ -1163,6 +1220,7 @@ def _job_status(job: dict) -> dict:
     }
 
 
+# Called by _job_status. Inputs: job. Returns int | None.
 def _events_last_id(job: dict) -> int | None:
     """The latest event cursor for a job (None when unreadable)."""
     try:
@@ -1180,6 +1238,8 @@ def _events_last_id(job: dict) -> int | None:
         return None
 
 
+# Resolve a live or persisted job for the requesting API endpoint.
+# Called by rescan_job, cancel_job. Inputs: job_id. Returns dict | JSONResponse.
 def _get_job(job_id: str) -> dict | JSONResponse:
     _ensure_recovered()
     job = JOBS.get(job_id)
@@ -1210,12 +1270,14 @@ def _get_job(job_id: str) -> dict | JSONResponse:
     return job
 
 
+# Called by rescan_job, verify_fix. Inputs: job. Returns Path | None.
 def _working_copy(job: dict) -> Path | None:
     """The job's extracted working copy, or None if it is not there."""
     work = Path(job["work_root"]) / "work"
     return work if work.is_dir() else None
 
 
+# Called by on_tool_event. Inputs: job, tool, event, detail. Returns None.
 def _record_tool_event(job: dict, tool: str, event: str,
                        detail: dict) -> None:
     """Fold one tools.run_all on_event callback into job["tools"]."""
@@ -1298,6 +1360,8 @@ def _run_scan(job_id: str) -> None:
     job["watchdog"] = watchdog
     watchdog.start()
 
+    # Called by scanner callbacks. Inputs: stage, index, files, findings. Returns None. Raises
+    # TimeoutError.
     def progress(stage: str, index: int, files: int, findings: int) -> None:
         # Wall-clock cap, enforced at stage boundaries. The "Done"
         # stage is exempt: a scan that finished within the cap must
@@ -1318,9 +1382,11 @@ def _run_scan(job_id: str) -> None:
         _transition_3d_stage(job, stage, files, findings)
         _persist_job(job)
 
+    # Called by scanner callbacks. Returns bool.
     def should_cancel() -> bool:
         return job["cancel_requested"]
 
+    # Called by scanner callbacks. Inputs: scan_id. Returns None.
     def on_scan_id(scan_id: int) -> None:
         # The scan row exists now, so the partial-findings endpoint
         # can serve findings-so-far while the scan is still running
@@ -1334,10 +1400,12 @@ def _run_scan(job_id: str) -> None:
                            "mode": job.get("mode") or "standard"})
         _persist_job(job)
 
+    # Called by scanner callbacks. Inputs: tool, event, detail. Returns None.
     def on_tool_event(tool: str, event: str, detail: dict) -> None:
         _record_tool_event(job, tool, event, detail)
         _persist_job(job)
 
+    # Called by scanner callbacks. Inputs: event_type, payload. Returns None.
     def on_event(event_type: str, payload: dict) -> None:
         # 3D backend: the scanner's event hook — file discoveries,
         # per-file stage completions and finding detections, published
@@ -1456,6 +1524,8 @@ def _run_scan(job_id: str) -> None:
     _finish_job(job, "done")
 
 
+# Called by create_scan, create_sample_scan. Inputs: display_source, source_type, source_for_scan,
+# job_id, job_dir, mode. Returns JSONResponse. Removes staged data.
 def _launch_scan(display_source: str, source_type: str,
                  source_for_scan: str, job_id: str,
                  job_dir: Path, mode: str = "standard") -> JSONResponse:
@@ -1486,6 +1556,8 @@ def _launch_scan(display_source: str, source_type: str,
     )
 
 
+# Reserve an isolated workspace before accepting a project upload.
+# Called by create_scan, create_sample_scan. Returns tuple[str, Path].
 def _new_job_dir() -> tuple[str, Path]:
     job_id = str(uuid.uuid4())
     job_dir = DATA_DIR / "jobs" / job_id
@@ -1495,6 +1567,7 @@ def _new_job_dir() -> tuple[str, Path]:
 
 # ------------------------------------------------------------ input checks
 
+# Called by create_scan. Inputs: zip_path. Returns bool.
 def _zip_has_scannable_files(zip_path: Path) -> bool:
     """True if the ZIP holds at least one file the rules would look at."""
     try:
@@ -1514,6 +1587,7 @@ def _zip_has_scannable_files(zip_path: Path) -> bool:
     return False
 
 
+# Called by create_sample_scan. Inputs: src_dir, zip_path. Returns None.
 def _zip_directory(src_dir: Path, zip_path: Path) -> None:
     """Zip a directory (files at the root, no wrapper folder)."""
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -1524,15 +1598,20 @@ def _zip_directory(src_dir: Path, zip_path: Path) -> None:
 
 # --------------------------------------------------------------- endpoints
 
+# Validate the sample name and optional mode received from the React sample buttons.
+# Fields: sample, mode.
 class SampleRequest(BaseModel):
     sample: str
     mode: str = "standard"
 
 
+# Decode the selected finding index from the browser request body.
+# Fields: finding.
 class ApplyRequest(BaseModel):
     finding: int
 
 
+# Called by create_scan, create_sample_scan. Inputs: raw. Returns tuple[str, JSONResponse | None].
 def _parse_mode(raw) -> tuple[str, JSONResponse | None]:
     """Validate a requested scan mode (Phase 12).
 
@@ -1552,11 +1631,15 @@ def _parse_mode(raw) -> tuple[str, JSONResponse | None]:
         )
 
 
+# Answer the browser readiness probe without launching a scan.
+# Called by FastAPI. Returns mapping.
 @app.get("/api/health")
 async def health():
     return {"status": "ok"}
 
 
+# Read saved scan summaries for the history endpoint.
+# Called by FastAPI. Returns list_scans result.
 @app.get("/api/scans")
 async def list_scans():
     _ensure_recovered()
@@ -1567,6 +1650,7 @@ async def list_scans():
         conn.close()
 
 
+# Called by FastAPI. Inputs: request. Removes staged data.
 @app.post("/api/scans", status_code=202)
 async def create_scan(request: Request):
     """Start a scan from a GitHub URL (JSON) or a ZIP upload (multipart).
@@ -1698,6 +1782,9 @@ async def create_scan(request: Request):
             shutil.rmtree(job_dir, ignore_errors=True)
 
 
+# Called by FastAPI. Inputs: payload. Removes staged data.
+# FastAPI decodes the JSON object into SampleRequest. The client retains only the job identifier
+# and polls independent responses.
 @app.post("/api/scans/sample", status_code=202)
 async def create_sample_scan(payload: SampleRequest):
     """Start a scan of one bundled sample project."""
@@ -1715,6 +1802,7 @@ async def create_sample_scan(payload: SampleRequest):
     try:
         zip_path = job_dir / "sample.zip"
         _zip_directory(SAMPLES_DIR / payload.sample, zip_path)
+        # Zip the sample first so an approved fix changes only the disposable working copy.
         return _launch_scan(payload.sample, "sample", str(zip_path),
                             job_id, job_dir, mode=mode)
     finally:
@@ -1722,6 +1810,8 @@ async def create_sample_scan(payload: SampleRequest):
             shutil.rmtree(job_dir, ignore_errors=True)
 
 
+# Resolve the job identifier into the progress payload polled by App.
+# Called by FastAPI. Inputs: job_id.
 @app.get("/api/scans/{job_id}")
 async def get_job_status(job_id: str):
     job = _get_job(job_id)
@@ -1730,6 +1820,7 @@ async def get_job_status(job_id: str):
     return _job_status(job)
 
 
+# Called by FastAPI. Inputs: job_id, limit, offset.
 @app.get("/api/scans/{job_id}/findings")
 async def get_partial_findings(job_id: str, limit: int = 100,
                                offset: int = 0):
@@ -1793,6 +1884,7 @@ async def get_partial_findings(job_id: str, limit: int = 100,
     }
 
 
+# Called by _build_results. Inputs: scan_id. Returns dict | None.
 def _load_performance(scan_id: int) -> dict | None:
     """The profiler report for a scan (perf-scan-<id>.json), if it exists.
 
@@ -1811,6 +1903,7 @@ def _load_performance(scan_id: int) -> dict | None:
         return None
 
 
+# Called by get_job_results, export_job_results. Inputs: job, job_id. Returns dict | JSONResponse.
 def _build_results(job: dict, job_id: str) -> dict | JSONResponse:
     """The results dict for a finished job, or a structured error.
 
@@ -1879,6 +1972,8 @@ def _build_results(job: dict, job_id: str) -> dict | JSONResponse:
     }
 
 
+# Return the completed report or a structured response explaining why it is unavailable.
+# Called by FastAPI. Inputs: job_id.
 @app.get("/api/scans/{job_id}/results")
 async def get_job_results(job_id: str):
     job = _get_job(job_id)
@@ -1894,6 +1989,7 @@ async def get_job_results(job_id: str):
     return _build_results(job, job_id)
 
 
+# Called by FastAPI. Inputs: job_id, format, severity, tool, rule, search.
 @app.get("/api/scans/{job_id}/export")
 async def export_job_results(job_id: str, format: str = "pdf",
                              severity: str | None = None,
@@ -1952,6 +2048,7 @@ async def export_job_results(job_id: str, format: str = "pdf",
     )
 
 
+# Called by apply_finding, apply_approved_fix. Inputs: job, index. Returns tuple.
 def _apply_finding_to_work(job: dict, index: int):
     """Apply one finding's safe fix to the job's working copy.
 
@@ -2006,6 +2103,7 @@ def _apply_finding_to_work(job: dict, index: int):
     return ok, reason, preview or None, None
 
 
+# Called by FastAPI. Inputs: job_id, payload.
 @app.post("/api/scans/{job_id}/apply")
 async def apply_finding(job_id: str, payload: ApplyRequest):
     """Apply one safe fix to the job's working copy."""
@@ -2030,6 +2128,7 @@ async def apply_finding(job_id: str, payload: ApplyRequest):
     return response
 
 
+# Called by FastAPI. Inputs: job_id.
 @app.post("/api/scans/{job_id}/rescan")
 async def rescan_job(job_id: str):
     """Re-scan the working copy incrementally and compare with the previous scan.
@@ -2068,12 +2167,16 @@ async def rescan_job(job_id: str):
     # snapshot rebuilds from it.
     manager = _events_for(job)
 
+    # Associate scan id updates with the new pass so clients can follow the same job.
+    # Called by scanner callbacks. Inputs: scan_id. Returns None.
     def _rescan_on_scan_id(scan_id: int) -> None:
         manager.set_scan_id(scan_id)
         _publish(job, "scan_started", status="running",
                  metadata={"rescan": True, "before_scan_id": before_scan_id,
                            "mode": job.get("mode") or "standard"})
 
+    # Associate event updates with the new pass so clients can follow the same job.
+    # Called by scanner callbacks. Inputs: event_type, payload. Returns None.
     def _rescan_on_event(event_type: str, payload: dict) -> None:
         _publish(job, event_type, file_id=payload.get("file_id"),
                  file_path=payload.get("file_path"),
@@ -2138,6 +2241,8 @@ async def rescan_job(job_id: str):
     }
 
 
+# Signal the running job and its child tools to stop, preserving a terminal status for polling.
+# Called by FastAPI. Inputs: job_id.
 @app.post("/api/scans/{job_id}/cancel")
 async def cancel_job(job_id: str):
     job = _get_job(job_id)
@@ -2152,19 +2257,19 @@ async def cancel_job(job_id: str):
         )
     if job["status"] == "cancelling":
         return _job_status(job)
-    job["cancel_requested"] = True
+    # Capture the acknowledgement before signalling the worker. Terminating
+    # a process tree can take longer than the transition to the terminal state.
     job["status"] = "cancelling"
-    # Real cancellation: kill the running tool subprocesses at once
-    # (process-group SIGTERM through the handle) instead of waiting
-    # for the current tool call to finish. The scan thread sees the
-    # cancelled handle / the cancel flag and aborts promptly.
+    acknowledgement = _job_status(job)
+    job["cancel_requested"] = True
     job["handle"].cancel("cancelled")
     _persist_job(job)
-    return _job_status(job)
+    return acknowledgement
 
 
 # ------------------------------------------------------- 3D backend (v4)
 
+# Called by FastAPI. Inputs: job_id, after, last_event_id, limit.
 @app.get("/api/scans/{job_id}/events")
 async def get_job_events(job_id: str, after: int = 0,
                          last_event_id: int | None = None,
@@ -2209,6 +2314,7 @@ async def get_job_events(job_id: str, after: int = 0,
     }
 
 
+# Called by get_file_details, _fallback_inventory. Inputs: job, file_id. Returns dict | None.
 def _fallback_file_row(job: dict, file_id: str) -> dict | None:
     """A file row built from the working copy (pre-v4 jobs).
 
@@ -2257,6 +2363,7 @@ def _fallback_file_row(job: dict, file_id: str) -> dict | None:
     }
 
 
+# Called by get_job_state. Inputs: job. Returns list[dict].
 def _fallback_inventory(job: dict) -> list[dict]:
     """The file inventory from the working copy (pre-v4 jobs)."""
     work = _working_copy(job)
@@ -2297,6 +2404,7 @@ def _fallback_inventory(job: dict) -> list[dict]:
     return rows
 
 
+# Called by FastAPI. Inputs: job_id.
 @app.get("/api/scans/{job_id}/state")
 async def get_job_state(job_id: str):
     """Full scan state snapshot for refresh recovery (3D backend).
@@ -2397,6 +2505,7 @@ async def get_job_state(job_id: str):
     }
 
 
+# Called by FastAPI. Inputs: job_id, file_path.
 @app.get("/api/scans/{job_id}/files/{file_path:path}/ast")
 async def get_file_ast(job_id: str, file_path: str):
     """A file's real AST (3D backend — AST Explorer).
@@ -2484,6 +2593,7 @@ async def get_file_ast(job_id: str, file_path: str):
     }
 
 
+# Called by FastAPI. Inputs: job_id, file_path.
 @app.get("/api/scans/{job_id}/files/{file_path:path}")
 async def get_file_details(job_id: str, file_path: str):
     """One file's details + processing history (3D backend).
@@ -2551,6 +2661,7 @@ async def get_file_details(job_id: str, file_path: str):
     }
 
 
+# Called by FastAPI. Inputs: job_id, file.
 @app.get("/api/scans/{job_id}/semantic")
 async def get_semantic_network(job_id: str, file: str | None = None):
     """The semantic network for a scan (3D backend).
@@ -2661,6 +2772,7 @@ async def get_semantic_network(job_id: str, file: str | None = None):
     }
 
 
+# Called by FastAPI. Inputs: job_id, severity, category, tool, language, file, q, limit, offset.
 @app.get("/api/scans/{job_id}/findings/query")
 async def query_findings(job_id: str, severity: str | None = None,
                          category: str | None = None,
@@ -2796,6 +2908,7 @@ async def query_findings(job_id: str, severity: str | None = None,
 _LONG_TOKEN_RE = re.compile(r"([\"'])([A-Za-z0-9/+=]{20,})\1")
 
 
+# Called by build, apply_approved_fix. Inputs: text. Returns str.
 def _redact_preview(text: str) -> str:
     """A fix preview safe to return: secret-shaped values masked, and
     any long bare token (a hardcoded key / password in a diff line)
@@ -2808,6 +2921,7 @@ def _redact_preview(text: str) -> str:
     return _redact_text(text)
 
 
+# Called by propose_fix, approve_fix. Inputs: job, index. Returns tuple.
 def _load_fix_finding(job: dict, index: int):
     """The finding dict at ``index`` in the job's current scan, plus
     the error response when it cannot be loaded (else None)."""
@@ -2835,6 +2949,7 @@ def _load_fix_finding(job: dict, index: int):
     return findings[index], None
 
 
+# Called by list_fixes, verify_fix. Inputs: record. Returns dict.
 def _fix_record_response(record: dict) -> dict:
     """A fix record as the API returns it (preview redacted)."""
     out = dict(record)
@@ -2842,6 +2957,7 @@ def _fix_record_response(record: dict) -> dict:
     return out
 
 
+# Called by FastAPI. Inputs: job_id.
 @app.get("/api/scans/{job_id}/fixes")
 async def list_fixes(job_id: str):
     """All fix records for a job, oldest first (3D backend)."""
@@ -2857,6 +2973,7 @@ async def list_fixes(job_id: str):
             "fixes": [_fix_record_response(r) for r in records]}
 
 
+# Called by FastAPI. Inputs: job_id, finding_index.
 @app.post("/api/scans/{job_id}/fixes/{finding_index}/propose",
           status_code=201)
 async def propose_fix(job_id: str, finding_index: int):
@@ -2899,6 +3016,7 @@ async def propose_fix(job_id: str, finding_index: int):
     return _fix_record_response(record)
 
 
+# Called by FastAPI. Inputs: job_id, finding_index.
 @app.post("/api/scans/{job_id}/fixes/{finding_index}/approve")
 async def approve_fix(job_id: str, finding_index: int):
     """Approve a proposed fix (Pending Approval -> Approved).
@@ -2969,6 +3087,7 @@ async def approve_fix(job_id: str, finding_index: int):
     return _fix_record_response(record)
 
 
+# Called by FastAPI. Inputs: job_id, finding_index.
 @app.post("/api/scans/{job_id}/fixes/{finding_index}/apply")
 async def apply_approved_fix(job_id: str, finding_index: int):
     """Apply an approved fix to the working copy ONLY (3D backend).
@@ -3060,9 +3179,13 @@ def _run_verification(job_id: str, record_id: int, finding_index: int,
         return
     manager = _events_for(job)
 
+    # Associate scan id updates with the new pass so clients can follow the same job.
+    # Called by scanner callbacks. Inputs: scan_id. Returns None.
     def _v_on_scan_id(scan_id: int) -> None:
         manager.set_scan_id(scan_id)
 
+    # Associate event updates with the new pass so clients can follow the same job.
+    # Called by scanner callbacks. Inputs: event_type, payload. Returns None.
     def _v_on_event(event_type: str, payload: dict) -> None:
         _publish(job, event_type, file_id=payload.get("file_id"),
                  file_path=payload.get("file_path"),
@@ -3133,6 +3256,7 @@ def _run_verification(job_id: str, record_id: int, finding_index: int,
         conn.close()
 
 
+# Called by FastAPI. Inputs: job_id, finding_index.
 @app.post("/api/scans/{job_id}/fixes/{finding_index}/verify",
           status_code=202)
 async def verify_fix(job_id: str, finding_index: int):
@@ -3203,6 +3327,9 @@ async def verify_fix(job_id: str, finding_index: int):
 
 # ------------------------------------------------------- unknown API paths
 
+# Return a structured error for unregistered API paths instead of serving the single-page
+# application.
+# Called by FastAPI. Inputs: path. Returns _err result.
 @app.api_route("/api/{path:path}",
                methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
 async def _unknown_api(path: str):
@@ -3216,6 +3343,7 @@ async def _unknown_api(path: str):
 
 # ------------------------------------------------------------ static frontend
 
+# Called by FastAPI. Returns FileResponse(FRONTEND_DIST / 'index.html').
 @app.get("/")
 async def root():
     if FRONTEND_DIST.is_dir() and (FRONTEND_DIST / "index.html").is_file():

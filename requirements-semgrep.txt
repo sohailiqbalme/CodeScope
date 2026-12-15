@@ -1,0 +1,2 @@
+# Keep the scanner CLI separate because its OpenTelemetry range conflicts with FastAPI.
+semgrep==1.187.0

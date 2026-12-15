@@ -1,3 +1,5 @@
+# Pytest regression coverage for normalizer. Fixtures supply the inputs. Tests return no value and
+# report mismatches through assertions.
 """Regression tests for audit round 4 (jscpd scaffold/severity).
 
 Both directions: declaration/signature/JSX-closing/import
@@ -12,6 +14,9 @@ import json
 from codescope import normalizer
 
 
+# Stage isolated input for this regression case so the bundled project stays unchanged.
+# Called by test_jscpd_imports_only_dropped, test_jscpd_signature_only_dropped. Inputs: root, rel,
+# text. Returns path. Writes files.
 def _write(root, rel, text):
     path = root / rel
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -19,6 +24,9 @@ def _write(root, rel, text):
     return path
 
 
+# Convert the synthetic clone pairs to findings using the production normalizer.
+# Called by test_jscpd_imports_only_dropped, test_jscpd_signature_only_dropped. Inputs: root,
+# clones. Returns normalize result.
 def _jscpd(root, clones):
     """clones: [(first, first_start, second, second_start, lines)]"""
     raw = json.dumps({"duplicates": [{
@@ -37,6 +45,7 @@ _LOGIC = "".join(
     for i in range(12))
 
 
+# Check that jscpd declaration scaffold dropped logic kept.
 def test_jscpd_declaration_scaffold_dropped_logic_kept(tmp_path):
     fields = (
         "    name: str\n"
@@ -60,6 +69,7 @@ def test_jscpd_declaration_scaffold_dropped_logic_kept(tmp_path):
     assert len(kept) == 1 and kept[0].severity == "Medium"
 
 
+# Expected classification for jscpd orm and type fields: excluded.
 def test_jscpd_orm_and_type_fields_dropped(tmp_path):
     columns = (
         "    id: Mapped[str] = mapped_column(String(36), "
@@ -82,6 +92,7 @@ def test_jscpd_orm_and_type_fields_dropped(tmp_path):
     assert _jscpd(tmp_path, [("src/a.ts", 1, "src/b.ts", 1, 10)]) == []
 
 
+# Expected classification for jscpd large declaration surface kept: Medium.
 def test_jscpd_large_declaration_surface_kept_medium(tmp_path):
     # A large identical type/config surface is a real duplicated
     # surface that drifts, not scaffold.
@@ -94,6 +105,7 @@ def test_jscpd_large_declaration_surface_kept_medium(tmp_path):
     assert len(kept) == 1 and kept[0].severity == "Medium"
 
 
+# Expected classification for jscpd signature only: excluded.
 def test_jscpd_signature_only_dropped(tmp_path):
     signature = (
         "def validate_record(\n"
@@ -110,6 +122,7 @@ def test_jscpd_signature_only_dropped(tmp_path):
     assert _jscpd(tmp_path, [("src/a.py", 1, "src/b.py", 1, 6)]) == []
 
 
+# Expected classification for jscpd jsx closing scaffold: excluded.
 def test_jscpd_jsx_closing_scaffold_dropped(tmp_path):
     closing = (
         "        </button>\n"
@@ -128,6 +141,7 @@ def test_jscpd_jsx_closing_scaffold_dropped(tmp_path):
     assert _jscpd(tmp_path, [("src/a.tsx", 4, "src/b.tsx", 4, 7)]) == []
 
 
+# Expected classification for jscpd imports only: excluded.
 def test_jscpd_imports_only_dropped(tmp_path):
     imports = (
         "from helpers import (\n"
@@ -142,6 +156,7 @@ def test_jscpd_imports_only_dropped(tmp_path):
     assert _jscpd(tmp_path, [("src/a.py", 1, "src/b.py", 1, 7)]) == []
 
 
+# Expected classification for jscpd generic effect fragment: excluded.
 def test_jscpd_generic_effect_fragment_dropped(tmp_path):
     fragment_a = (
         "  useEffect(() => {\n"
@@ -168,6 +183,7 @@ def test_jscpd_generic_effect_fragment_dropped(tmp_path):
     assert _jscpd(tmp_path, [("src/a.tsx", 2, "src/b.tsx", 2, 8)]) == []
 
 
+# Expected classification for jscpd dict mapping is low not: Medium.
 def test_jscpd_dict_mapping_is_low_not_medium(tmp_path):
     entries = "".join(
         f'        "{name}": record.{name},\n'
@@ -180,6 +196,7 @@ def test_jscpd_dict_mapping_is_low_not_medium(tmp_path):
     assert len(kept) == 1 and kept[0].severity == "Low"
 
 
+# Expected classification for jscpd inflated span not: Medium.
 def test_jscpd_inflated_span_not_medium(tmp_path):
     # A long claimed span sharing only a generic cleanup
     # fragment: exact-common substance is small, so no Medium
@@ -204,9 +221,11 @@ def test_jscpd_inflated_span_not_medium(tmp_path):
         assert "(22 lines)" not in finding.message
 
 
+# Check that jscpd boilerplate duplicate clusters.
 def test_jscpd_boilerplate_duplicate_clusters(tmp_path):
     # The same error-class boilerplate in three files, reported
     # as two overlapping pairs, is ONE finding.
+    # Called by test_jscpd_boilerplate_duplicate_clusters. Inputs: name, label.
     def error_file(name, label):
         return (
             f"class {name}(Exception):\n"
@@ -229,6 +248,7 @@ def test_jscpd_boilerplate_duplicate_clusters(tmp_path):
     assert len(findings) == 1, findings
 
 
+# Check that jscpd distinct neighbouring clones stay separate.
 def test_jscpd_distinct_neighbouring_clones_stay_separate(tmp_path):
     block_one = "".join(
         f"    alpha = alpha + first_step_{i}(value)\n"

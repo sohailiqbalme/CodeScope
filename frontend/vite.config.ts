@@ -1,3 +1,4 @@
+/** Builds React sources into dist for server.py and proxies development API traffic to the local FastAPI process. */
 import react from '@vitejs/plugin-react'
 import { defineConfig } from 'vite'
 

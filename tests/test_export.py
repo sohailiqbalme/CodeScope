@@ -1,3 +1,5 @@
+# Pytest regression coverage for exporter, server. Fixtures supply the inputs. Tests return no
+# value and report mismatches through assertions.
 """Export tests: GET /api/scans/{job_id}/export (JSON / CSV / Markdown / PDF).
 
 The API tests run one real sample-python scan (~10 s) and check every
@@ -23,6 +25,9 @@ from codescope import exporter, server
 SAMPLES_DIR = Path(__file__).resolve().parent.parent / "samples"
 
 
+# Translate the exception into the API error shape consumed by ErrorPanel.
+# Called by test_export_unknown_job, test_export_unknown_format. Inputs: resp, status. Returns
+# body.
 def _assert_structured_error(resp, status):
     assert resp.status_code == status, resp.text
     body = resp.json()
@@ -33,6 +38,8 @@ def _assert_structured_error(resp, status):
 
 # ------------------------------------------------------- one real scan job
 
+# Called by pytest fixture injection. Inputs: tmp_path, monkeypatch. Returns TestClient result.
+# Changes test state.
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
     """A TestClient whose server data dir is a fresh tmp dir."""
@@ -40,6 +47,8 @@ def client(tmp_path, monkeypatch):
     return TestClient(server.app)
 
 
+# Called by pytest fixture injection. Inputs: tmp_path_factory, require_all_tools. Yields records
+# or a context handle.
 @pytest.fixture(scope="module")
 def done_job(tmp_path_factory, require_all_tools):
     """One finished sample-python scan (Standard, 13 findings)."""
@@ -65,6 +74,8 @@ def done_job(tmp_path_factory, require_all_tools):
         server.DATA_DIR = old
 
 
+# Called by test_export_json_matches_results, test_export_filtered_set_matches_results. Inputs:
+# done_job. Returns json result.
 def _results(done_job):
     client, job_id = done_job
     resp = client.get(f"/api/scans/{job_id}/results")
@@ -74,6 +85,7 @@ def _results(done_job):
 
 # ---------------------------------------------------------------- formats
 
+# Check that export JSON matches results.
 def test_export_json_matches_results(done_job):
     client, job_id = done_job
     results = _results(done_job)
@@ -96,6 +108,7 @@ def test_export_json_matches_results(done_job):
     assert doc["filters_applied"] is None
 
 
+# Check that export CSV parses and matches.
 def test_export_csv_parses_and_matches(done_job):
     client, job_id = done_job
     resp = client.get(f"/api/scans/{job_id}/export",
@@ -114,6 +127,7 @@ def test_export_csv_parses_and_matches(done_job):
     assert any(r[1] == "main.py" and r[2] == "25" for r in rows[1:])
 
 
+# Check that export markdown has all sections.
 def test_export_markdown_has_all_sections(done_job):
     client, job_id = done_job
     resp = client.get(f"/api/scans/{job_id}/export",
@@ -130,6 +144,8 @@ def test_export_markdown_has_all_sections(done_job):
     assert "Possible division by zero" in text
 
 
+# Called by test_exporter_pdf_is_valid, test_export_pdf_renders_with_real_numbers. Inputs: content.
+# Returns str.
 def _pdf_text(content: bytes) -> str:
     """Text of a ReportLab PDF: decode each content stream and join.
 
@@ -161,6 +177,7 @@ def _pdf_text(content: bytes) -> str:
     return "\n".join(out)
 
 
+# Check that export pdf renders with real numbers.
 def test_export_pdf_renders_with_real_numbers(done_job):
     client, job_id = done_job
     resp = client.get(f"/api/scans/{job_id}/export",
@@ -178,6 +195,7 @@ def test_export_pdf_renders_with_real_numbers(done_job):
     assert "main.py" in text
 
 
+# Check that export default format is pdf.
 def test_export_default_format_is_pdf(done_job):
     client, job_id = done_job
     resp = client.get(f"/api/scans/{job_id}/export")
@@ -185,6 +203,7 @@ def test_export_default_format_is_pdf(done_job):
     assert resp.headers["content-type"] == "application/pdf"
 
 
+# Check that export filtered set matches results.
 def test_export_filtered_set_matches_results(done_job):
     client, job_id = done_job
     results = _results(done_job)
@@ -214,6 +233,7 @@ def test_export_filtered_set_matches_results(done_job):
 
 # ------------------------------------------------------------------ errors
 
+# Check that export unknown format.
 def test_export_unknown_format(done_job):
     client, job_id = done_job
     body = _assert_structured_error(
@@ -222,6 +242,7 @@ def test_export_unknown_format(done_job):
     assert body["error"] == "invalid_format"
 
 
+# Check that export bad severity filter.
 def test_export_bad_severity_filter(done_job):
     client, job_id = done_job
     body = _assert_structured_error(
@@ -230,6 +251,7 @@ def test_export_bad_severity_filter(done_job):
     assert body["error"] == "invalid_filter"
 
 
+# Check that export unknown job.
 def test_export_unknown_job(client):
     body = _assert_structured_error(
         client.get("/api/scans/does-not-exist/export",
@@ -237,6 +259,7 @@ def test_export_unknown_job(client):
     assert body["error"] == "job_not_found"
 
 
+# Exercise the route through the in-process API client.
 def test_export_unfinished_job(client):
     """A scan that has only just been queued has no results to export."""
     resp = client.post("/api/scans/sample",
@@ -270,6 +293,7 @@ _FAKE_RESULTS = {
 }
 
 
+# Check that exporter filename is safe and meaningful.
 def test_exporter_filename_is_safe_and_meaningful():
     name = exporter.export_filename(_FAKE_RESULTS, "pdf")
     assert name == "codescope-r-7.pdf"
@@ -278,11 +302,13 @@ def test_exporter_filename_is_safe_and_meaningful():
         "-filtered.json")
 
 
+# Check that exporter unknown format raises.
 def test_exporter_unknown_format_raises():
     with pytest.raises(ValueError, match="Unknown export format"):
         exporter.build_export(_FAKE_RESULTS, "docx")
 
 
+# Check that exporter CSV quoting and bom.
 def test_exporter_csv_quoting_and_bom():
     content, media, _ = exporter.build_export(_FAKE_RESULTS, "csv")
     assert media.startswith("text/csv")
@@ -294,6 +320,7 @@ def test_exporter_csv_quoting_and_bom():
     assert len(rows) == 3
 
 
+# Check that exporter markdown escapes pipes.
 def test_exporter_markdown_escapes_pipes():
     content, _, _ = exporter.build_export(_FAKE_RESULTS, "markdown")
     text = content.decode("utf-8")
@@ -301,6 +328,7 @@ def test_exporter_markdown_escapes_pipes():
     assert "This was a Quick scan, not a complete audit." in text
 
 
+# Check that exporter pdf is valid.
 def test_exporter_pdf_is_valid():
     content, media, _ = exporter.build_export(_FAKE_RESULTS, "pdf")
     assert media == "application/pdf"
@@ -309,6 +337,7 @@ def test_exporter_pdf_is_valid():
     assert "CodeScope scan report" in _pdf_text(content)
 
 
+# Check that exporter filters mirror the results screen.
 def test_exporter_filters_mirror_the_results_screen():
     # Severity parsing is case-insensitive; apply_filters takes the
     # canonical names it returns, exactly like the endpoint does.

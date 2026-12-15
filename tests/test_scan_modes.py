@@ -1,3 +1,5 @@
+# Pytest regression coverage for cli, future, modes, scanner, server, store, tools. Fixtures supply
+# the inputs. Tests return no value and report mismatches through assertions.
 """Scan modes (Phase 12) + progressive results + performance panel.
 
 Phase 12 — Quick / Standard / Deep:
@@ -32,6 +34,8 @@ QUICK_SKIPPED_IDS = {
 }
 
 
+# Called by pytest fixture injection. Inputs: tmp_path, monkeypatch. Returns TestClient result.
+# Changes test state.
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
     """A TestClient whose server data dir is a fresh tmp dir."""
@@ -41,6 +45,8 @@ def client(tmp_path, monkeypatch):
     return TestClient(server.app)
 
 
+# Called by test_mode_persisted_and_shown_in_api. Inputs: client, job_id, timeout. Returns body.
+# Raises AssertionError.
 def _wait_terminal(client, job_id, timeout=120):
     deadline = time.monotonic() + timeout
     body = None
@@ -54,6 +60,8 @@ def _wait_terminal(client, job_id, timeout=120):
     raise AssertionError(f"job {job_id} not terminal in {timeout}s: {body}")
 
 
+# Called by test_deep_bypasses_caches, test_rescan_inherits_previous_mode. Inputs: tmp_path.
+# Returns Path. Writes files.
 def _tiny_fixture(tmp_path: Path) -> Path:
     """One small Python file (own rules run; tools have little to do)."""
     root = tmp_path / "proj"
@@ -66,8 +74,13 @@ def _tiny_fixture(tmp_path: Path) -> Path:
     return root
 
 
+# Called by test_deep_bypasses_caches, test_rescan_inherits_previous_mode. Inputs: record. Returns
+# fake.
 def _fake_run_all(record):
     """A run_all fake that records its mode arguments and returns nothing."""
+    # Called by local test harness. Inputs: root, timeout, profiler, cache, project_id,
+    # project_fps, rule_files, manifest_fp, on_event, on_tool_done, handle, workers, enabled_tools,
+    # bypass_cache. Returns mapping.
     def fake(root, timeout=300, profiler=None, cache=None,
              project_id=None, project_fps=None, rule_files=None,
              manifest_fp=None, on_event=None, on_tool_done=None,
@@ -107,6 +120,7 @@ def test_mode_definitions():
     assert "not a complete security audit" not in modes.coverage_note("standard")
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_invalid_mode_rejected_by_scanner(tmp_path):
     """An unknown mode is a caller error (ValueError), not a failed scan."""
     with pytest.raises(ValueError, match="unknown scan mode"):
@@ -129,6 +143,7 @@ def test_cli_rejects_invalid_mode():
     assert args.mode == "standard"
 
 
+# Exercise the route through the in-process API client.
 def test_api_rejects_invalid_mode(client):
     """An unknown mode gets a 400 with a clear error, no job started."""
     resp = client.post("/api/scans/sample",
@@ -146,6 +161,7 @@ def test_api_rejects_invalid_mode(client):
 
 # ------------------------------------------- mode wiring (fast, faked tools)
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_quick_runs_only_ruff_biome_and_skips_dependencies(tmp_path,
                                                            monkeypatch):
     """Quick: only Ruff + Biome run, dependency checks are skipped, and
@@ -155,6 +171,7 @@ def test_quick_runs_only_ruff_biome_and_skips_dependencies(tmp_path,
     dep_calls: list = []
     orig_deps = future.check_dependencies
 
+    # Called by local test harness. Inputs: args, kwargs. Returns orig_deps result.
     def spy_deps(*args, **kwargs):
         dep_calls.append(True)
         return orig_deps(*args, **kwargs)
@@ -175,6 +192,7 @@ def test_quick_runs_only_ruff_biome_and_skips_dependencies(tmp_path,
     assert result["cache"]["warm_reuse"] is False
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_standard_runs_everything_and_dependencies(tmp_path, monkeypatch):
     """Standard: all eight tools run, dependency checks run, nothing skipped."""
     record: dict = {}
@@ -182,6 +200,7 @@ def test_standard_runs_everything_and_dependencies(tmp_path, monkeypatch):
     dep_calls: list = []
     orig_deps = future.check_dependencies
 
+    # Called by local test harness. Inputs: args, kwargs. Returns orig_deps result.
     def spy_deps(*args, **kwargs):
         dep_calls.append(True)
         return orig_deps(*args, **kwargs)
@@ -197,6 +216,7 @@ def test_standard_runs_everything_and_dependencies(tmp_path, monkeypatch):
     assert result["skipped_checks"] == []
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_deep_bypasses_caches(tmp_path, monkeypatch):
     """Deep: run_all is called with bypass_cache=True, and the
     dependency checks get no registry cache (fresh live lookups)."""
@@ -205,6 +225,7 @@ def test_deep_bypasses_caches(tmp_path, monkeypatch):
     dep_kwargs: list = []
     orig_deps = future.check_dependencies
 
+    # Called by local test harness. Inputs: args, kwargs. Returns orig_deps result.
     def spy_deps(*args, **kwargs):
         dep_kwargs.append(kwargs)
         return orig_deps(*args, **kwargs)
@@ -222,6 +243,7 @@ def test_deep_bypasses_caches(tmp_path, monkeypatch):
     assert result["cache"]["warm_reuse"] is False
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_rescan_inherits_previous_mode(tmp_path, monkeypatch):
     """A re-scan keeps the previous scan's mode unless one is named."""
     record: dict = {}
@@ -238,6 +260,7 @@ def test_rescan_inherits_previous_mode(tmp_path, monkeypatch):
     assert third["skipped_checks"] == []
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_project_cache_keyed_by_mode(tmp_path):
     """The whole-scan cache keeps one row per mode: a Quick row can
     only satisfy another Quick scan, and an old (pre-mode) row still
@@ -275,6 +298,8 @@ def test_project_cache_keyed_by_mode(tmp_path):
 
 # --------------------------------------- real scans: isolation + deep (slow)
 
+# Run the case in a disposable directory to isolate filesystem state. Counts require all eight
+# external programs.
 def test_quick_then_standard_cache_isolation(tmp_path, require_all_tools):
     """A Quick scan followed by a Standard scan yields the FULL
     Standard finding set — the Quick scan's missing tool findings
@@ -312,6 +337,7 @@ def test_quick_then_standard_cache_isolation(tmp_path, require_all_tools):
         conn.close()
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_deep_never_reuses_and_matches_standard(tmp_path):
     """Deep never warm-reuses (twice in a row) and finds the same set
     as Standard; no tool stage is served from cache. sample-python
@@ -337,6 +363,7 @@ def test_deep_never_reuses_and_matches_standard(tmp_path):
 
 # ------------------------------------------------------------- API: mode
 
+# Exercise the route through the in-process API client. Counts require all eight external programs.
 def test_mode_persisted_and_shown_in_api(client, require_all_tools):
     """A Quick sample scan: the job status and the results both show
     the mode + the skipped checks, and the results carry the cache
@@ -387,6 +414,7 @@ def test_mode_persisted_and_shown_in_api(client, require_all_tools):
 
 # ------------------------------------------------- progressive results API
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_partial_findings_endpoint_on_seeded_running_job(client, tmp_path):
     """The endpoint's logic, deterministically: a job still running
     with findings already streamed returns them + growing counts,
@@ -438,6 +466,7 @@ def test_partial_findings_endpoint_on_seeded_running_job(client, tmp_path):
     assert done["total_so_far"] == 3
 
 
+# Exercise the route through the in-process API client.
 def test_partial_findings_endpoint_unknown_job_and_not_started(client):
     """404 for an unknown job; 409 while the scan row does not exist yet."""
     assert client.get("/api/scans/nope/findings").status_code == 404
@@ -447,6 +476,7 @@ def test_partial_findings_endpoint_unknown_job_and_not_started(client):
     assert client.get(f"/api/scans/{job_id}/findings").status_code == 409
 
 
+# Exercise the route through the in-process API client. Counts require all eight external programs.
 def test_partial_findings_grow_during_real_scan(client, require_all_tools):
     """End to end: polling the partial endpoint during a real
     sample-python scan sees findings appear before the job is done

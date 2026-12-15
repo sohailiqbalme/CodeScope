@@ -1,3 +1,5 @@
+# Pytest regression coverage for normalizer. Fixtures supply the inputs. Tests return no value and
+# report mismatches through assertions.
 """Regression tests for audit round 4d jscpd churn.
 
 Every fix is pinned both directions: the target shape must
@@ -11,6 +13,9 @@ import json
 from codescope import normalizer
 
 
+# Stage isolated input for this regression case so the bundled project stays unchanged.
+# Called by test_jscpd_error_handler_medium, test_jscpd_inflight_cache_medium. Inputs: root, rel,
+# text. Returns path. Writes files.
 def _write(root, rel, text):
     path = root / rel
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -18,6 +23,9 @@ def _write(root, rel, text):
     return path
 
 
+# Convert the synthetic clone pairs to findings using the production normalizer.
+# Called by test_jscpd_error_handler_medium, test_jscpd_inflight_cache_medium. Inputs: root,
+# clones. Returns _jscpd_ends result.
 def _jscpd(root, clones):
     """clones: [(first, first_start, second, second_start, lines)]"""
     return _jscpd_ends(root, [
@@ -27,6 +35,9 @@ def _jscpd(root, clones):
         in clones])
 
 
+# Preserve each clone span when constructing the synthetic duplication report.
+# Called by _jscpd, test_jscpd_submit_then_chain_medium. Inputs: root, clones. Returns normalize
+# result.
 def _jscpd_ends(root, clones):
     """clones: [(first, first_start, first_end,
     second, second_start, second_end)]"""
@@ -43,10 +54,13 @@ def _jscpd_ends(root, clones):
 
 # ---------------- item 2: small argument/prop units restored
 
+# Expected classification for jscpd create user arg unit: Low.
 def test_jscpd_create_user_arg_unit_kept_low(tmp_path):
     # Identical call arguments carrying real values (a renamed
     # variable, a computed hash) are a small duplicated unit,
     # however declaration-shaped the kwargs lines are.
+    # Called by test_jscpd_inflight_cache_medium, test_jscpd_submit_then_chain_medium. Inputs: var,
+    # role.
     def side(var, role):
         return (
             "def create(db, clean_name, normalized_email, password):\n"
@@ -65,7 +79,10 @@ def test_jscpd_create_user_arg_unit_kept_low(tmp_path):
     assert findings[0].severity == "Low"
 
 
+# Expected classification for jscpd flag construction arg unit: Low.
 def test_jscpd_flag_construction_arg_unit_kept_low(tmp_path):
+    # Called by test_jscpd_inflight_cache_medium, test_jscpd_submit_then_chain_medium. Inputs:
+    # cond, field.
     def side(cond, field):
         return (
             "def check(company, parsed, flags):\n"
@@ -87,7 +104,10 @@ def test_jscpd_flag_construction_arg_unit_kept_low(tmp_path):
     assert findings[0].severity == "Low"
 
 
+# Expected classification for jscpd error state prop unit: Low.
 def test_jscpd_error_state_prop_unit_kept_low(tmp_path):
+    # Called by test_jscpd_fetch_effect_frame_still_low, test_jscpd_error_state_prop_unit_kept_low.
+    # Inputs: name, key, setter.
     def screen(name, key, setter):
         return (
             f"export function {name}Screen() {{\n"
@@ -114,9 +134,12 @@ def test_jscpd_error_state_prop_unit_kept_low(tmp_path):
     assert findings[0].severity == "Low"
 
 
+# Expected classification for jscpd passthrough kwargs tail: excluded.
 def test_jscpd_passthrough_kwargs_tail_still_dropped(tmp_path):
     # Same-name passthrough kwargs are call scaffold, not an
     # argument unit: the round-4c drop must not trade back.
+    # Called by test_jscpd_passthrough_kwargs_tail_still_dropped. Inputs: name, rule_id,
+    # missing_name.
     def rule(name, rule_id, missing_name):
         return (
             f"def {name}(inputs, passed, {missing_name}, source,"
@@ -138,6 +161,7 @@ def test_jscpd_passthrough_kwargs_tail_still_dropped(tmp_path):
     assert _jscpd(tmp_path, [("src/a.py", 8, "src/b.py", 8, 6)]) == []
 
 
+# Expected classification for jscpd import utc now: excluded.
 def test_jscpd_import_utc_now_still_dropped(tmp_path):
     body = ("from sqlalchemy.orm import Mapped, mapped_column\n"
             "\n"
@@ -155,6 +179,7 @@ def test_jscpd_import_utc_now_still_dropped(tmp_path):
     assert _jscpd(tmp_path, clones) == []
 
 
+# Expected classification for jscpd login cover button: Low.
 def test_jscpd_login_cover_button_kept_low(tmp_path):
     # One side carries a style-function prop (5 lines), the
     # other a plain style prop: the shared button JSX is a
@@ -203,6 +228,7 @@ def test_jscpd_login_cover_button_kept_low(tmp_path):
     assert findings[0].severity == "Low"
 
 
+# Expected classification for jscpd jsx closing only: excluded.
 def test_jscpd_jsx_closing_only_still_dropped(tmp_path):
     tail = ("          </Text>\n"
             "        </View>\n"
@@ -219,6 +245,7 @@ def test_jscpd_jsx_closing_only_still_dropped(tmp_path):
     assert _jscpd(tmp_path, [("src/A.tsx", 5, "src/B.tsx", 5, 6)]) == []
 
 
+# Expected classification for jscpd token field: Low.
 def test_jscpd_token_field_still_kept_low(tmp_path):
     field = ("      <label>\n"
              "        {t(\"auth.token\")}\n"
@@ -268,11 +295,14 @@ _PILL_ROW = (
     "      ) : null}\n")
 
 
+# Called by test_jscpd_pill_row_pair_still_medium, test_jscpd_many_region_jsx_boilerplate_low.
+# Inputs: name.
 def _pill_screen(name):
     return (f"export function {name}Screen() {{\n  return (\n"
             "    <div>\n" + _PILL_ROW + "    </div>\n  );\n}\n")
 
 
+# Expected classification for jscpd pill row pair: Medium.
 def test_jscpd_pill_row_pair_still_medium(tmp_path):
     _write(tmp_path, "src/A.tsx", _pill_screen("Alpha"))
     _write(tmp_path, "src/B.tsx", _pill_screen("Beta"))
@@ -281,6 +311,7 @@ def test_jscpd_pill_row_pair_still_medium(tmp_path):
     assert findings[0].severity == "Medium"
 
 
+# Expected classification for jscpd many region jsx boilerplate: Low.
 def test_jscpd_many_region_jsx_boilerplate_low(tmp_path):
     # The same dense JSX unit spread over eight screens is
     # boilerplate reported once at Low, not Medium on the
@@ -297,6 +328,7 @@ def test_jscpd_many_region_jsx_boilerplate_low(tmp_path):
 
 # ---------------- item 3: dense substantive Mediums restored
 
+# Expected classification for jscpd market constants effect: Medium.
 def test_jscpd_market_constants_effect_medium(tmp_path):
     # Mirrored known-ids data plus state/effect/retry logic,
     # anchored on an import fragment with a docstring between:
@@ -360,7 +392,10 @@ def test_jscpd_market_constants_effect_medium(tmp_path):
     assert findings[0].severity == "Medium"
 
 
+# Expected classification for jscpd fetch effect frame: Low.
 def test_jscpd_fetch_effect_frame_still_low(tmp_path):
+    # Called by test_jscpd_fetch_effect_frame_still_low, test_jscpd_error_state_prop_unit_kept_low.
+    # Inputs: name, fetch, setter.
     def screen(name, fetch, setter):
         return (
             f"export function {name}Screen() {{\n"
@@ -407,6 +442,7 @@ def test_jscpd_fetch_effect_frame_still_low(tmp_path):
     assert all(f.severity == "Low" for f in findings), findings
 
 
+# Expected classification for jscpd unavailable branch: Medium.
 def test_jscpd_unavailable_branch_medium(tmp_path):
     body = ("            if indicator is None:\n"
             "                unavailable.append(\n"
@@ -431,6 +467,7 @@ def test_jscpd_unavailable_branch_medium(tmp_path):
     assert findings[0].severity == "Medium"
 
 
+# Expected classification for jscpd error handler: Medium.
 def test_jscpd_error_handler_medium(tmp_path):
     body = ("  const handleError = (err: unknown) => {\n"
             "    setStatusMessage(\"\");\n"
@@ -454,6 +491,7 @@ def test_jscpd_error_handler_medium(tmp_path):
     assert findings[0].severity == "Medium"
 
 
+# Expected classification for jscpd request helper: Low.
 def test_jscpd_request_helper_still_low(tmp_path):
     body = ("async function requestJson<T>(path: string,"
             " init: RequestInit): Promise<T> {\n"
@@ -486,6 +524,7 @@ def test_jscpd_request_helper_still_low(tmp_path):
     assert findings[0].severity == "Low"
 
 
+# Expected classification for jscpd simple wrappers: Low.
 def test_jscpd_simple_wrappers_still_low(tmp_path):
     body = ("export async function loginAccount(input: {\n"
             "  email: string;\n"
@@ -512,9 +551,12 @@ def test_jscpd_simple_wrappers_still_low(tmp_path):
     assert findings[0].severity == "Low"
 
 
+# Expected classification for jscpd inflight cache: Medium.
 def test_jscpd_inflight_cache_medium(tmp_path):
     # The arrow-IIFE body is code, not a declaration
     # continuation: the in-flight cache logic is Medium.
+    # Called by test_jscpd_inflight_cache_medium, test_jscpd_submit_then_chain_medium. Inputs:
+    # name.
     def side(name):
         return (
             "let macroInflight: Promise<MacroData> | null = null;\n"
@@ -547,9 +589,12 @@ def test_jscpd_inflight_cache_medium(tmp_path):
     assert findings[0].severity == "Medium"
 
 
+# Expected classification for jscpd submit then chain: Medium.
 def test_jscpd_submit_then_chain_medium(tmp_path):
     # ``void askQuestion(id, {`` is a call, not a bare
     # signature: its then-chain body is copied logic.
+    # Called by test_jscpd_inflight_cache_medium, test_jscpd_submit_then_chain_medium. Inputs:
+    # speak, extra.
     def side(speak, extra):
         return (
             "export function Screen() {\n"
@@ -592,6 +637,7 @@ def test_jscpd_submit_then_chain_medium(tmp_path):
     assert findings[0].severity == "Medium"
 
 
+# Expected classification for jscpd bare signature interface: excluded.
 def test_jscpd_bare_signature_interface_still_dropped(tmp_path):
     _write(tmp_path, "src/IListener.cs",
            "interface IListener\n{\n    void OnFailed(\n"
@@ -606,6 +652,7 @@ def test_jscpd_bare_signature_interface_still_dropped(tmp_path):
         "src/IListener.cs", 3, 7, "src/Listener.cs", 3, 7)]) == []
 
 
+# Expected classification for jscpd go import block: excluded.
 def test_jscpd_go_import_block_still_dropped(tmp_path):
     body = ("package main\n\nimport (\n"
             "    \"bytes\"\n    \"fmt\"\n    \"os\"\n)\n\n"
@@ -617,11 +664,14 @@ def test_jscpd_go_import_block_still_dropped(tmp_path):
 
 # ---------------- item 4: containment, re-anchor, surfaces
 
+# Called by test_jscpd_contained_distinct_text_kept, test_jscpd_contained_same_text_still_deduped.
+# Inputs: tag, count. Returns join result.
 def _block(tag, count):
     return "".join(f"value = {tag}_{i}(value)\n"
                    for i in range(count))
 
 
+# Check that jscpd contained distinct text kept.
 def test_jscpd_contained_distinct_text_kept(tmp_path):
     # A clone inside a larger cluster's spans whose duplicated
     # text is not part of that cluster's text is its own
@@ -649,6 +699,7 @@ def test_jscpd_contained_distinct_text_kept(tmp_path):
     assert "src/d.py (line 13)" in submit_finding.message
 
 
+# Check that jscpd contained same text still deduped.
 def test_jscpd_contained_same_text_still_deduped(tmp_path):
     # The same span shape, but the contained clone's text is
     # already part of the parent cluster's duplicated text:
@@ -673,6 +724,7 @@ def test_jscpd_contained_same_text_still_deduped(tmp_path):
     assert len(findings) == 1, findings
 
 
+# Called by test_jscpd_stylesheet_pair_medium_reanchored.
 def _style_body():
     entries = "".join(
         f"      prop{i}: palette.tone{i},\n" for i in range(8))
@@ -686,6 +738,7 @@ def _style_body():
             "}\n")
 
 
+# Check that jscpd stylesheet pair medium reanchored.
 def test_jscpd_stylesheet_pair_medium_reanchored(tmp_path):
     # A verbatim StyleSheet pair clustered with a small
     # style-entry fragment from another file anchors at the
@@ -716,6 +769,7 @@ def test_jscpd_stylesheet_pair_medium_reanchored(tmp_path):
     assert "aaa" not in findings[0].message
 
 
+# Expected classification for jscpd large token surface: Medium.
 def test_jscpd_large_token_surface_still_medium(tmp_path):
     fields = "".join(f"  token_{i}: string;\n" for i in range(14))
     entries = "".join(
@@ -731,7 +785,9 @@ def test_jscpd_large_token_surface_still_medium(tmp_path):
     assert findings[0].severity == "Medium"
 
 
+# Check that jscpd error class cluster still low once.
 def test_jscpd_error_class_cluster_still_low_once(tmp_path):
+    # Called by test_jscpd_error_class_cluster_still_low_once. Inputs: name, label.
     def error_file(name, label):
         return (
             f"class {name}(Exception):\n"
@@ -755,6 +811,7 @@ def test_jscpd_error_class_cluster_still_low_once(tmp_path):
     assert findings[0].severity == "Low"
 
 
+# Expected classification for jscpd dense error class: Medium.
 def test_jscpd_dense_error_class_still_medium(tmp_path):
     body = (
         "export interface ApiErrorShape {\n"

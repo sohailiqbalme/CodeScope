@@ -1,3 +1,5 @@
+# Maps each external report to Finding records. Uses source context to select locations, relevance
+# and severity before storage.
 """CodeScope — normalise each external tool's output into Finding objects.
 
 One parser per tool. Every parser is wrapped in try/except and returns []
@@ -166,6 +168,7 @@ SEVERITY_MAP = {
 }
 
 
+# Called by _parse_osv, _parse_trivy. Inputs: value. Returns str.
 def map_severity(value) -> str:
     """Map a tool's severity string to a Finding severity."""
     if value is None:
@@ -176,6 +179,7 @@ def map_severity(value) -> str:
     return SEVERITY_MAP.get(str(value).strip().lower(), "Medium")
 
 
+# Called by _parse_osv, _parse_ruff. Inputs: path, root. Returns str.
 def _rel(path: str | None, root: Path) -> str:
     """Make a tool-reported path relative to root, POSIX style."""
     if not path:
@@ -199,6 +203,7 @@ def _rel(path: str | None, root: Path) -> str:
     return text.lstrip("/")
 
 
+# Called by normalize. Inputs: raw_stdout.
 def _load_json(raw_stdout: str):
     """Parse stdout as JSON; tolerate leading non-JSON lines."""
     text = (raw_stdout or "").strip()
@@ -228,6 +233,7 @@ def _load_json(raw_stdout: str):
 _SEVERITY_RANK = {"Low": 0, "Medium": 1, "High": 2, "Critical": 3}
 
 
+# Called by _parse_trivy, _parse_biome. Inputs: severity, cap. Returns str.
 def _cap_severity(severity: str, cap: str | None) -> str:
     """*severity*, lowered to *cap* when it exceeds it (never raised)."""
     if cap is None:
@@ -235,6 +241,7 @@ def _cap_severity(severity: str, cap: str | None) -> str:
     return severity if _SEVERITY_RANK.get(severity, 1) <= _SEVERITY_RANK[cap] else cap
 
 
+# Called by _biome_severity. Inputs: a, b. Returns str.
 def _min_severity(a: str, b: str) -> str:
     return a if _SEVERITY_RANK.get(a, 1) <= _SEVERITY_RANK.get(b, 1) else b
 
@@ -261,6 +268,7 @@ _CONTEXT_ORDER = ("fixture", "test", "example", "docs")
 _DOC_SUFFIXES = {".md", ".rst", ".adoc"}
 
 
+# Called by scope, _parse_ruff. Inputs: rel_path. Returns str | None.
 def path_context(rel_path: str) -> str | None:
     """Non-production context of a repo-relative path, or None.
 
@@ -309,6 +317,7 @@ def path_context(rel_path: str) -> str | None:
     return None
 
 
+# Called by _parse_trivy, _parse_biome. Inputs: context, cap, severity. Returns str.
 def _context_label(context: str, cap: str = "Low",
                    severity: str | None = None) -> str:
     """Truthful cap label: "capped at" only when the cap actually
@@ -321,6 +330,7 @@ def _context_label(context: str, cap: str = "Low",
     return f" [{context}-context: severity capped at {cap}]"
 
 
+# Called by _parse_jscpd, _parse_semgrep. Inputs: reason, cap, severity. Returns str.
 def _cap_label(reason: str, cap: str, severity: str) -> str:
     """Same truthfulness rule for non-context caps."""
     if _SEVERITY_RANK.get(severity, 1) <= _SEVERITY_RANK[cap]:
@@ -366,6 +376,7 @@ _TEST_SOURCE_NAME_RE = re.compile(
     r"|^conftest\.py$")
 
 
+# Called by is_fixture_data_path. Inputs: rel_path. Returns bool.
 def is_test_source_name(rel_path: str) -> bool:
     """True when the FILENAME marks test source (not test data).
 
@@ -377,6 +388,7 @@ def is_test_source_name(rel_path: str) -> bool:
     return bool(_TEST_SOURCE_NAME_RE.match(Path(rel_path).name))
 
 
+# Called by _parse_ruff, _parse_biome. Inputs: rel_path. Returns bool.
 def is_fixture_data_path(rel_path: str) -> bool:
     """True for test-fixture DATA files (see block comment above)."""
     if not rel_path or is_test_source_name(rel_path):
@@ -412,6 +424,7 @@ _SYNTAX_HEAD = (
     "file.")
 
 
+# Called by _parse_ruff, _parse_biome. Inputs: rel_path, line, detail. Returns str.
 def syntax_message(rel_path: str, line: int, detail: str) -> str:
     """Canonical SYNTAX message (see _SYNTAX_HEAD)."""
     detail = (detail or "").strip()
@@ -447,6 +460,7 @@ _PLACEHOLDER_MARKERS = (
 _FILE_LINES_CACHE: dict[tuple[str, str, float, int], list[str]] = {}
 
 
+# Called by _parse_trivy, _parse_jscpd. Inputs: root, rel_path. Returns list[str].
 def _file_lines(root: Path, rel_path: str) -> list[str]:
     """Lines of root/rel_path (bounded, cached), [] when unreadable.
 
@@ -477,6 +491,7 @@ def _file_lines(root: Path, rel_path: str) -> list[str]:
     return lines
 
 
+# Called by _parse_semgrep, _secret_finding. Inputs: root, rel_path, line. Returns str.
 def _flagged_line(root: Path, rel_path: str, line: int) -> str:
     lines = _file_lines(root, rel_path)
     if 1 <= line <= len(lines):
@@ -484,6 +499,7 @@ def _flagged_line(root: Path, rel_path: str, line: int) -> str:
     return ""
 
 
+# Called by _parse_jscpd, _parse_semgrep. Inputs: root, rel_path. Returns str | None.
 def _file_context(root: Path, rel_path: str) -> str | None:
     """path_context plus content-proven test-helper context.
 
@@ -505,10 +521,12 @@ def _file_context(root: Path, rel_path: str) -> str | None:
     return None
 
 
+# Called by _secret_finding. Inputs: line_text. Returns bool.
 def _is_known_sample(line_text: str) -> bool:
     return any(value in line_text for value in _KNOWN_SAMPLE_VALUES)
 
 
+# Called by _secret_finding. Inputs: line_text. Returns bool.
 def _is_placeholder(line_text: str) -> bool:
     lowered = line_text.lower()
     return any(marker in lowered for marker in _PLACEHOLDER_MARKERS)
@@ -527,6 +545,7 @@ _SECRET_FIX = ("Remove the secret from the code and rotate it; "
                "use environment variables or a secret manager.")
 
 
+# Called by _parse_semgrep, _secret_finding. Inputs: rule_id. Returns str | None.
 def _secret_kind(rule_id: str) -> str | None:
     """Canonical secret kind for cross-tool dedup, or None."""
     lowered = (rule_id or "").lower()
@@ -537,6 +556,7 @@ def _secret_kind(rule_id: str) -> str | None:
     return None
 
 
+# Called by _secret_finding. Inputs: root, rel_path, reported. Returns int.
 def _private_key_header_line(root: Path, rel_path: str, reported: int) -> int:
     """Line of the BEGIN ... PRIVATE KEY header (tools disagree by a
     line: Trivy reports the match end, others the header)."""
@@ -546,6 +566,8 @@ def _private_key_header_line(root: Path, rel_path: str, reported: int) -> int:
     return reported
 
 
+# Called by _parse_trivy, _parse_semgrep. Inputs: tool, rule_id, severity, rel_path, line, message,
+# root. Returns Finding | None.
 def _secret_finding(tool: str, rule_id: str, severity: str, rel_path: str,
                     line: int, message: str, root: Path) -> Finding | None:
     """Build a secret Finding with context/sample/placeholder handling.
@@ -639,6 +661,7 @@ _SEMGREP_LANG_EXTS = {
 }
 
 
+# Called by _parse_semgrep. Inputs: check_id, rel_path. Returns bool.
 def _semgrep_language_applies(check_id: str, rel_path: str) -> bool:
     prefix = (check_id or "").split(".", 1)[0].lower()
     exts = _SEMGREP_LANG_EXTS.get(prefix)
@@ -658,6 +681,7 @@ _EXAMPLE_HOSTS = {"example.com", "example.org", "example.net",
                   "localhost", "127.0.0.1", "::1"}
 
 
+# Called by _parse_semgrep. Inputs: line_text. Returns bool.
 def _only_example_or_loopback_targets(line_text: str) -> bool:
     """True when every URL on the line points at an example/loopback
     host — an insecure-transport finding there exposes nothing.
@@ -713,6 +737,7 @@ _BIDI_CHARS = "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
 _REGEXP_ESCAPE_FUNCS = {"escapeRegExp", "escapeRegex", "escape"}
 
 
+# Called by _ident_safe, parse_primary. Inputs: text. Returns list[tuple[str, object]].
 def _js_tokens(text: str) -> list[tuple[str, object]]:
     """Tokenise a JS expression fragment: (kind, value) with kind
     str/tpl/regex/ident/num/punct. Template values are the list of
@@ -811,31 +836,44 @@ def _js_tokens(text: str) -> list[tuple[str, object]]:
     return tokens
 
 
+# Used by _ident_safe, parse_primary.
 class _RegExpArgParser:
     """Safety of a RegExp pattern expression: True only when every
     part is a fixed string, an escaped value, or .source of an
     existing RegExp. Nodes are dicts: safe/kind/name/receiver/args."""
 
+    # Inputs: tokens, lines, line, depth, seen. Returns None. Updates instance state.
     def __init__(self, tokens, lines, line, depth=0, seen=frozenset()):
         self.tokens, self.pos = tokens, 0
         self.lines, self.line = lines, line
         self.depth, self.seen = depth, seen
 
+    # Look ahead without consuming a token so the enclosing production can choose its branch.
+    # Called by next, parse_unary.
     def peek(self):
         return self.tokens[self.pos] if self.pos < len(self.tokens) \
             else (None, None)
 
+    # Consume one token after a production has selected it, leaving the cursor at the next
+    # candidate.
+    # Called by scope, _js_tokens. Returns token. Updates instance state.
     def next(self):
         token = self.peek()
         self.pos += 1
         return token
 
+    # Called by parse_primary, _python_string_lines. Returns dict.
     def parse(self) -> dict:
+        # Recursive descent starts at the lowest precedence. Reject unconsumed syntax instead of
+        # trusting a parsed prefix.
         node = self.parse_ternary()
         if self.pos < len(self.tokens):
             node = {"safe": False, "kind": "trailing"}
         return node
 
+    # Parse both conditional arms recursively. Only two safe possible results justify a safe
+    # classification.
+    # Called by parse, _parse_args. Returns dict.
     def parse_ternary(self) -> dict:
         node = self.parse_concat()
         while self.peek() in (("punct", "==="), ("punct", "!=="),
@@ -857,6 +895,9 @@ class _RegExpArgParser:
                     "kind": "ternary"}
         return node
 
+    # Fold concatenation and logical alternatives conservatively because either operand can
+    # contribute text.
+    # Called by parse_ternary. Returns dict.
     def parse_concat(self) -> dict:
         node = self.parse_unary()
         while self.peek() in (("punct", "+"), ("punct", "||"),
@@ -867,6 +908,9 @@ class _RegExpArgParser:
                     "kind": "concat"}
         return node
 
+    # Bind prefix operators before combining operands and classify unsupported transformations
+    # conservatively.
+    # Called by parse_concat. Returns dict.
     def parse_unary(self) -> dict:
         if self.peek() in (("punct", "!"), ("punct", "~"),
                            ("punct", "-"), ("punct", "+")) \
@@ -887,6 +931,8 @@ class _RegExpArgParser:
             return {"safe": False, "kind": "new"}
         return self.parse_postfix()
 
+    # Attach member access and calls to a primary before considering lower-precedence combinations.
+    # Called by parse_unary, _regexp_pattern_safe. Returns dict.
     def parse_postfix(self) -> dict:
         node = self.parse_primary()
         while True:
@@ -912,6 +958,9 @@ class _RegExpArgParser:
             else:
                 return node
 
+    # Collect argument nodes until the matching delimiter so nested calls keep their own argument
+    # lists.
+    # Called by parse_postfix. Returns list[dict]. Updates instance state.
     def _parse_args(self) -> list[dict]:
         self.next()  # (
         args = []
@@ -950,6 +999,7 @@ class _RegExpArgParser:
             self.next()
         return args
 
+    # Called by parse_postfix. Inputs: callee, args. Returns dict.
     def _call_node(self, callee: dict, args: list[dict]) -> dict:
         safe = False
         name = callee.get("name") if callee["kind"] == "member" \
@@ -984,6 +1034,9 @@ class _RegExpArgParser:
         return {"safe": safe, "kind": "call", "callee": name,
                 "receiver": receiver, "args": args}
 
+    # Classify literals, names and grouped expressions at the leaves of this restricted expression
+    # grammar.
+    # Called by parse_postfix. Returns dict. Updates instance state.
     def parse_primary(self) -> dict:
         kind, value = self.next()
         if kind == "str":
@@ -1010,6 +1063,8 @@ class _RegExpArgParser:
             return node
         if (kind, value) == ("punct", "("):
             start = self.pos
+            # Recursive descent starts at the lowest precedence. Reject unconsumed syntax instead
+            # of trusting a parsed prefix.
             node = self.parse_ternary()
             inner = self.tokens[start:self.pos]
             if self.peek() == ("punct", ")"):
@@ -1034,6 +1089,8 @@ class _RegExpArgParser:
             return {"safe": False, "kind": "object"}
         return {"safe": False, "kind": "other"}
 
+    # Advance over nested delimiters without mistaking an inner closing token for the outer one.
+    # Called by parse_postfix, parse_primary. Inputs: opening, closing. Returns None.
     def _skip_balanced(self, opening: str, closing: str) -> None:
         depth = 0
         while self.peek() != (None, None):
@@ -1045,6 +1102,7 @@ class _RegExpArgParser:
                 if depth == 0:
                     return
 
+    # Called by _ident_safe, _source_evidence. Inputs: name. Returns str | None.
     def _assignment_rhs(self, name: str) -> str | None:
         """RHS of the last plain assignment/declaration of *name*
         at or before the flagged line, or None."""
@@ -1061,6 +1119,7 @@ class _RegExpArgParser:
                 rhs = match.group(1)
         return rhs
 
+    # Called by parse_primary. Inputs: name. Returns bool.
     def _ident_safe(self, name: str) -> bool:
         """Identifier defined in-file from a fixed / escaped /
         .source expression (last assignment wins)."""
@@ -1078,6 +1137,7 @@ class _RegExpArgParser:
         return bool(node["safe"] and parser.peek()
                     in ((None, None), ("punct", ",")))
 
+    # Called by parse_postfix. Inputs: node. Returns bool.
     def _source_evidence(self, node: dict) -> bool:
         """Receiver of .source is an existing RegExp: a regex
         literal, a RegExp(...) call, a parenthesised fallback to
@@ -1114,6 +1174,7 @@ class _RegExpArgParser:
         return False
 
 
+# Called by _semgrep_mechanism. Inputs: lines, line. Returns bool.
 def _regexp_pattern_safe(lines: list[str], line: int) -> bool:
     """True when every RegExp(...) call on the flagged line (or
     started just above it, same statement) has a proven-safe
@@ -1148,6 +1209,7 @@ def _regexp_pattern_safe(lines: list[str], line: int) -> bool:
 
 
 
+# Called by _semgrep_mechanism. Inputs: lines, start_line, open_col. Returns str | None.
 def _parenthesised_expr(lines: list[str], start_line: int,
                         open_col: int) -> str | None:
     """Text of the parenthesised expression whose ``(`` sits at
@@ -1182,6 +1244,8 @@ def _parenthesised_expr(lines: list[str], start_line: int,
     return None
 
 
+# Called by _parse_semgrep. Inputs: check_id, rel_path, line, root. Returns tuple[bool, str | None,
+# str].
 def _semgrep_mechanism(check_id: str, rel_path: str, line: int,
                        root: Path) -> tuple[bool, str | None, str]:
     """(drop, cap, cap_reason) for one Semgrep finding."""
@@ -1799,6 +1863,8 @@ def _semgrep_mechanism(check_id: str, rel_path: str, line: int,
     return False, None, ""
 
 
+# Translate semgrep report fields into project-relative findings for the common review queue.
+# Inputs: data, root. Returns list[Finding].
 def _parse_semgrep(data: dict, root: Path) -> list[Finding]:
     findings: list[Finding] = []
     for item in data.get("results") or []:
@@ -1953,6 +2019,7 @@ _SCOPE_CAPS = {"dev": "Medium", "test": "Low", "docs": "Low",
                "example": "Low", "fixture": "Low"}
 
 
+# Called by _build, _dep_index. Inputs: filename. Returns str | None.
 def _manifest_ecosystem(filename: str) -> str | None:
     name = filename.lower()
     if name in _MANIFEST_ECOSYSTEM:
@@ -1964,10 +2031,12 @@ def _manifest_ecosystem(filename: str) -> str | None:
     return None
 
 
+# Called by add, scope. Inputs: name. Returns str.
 def _norm_pkg(name: str) -> str:
     return re.sub(r"[-_.]+", "-", (name or "").strip().lower())
 
 
+# Called by scope, _build. Inputs: version. Returns str.
 def _norm_version(version: str) -> str:
     text = (version or "").strip().lower().lstrip("v")
     text = text.split("+", 1)[0].replace("-", ".")
@@ -1977,6 +2046,7 @@ def _norm_version(version: str) -> str:
     return ".".join(parts)
 
 
+# Called by _uv_scope, _parse_manifest_for_index. Inputs: group. Returns str.
 def _group_scope(group: str) -> str:
     """Scope of a dependency-group name (docs/tests/dev/typing/...)."""
     lowered = (group or "").lower()
@@ -1987,9 +2057,11 @@ def _group_scope(group: str) -> str:
     return "dev"
 
 
+# Used by _dep_index.
 class _DepIndex:
     """Pins + scope data from every manifest/lockfile under root."""
 
+    # Inputs: root. Returns None. Updates instance state.
     def __init__(self, root: Path):
         self.root = root
         self.pins: dict[str, set[tuple[str, str]]] = {}
@@ -2001,6 +2073,7 @@ class _DepIndex:
         self._build()
 
     # -- construction -------------------------------------------------
+    # Called by __init__. Returns None. Updates instance state.
     def _build(self) -> None:
         found: list[tuple[str, Path, str]] = []
         for dirpath, dirnames, filenames in os.walk(self.root):
@@ -2031,6 +2104,7 @@ class _DepIndex:
                 self.pins.setdefault(ecosystem, set()).add(
                     (_norm_pkg(name), _norm_version(version)))
 
+    # Called by _parse_osv. Inputs: manifest_rel, pkg, version. Returns bool.
     def is_phantom(self, manifest_rel: str, pkg: str, version: str) -> bool:
         """True when pkg@version is pinned in no manifest of its
         ecosystem anywhere in the repo (scanner-resolved version)."""
@@ -2044,6 +2118,8 @@ class _DepIndex:
             self.pins.get(ecosystem, set())
 
     # -- scope ---------------------------------------------------------
+    # Called by _vuln_finding. Inputs: manifest_rel, pkg, version. Returns tuple[str | None, str |
+    # None].
     def scope(self, manifest_rel: str, pkg: str,
               version: str) -> tuple[str | None, str | None]:
         """(cap, label) for a dependency finding; (None, None) = runtime."""
@@ -2080,6 +2156,7 @@ class _DepIndex:
                            if _SCOPE_CAPS.get(scope, "Medium") == cap)
         return cap, f"{label_scope}-only dependency"
 
+    # Called by scope. Inputs: parsed, name. Returns tuple[str | None, str | None].
     def _uv_scope(self, parsed: dict, name: str) -> tuple[str | None, str | None]:
         if not parsed.get("has_root"):
             return None, None  # no root package: cannot tell, fail open
@@ -2097,6 +2174,7 @@ class _DepIndex:
             return "Low", f"{'/'.join(sorted(groups))}-only dependency"
         return "Medium", f"{'/'.join(sorted(groups))}-only dependency"
 
+    # Called by scope. Inputs: parsed, module. Returns tuple[str | None, str | None].
     def _go_scope(self, parsed: dict, module: str) -> tuple[str | None, str | None]:
         imports = self._go_import_contexts(module)
         if "prod" in imports:
@@ -2108,6 +2186,7 @@ class _DepIndex:
             return "Medium", "indirect dependency"
         return "Medium", "unused direct dependency"
 
+    # Called by _go_scope. Inputs: module. Returns set[str]. Updates instance state.
     def _go_import_contexts(self, module: str) -> set[str]:
         """{"prod"} / {"test"} / both / neither: where module is imported."""
         if self._go_imports is None:
@@ -2143,6 +2222,7 @@ class _DepIndex:
 _DEP_INDEX_CACHE: dict[tuple[str, tuple], _DepIndex] = {}
 
 
+# Called by _parse_osv, _parse_trivy. Inputs: root. Returns _DepIndex.
 def _dep_index(root: Path) -> _DepIndex:
     """Cached _DepIndex keyed by manifest paths+mtimes+sizes, so a
     changed manifest rebuilds and an unchanged repo reuses."""
@@ -2185,6 +2265,7 @@ _SECTION_KEYWORDS = (
 )
 
 
+# Called by _section_scope. Inputs: comment. Returns bool.
 def _is_section_header(comment: str) -> bool:
     """True for a short title-like comment ("# Packaging",
     "# Release tools:"), as opposed to an explanatory sentence.
@@ -2199,6 +2280,7 @@ def _is_section_header(comment: str) -> bool:
     return 1 <= len(re.findall(r"[A-Za-z0-9]+", text)) <= 4
 
 
+# Called by _parse_manifest_for_index. Inputs: comment, current, default. Returns str.
 def _section_scope(comment: str, current: str,
                    default: str = "runtime") -> str:
     """Scope after a requirements comment line.
@@ -2222,6 +2304,7 @@ def _section_scope(comment: str, current: str,
     return current
 
 
+# Called by _parse_manifest_for_index. Inputs: filename. Returns str.
 def _filename_scope(filename: str) -> str:
     lowered = filename.lower()
     if "test" in lowered:
@@ -2233,6 +2316,7 @@ def _filename_scope(filename: str) -> str:
     return "runtime"
 
 
+# Called by _parse_manifest_for_index. Inputs: spec. Returns tuple[str, str | None].
 def _pep508_name_version(spec: str) -> tuple[str, str | None]:
     """(name, exact version or None) from a PEP 508 requirement string."""
     spec = spec.split(";", 1)[0].strip()
@@ -2245,6 +2329,7 @@ def _pep508_name_version(spec: str) -> tuple[str, str | None]:
     return name, exact
 
 
+# Called by _build. Inputs: path, ecosystem. Returns dict.
 def _parse_manifest_for_index(path: Path, ecosystem: str) -> dict:
     """Parse one manifest into {kind, pins, entries, ...} for _DepIndex.
 
@@ -2257,6 +2342,7 @@ def _parse_manifest_for_index(path: Path, ecosystem: str) -> dict:
     pins: list[tuple[str, str]] = []
     entries: list[tuple[str, str | None, str]] = []
 
+    # Called by _build, reachable. Inputs: pkg, version, scope, exact. Returns None.
     def add(pkg: str, version: str | None, scope: str, exact: bool = False):
         if not pkg:
             return
@@ -2342,10 +2428,12 @@ def _parse_manifest_for_index(path: Path, ecosystem: str) -> dict:
                     scope, exact=False)
             return {"kind": "poetry.lock", "pins": pins, "entries": entries}
         # uv.lock: reachability from the root (editable/virtual) package.
+        # Called by reachable, _parse_manifest_for_index. Inputs: specs. Returns list[str].
         def dep_names(specs) -> list[str]:
             return [_norm_pkg(spec["name"]) for spec in specs or []
                     if isinstance(spec, dict) and spec.get("name")]
 
+        # Called by _parse_manifest_for_index. Inputs: seeds. Returns set[str].
         def reachable(seeds: list[str]) -> set[str]:
             seen: set[str] = set()
             stack = list(seeds)
@@ -2423,6 +2511,7 @@ def _parse_manifest_for_index(path: Path, ecosystem: str) -> dict:
                 else "runtime"
             add(pkg, str(entry["version"]), scope, exact=True)
 
+        # Called by _parse_manifest_for_index. Inputs: deps. Returns None.
         def walk_deps(deps: dict):
             for pkg, entry in (deps or {}).items():
                 if not isinstance(entry, dict):
@@ -2504,6 +2593,7 @@ def _parse_manifest_for_index(path: Path, ecosystem: str) -> dict:
     if name == "cargo.toml":
         data = tomllib.loads(text)
 
+        # Called by _parse_manifest_for_index. Inputs: node, scope_hint. Returns None.
         def walk_tables(node, scope_hint: str):
             if isinstance(node, dict):
                 for key, value in node.items():
@@ -2596,6 +2686,7 @@ def _parse_manifest_for_index(path: Path, ecosystem: str) -> dict:
     return {"kind": name, "pins": pins, "entries": entries}
 
 
+# Called by _parse_osv, _parse_trivy. Inputs: ids. Returns str.
 def _canonical_advisory(ids: list[str]) -> str:
     """One advisory id for dedup: CVE preferred (Trivy's usual id,
     present in OSV aliases), else the first id."""
@@ -2607,6 +2698,8 @@ def _canonical_advisory(ids: list[str]) -> str:
     return ids[0] if ids else "unknown"
 
 
+# Called by _parse_osv, _parse_trivy. Inputs: tool, advisory, pkg, version, severity, manifest_rel,
+# summary, fixed, root, index, aliases. Returns Finding.
 def _vuln_finding(tool: str, advisory: str, pkg: str, version: str,
                   severity: str, manifest_rel: str, summary: str,
                   fixed: str | None, root: Path,
@@ -2655,6 +2748,8 @@ def _vuln_finding(tool: str, advisory: str, pkg: str, version: str,
     )
 
 
+# Translate trivy report fields into project-relative findings for the common review queue.
+# Inputs: data, root. Returns list[Finding].
 def _parse_trivy(data: dict, root: Path) -> list[Finding]:
     findings: list[Finding] = []
     index = None  # built lazily, only when a vulnerability needs scope
@@ -2777,6 +2872,8 @@ def _parse_trivy(data: dict, root: Path) -> list[Finding]:
     return findings
 
 
+# Translate gitleaks report fields into project-relative findings for the common review queue.
+# Inputs: data, root. Returns list[Finding].
 def _parse_gitleaks(data, root: Path) -> list[Finding]:
     # Gitleaks emits a JSON list. Only RuleID/File/StartLine/Description
     # are used — never the (redacted) secret value itself.
@@ -2817,6 +2914,7 @@ _RUFF_STYLE_FAMILIES = frozenset({
 _RUFF_STYLE_CODES = frozenset({"F401", "F841", "F541"})
 
 
+# Called by _parse_ruff. Inputs: code. Returns tuple[str, str].
 def _ruff_severity(code: str) -> tuple[str, str]:
     """(severity, category) for one Ruff rule code."""
     if code == "E999":
@@ -2838,6 +2936,8 @@ def _ruff_severity(code: str) -> tuple[str, str]:
     return "Medium", "warning"
 
 
+# Translate ruff report fields into project-relative findings for the common review queue.
+# Inputs: data, root. Returns list[Finding].
 def _parse_ruff(data, root: Path) -> list[Finding]:
     findings: list[Finding] = []
     items = data if isinstance(data, list) else []
@@ -3034,6 +3134,7 @@ _PROTOTYPE_MEMBERS = {
 }
 
 
+# Called by _biome_false_idiom. Inputs: rel_path, root. Returns bool.
 def _is_es_module(rel_path: str, root: Path) -> bool:
     """True when a JS/TS file is an ES module (strict by default).
 
@@ -3066,10 +3167,12 @@ def _is_es_module(rel_path: str, root: Path) -> bool:
         directory = directory.parent
 
 
+# Called by _biome_severity. Inputs: rel_path. Returns bool.
 def _is_declaration_file(rel_path: str) -> bool:
     return bool(re.search(r"\.d\.(ts|mts|cts)$", rel_path.lower()))
 
 
+# Called by _parse_biome. Inputs: rule_id, tool_severity, rel_path, line, root. Returns str.
 def _biome_severity(rule_id: str, tool_severity, rel_path: str = "",
                     line: int = 0, root: Path | None = None) -> str:
     if rule_id.startswith("parse"):
@@ -3139,6 +3242,7 @@ _TEMPLATE_COMPILE_CALL = re.compile(
     _TEMPLATE_COMPILE_CALLEE + r"\s*\(\s*(['\"])")
 
 
+# Called by _biome_false_idiom. Inputs: flagged, lines, line. Returns bool.
 def _is_template_compile_arg(flagged: str, lines: list[str],
                              line: int) -> bool:
     match = _TEMPLATE_COMPILE_CALL.search(flagged)
@@ -3166,6 +3270,7 @@ def _is_template_compile_arg(flagged: str, lines: list[str],
     return False
 
 
+# Called by _biome_false_idiom. Inputs: message, flagged. Returns str | None.
 def _flagged_unused_name(message: str, flagged: str) -> str | None:
     named = re.search(
         r"\bvariable\s+([A-Za-z_$][\w$]*)\s+is unused", message or "")
@@ -3188,6 +3293,7 @@ def _flagged_unused_name(message: str, flagged: str) -> str | None:
     return None
 
 
+# Called by _unused_read_before_reassign. Inputs: tokens, index. Returns bool.
 def _is_param_shadow(tokens, index: int) -> bool:
     """True when tokens[index] sits in a parameter list.
 
@@ -3231,6 +3337,7 @@ def _is_param_shadow(tokens, index: int) -> bool:
         "if", "for", "while", "switch", "with", "catch")
 
 
+# Called by _biome_false_idiom. Inputs: lines, line, name. Returns bool.
 def _unused_read_before_reassign(lines: list[str], line: int,
                                  name: str) -> bool:
     """True when `name` is genuinely read after its declaration,
@@ -3393,6 +3500,7 @@ _JS_KEYWORDS = {
 }
 
 
+# Called by _hook_deps_text, _missing_dep_stable_local_function. Inputs: text. Returns str.
 def _js_strip_strings(text: str) -> str:
     """Blank string/comment contents, keeping template ${...}
     interpolations (they read variables)."""
@@ -3401,6 +3509,7 @@ def _js_strip_strings(text: str) -> str:
     text = re.sub(r"'(?:\\.|[^'\\\n])*'|\"(?:\\.|[^\"\\\n])*\"",
                   '""', text)
     # Template literal: keep only the interpolations.
+    # Inputs: match. Returns str.
     def _template(match: re.Match) -> str:
         inner = match.group(0)[1:-1]
         return " " + " ".join(
@@ -3408,6 +3517,8 @@ def _js_strip_strings(text: str) -> str:
     return re.sub(r"`(?:\\.|[^`\\])*`", _template, text)
 
 
+# Called by _hook_deps_text, _dynamic_role_supports. Inputs: text, open_pos, opener, closer.
+# Returns int | None.
 def _balanced_span(text: str, open_pos: int,
                    opener: str, closer: str) -> int | None:
     """Index just past the closer matching text[open_pos]."""
@@ -3422,6 +3533,7 @@ def _balanced_span(text: str, open_pos: int,
     return None
 
 
+# Called by _biome_false_idiom. Inputs: lines, line. Returns str | None.
 def _hook_deps_text(lines: list[str], line: int) -> str | None:
     """Dependency-array contents of the hook call at *line*.
 
@@ -3459,6 +3571,7 @@ def _hook_deps_text(lines: list[str], line: int) -> str | None:
     return deps
 
 
+# Called by _biome_false_idiom. Inputs: lines, name. Returns bool.
 def _missing_dep_stable_local_function(lines: list[str],
                                        name: str) -> bool:
     """True when *name* is an unmemoized function declared in
@@ -3622,6 +3735,7 @@ _ARIA_ROLE_SUPPORT["aria-describedby"] = \
     _ARIA_ROLE_SUPPORT["aria-label"]
 
 
+# Called by _biome_false_idiom. Inputs: tag, lines, message. Returns bool.
 def _dynamic_role_supports(tag: str, lines: list[str],
                            message: str) -> bool:
     """True when a dynamic ``role={...}`` expression evidences
@@ -3648,6 +3762,7 @@ def _dynamic_role_supports(tag: str, lines: list[str],
     support = _ARIA_ROLE_SUPPORT.get(aria.group(1)) if aria \
         else None
 
+    # Called by _dynamic_role_supports. Inputs: literal. Returns bool.
     def supports(literal: str) -> bool:
         return support is None or literal in support
 
@@ -3672,6 +3787,7 @@ def _dynamic_role_supports(tag: str, lines: list[str],
     return False
 
 
+# Called by _parse_biome. Inputs: rule_id, message, rel_path, line, root. Returns bool.
 def _biome_false_idiom(rule_id: str, message: str, rel_path: str,
                        line: int, root: Path) -> bool:
     """True for proven-false Biome hits on JS idioms Biome misreads.
@@ -4054,6 +4170,7 @@ def _biome_false_idiom(rule_id: str, message: str, rel_path: str,
     return False
 
 
+# Translate biome report fields into project-relative findings for the common review queue.
 def _parse_biome(data: dict, root: Path) -> list[Finding]:
     """Parse Biome 2.6.9 `--reporter=json` output (verified 2026-12-01).
 
@@ -4202,6 +4319,8 @@ def _parse_biome(data: dict, root: Path) -> list[Finding]:
 _LIZARD_LOC_RE = re.compile(r"^(.*)@(\d+)-(\d+)@(.+)$")
 
 
+# Called by _parse_lizard_csv, _parse_lizard_xml. Inputs: func_name, ccn, rel_path, line, root.
+# Returns Finding.
 def _lizard_finding(func_name: str, ccn: float, rel_path: str,
                     line: int, root: Path) -> Finding:
     """Complexity finding with an honest severity scale (round 2).
@@ -4243,6 +4362,8 @@ def _lizard_finding(func_name: str, ccn: float, rel_path: str,
     )
 
 
+# Translate lizard csv report fields into project-relative findings for the common review queue.
+# Called by _parse_lizard. Inputs: text, root. Returns list[Finding].
 def _parse_lizard_csv(text: str, root: Path) -> list[Finding]:
     """Parse `lizard --csv` output (verified 2026-12-01).
 
@@ -4278,6 +4399,8 @@ def _parse_lizard_csv(text: str, root: Path) -> list[Finding]:
     return findings
 
 
+# Translate lizard xml report fields into project-relative findings for the common review queue.
+# Called by _parse_lizard. Inputs: text, root. Returns list[Finding].
 def _parse_lizard_xml(text: str, root: Path) -> list[Finding]:
     findings: list[Finding] = []
     try:
@@ -4304,6 +4427,8 @@ def _parse_lizard_xml(text: str, root: Path) -> list[Finding]:
     return findings
 
 
+# Translate lizard report fields into project-relative findings for the common review queue.
+# Called by normalize. Inputs: raw_stdout, root. Returns list[Finding].
 def _parse_lizard(raw_stdout: str, root: Path) -> list[Finding]:
     text = (raw_stdout or "").strip()
     if not text:
@@ -4322,6 +4447,7 @@ _CODE_EXTENSIONS = {
 }
 
 
+# Called by path_context, _parse_jscpd. Inputs: rel_path. Returns bool.
 def _is_test_file(rel_path: str) -> bool:
     """True for test files.
 
@@ -4374,6 +4500,7 @@ _BLOCK_OPENERS = ("/*", '"""', "'''")
 _BLOCK_CLOSERS = {"/*": "*/", '"""': '"""', "'''": "'''"}
 
 
+# Called by _clone_line_kinds, _leading_boilerplate_lines. Inputs: stripped. Returns bool.
 def _is_boilerplate_line(stripped: str) -> bool:
     """True if one leading line is blank, a comment, or a file-opening
     statement (see _BOILERPLATE_PREFIXES)."""
@@ -4387,6 +4514,7 @@ def _is_boilerplate_line(stripped: str) -> bool:
     )
 
 
+# Called by _is_header_duplicate. Inputs: path. Returns int.
 def _leading_boilerplate_lines(path: Path) -> int:
     """How many leading lines of *path* are all file-opening boilerplate.
 
@@ -4426,6 +4554,8 @@ def _leading_boilerplate_lines(path: Path) -> int:
     return count
 
 
+# Called by _parse_jscpd. Inputs: first_rel, first_start, first_end, second_rel, second_start,
+# second_end, root. Returns bool.
 def _is_header_duplicate(first_rel: str, first_start: int,
                          first_end: int, second_rel: str,
                          second_start: int, second_end: int,
@@ -4660,6 +4790,7 @@ _ARROW_OPENER_RE = re.compile(
     r"\s*(?::[^=]+)?=>\s*\{\s*$")
 
 
+# Called by _clone_line_kinds, _is_signature_line. Inputs: text. Returns bool.
 def _is_bare_signature_line(text: str) -> bool:
     """A bare ``Type name(...)`` signature line, not a call.
 
@@ -4687,6 +4818,7 @@ def _is_bare_signature_line(text: str) -> bool:
 _PYTHON_STRING_LINES_CACHE: dict[tuple, frozenset] = {}
 
 
+# Called by _clone_line_kinds. Inputs: root, rel_path. Returns frozenset.
 def _python_string_lines(root: Path, rel_path: str) -> frozenset:
     """Line numbers inside multiline string literals in a .py file.
 
@@ -4738,6 +4870,7 @@ def _python_string_lines(root: Path, rel_path: str) -> frozenset:
     return result
 
 
+# Called by _clone_line_kinds. Inputs: text. Returns int.
 def _paren_delta(text: str) -> int:
     """Net open-paren delta of one line, strings blanked."""
     blanked = re.sub(
@@ -4747,6 +4880,8 @@ def _paren_delta(text: str) -> int:
     return blanked.count("(") - blanked.count(")")
 
 
+# Called by _parse_jscpd, _clone_line_counts. Inputs: root, rel_path, start, end. Returns
+# list[tuple[str, str]] | None.
 def _clone_line_kinds(root: Path, rel_path: str,
                       start: int, end: int) -> list[tuple[str, str]] | None:
     """[(kind, normalised text)] for lines start..end, or None when
@@ -4991,6 +5126,7 @@ _CTOR_ASSIGN_RE = re.compile(
     r"^(?:this\.|self\.)?(_?\w+)\s*=\s*(?:this\.|self\.)?(\w+)\s*;$")
 
 
+# Called by identical, _clone_line_counts. Inputs: text. Returns bool.
 def _is_idiom_line(text: str) -> bool:
     if _IDIOM_LINE_RE.match(text):
         return True
@@ -4999,6 +5135,8 @@ def _is_idiom_line(text: str) -> bool:
                 and assign.group(1).lstrip("_") == assign.group(2))
 
 
+# Called by measure, _parse_jscpd. Inputs: root, rel_path, start, end. Returns tuple[int, int,
+# bool, int, int, int].
 def _clone_line_counts(root: Path, rel_path: str,
                        start: int, end: int) \
         -> tuple[int, int, bool, int, int, int]:
@@ -5022,6 +5160,7 @@ def _clone_line_counts(root: Path, rel_path: str,
     return substantive, declaration, True, comment, scaffold, effective
 
 
+# Called by _parse_jscpd. Inputs: root, regions. Returns int.
 def _identical_substantive_lines(root: Path, regions) -> int:
     """How many substantive lines are actually duplicated between
     the two clone regions (normalised-text multiset intersection).
@@ -5036,6 +5175,8 @@ def _identical_substantive_lines(root: Path, regions) -> int:
     return _identical_clone_lines(root, regions)[0]
 
 
+# Called by _parse_jscpd, docstring_fragment. Inputs: root, regions. Returns tuple[int, int, int,
+# int] | None.
 def _identical_clone_lines(root: Path, regions) \
         -> tuple[int, int, int, int] | None:
     """(identical code, identical declaration, identical comment,
@@ -5096,6 +5237,7 @@ _CLONE_KEYWORDS = {
 }
 
 
+# Called by form, _identical_clone_stats. Inputs: text, normalize. Returns list[str].
 def _clone_tokens(text: str, normalize: bool = False) -> list[str]:
     """Tokens of one line; optionally identifier-normalised.
 
@@ -5185,6 +5327,7 @@ def _is_config_decl_line(text: str) -> bool:
                     text))
 
 
+# Called by _parse_jscpd. Inputs: root, regions. Returns dict | None.
 def _identical_clone_stats(root: Path, regions) -> dict | None:
     """Identical-line statistics between two clone regions.
 
@@ -5214,7 +5357,10 @@ def _identical_clone_stats(root: Path, regions) -> dict | None:
             return None
         sides.append(kinds)
 
+    # Called by _identical_clone_stats. Inputs: kind_wanted, exclude_idiom, normalize. Returns
+    # count.
     def identical(kind_wanted, exclude_idiom=False, normalize=False):
+        # Called by identical. Inputs: text.
         def form(text):
             return " ".join(_clone_tokens(text, normalize)) \
                 if normalize else text
@@ -5232,6 +5378,7 @@ def _identical_clone_stats(root: Path, regions) -> dict | None:
                 count += 1
         return count
 
+    # Called by _identical_clone_stats. Inputs: kinds_wanted, predicate. Returns count.
     def identical_matching(kinds_wanted, predicate):
         remaining = [text for kind, text in sides[1]
                      if kind in kinds_wanted and text
@@ -5322,6 +5469,7 @@ def _identical_clone_stats(root: Path, regions) -> dict | None:
     return stats
 
 
+# Called by _parse_jscpd. Inputs: root, regions. Returns set[str].
 def _identical_line_texts(root: Path, regions) -> set[str]:
     """Normalised texts identical between the two clone
     regions (brace/blank frame excluded).
@@ -5349,6 +5497,7 @@ def _identical_line_texts(root: Path, regions) -> set[str]:
     return texts
 
 
+# Translate jscpd report fields into project-relative findings for the common review queue.
 def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
     """Parse jscpd duplicates, keeping only code-to-code duplication.
 
@@ -5405,6 +5554,7 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
         # measuring both sides at the claimed span both hid real
         # identical lines (a throw split over 3 lines on one
         # side) and invented span neither side occupies.
+        # Called by _parse_jscpd. Inputs: side, start. Returns int.
         def _end(side: dict, start: int) -> int:
             end = int(side.get("end") or 0)
             return end if end >= start >= 1 \
@@ -5567,6 +5717,7 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
     # the same file pair is the same duplication reported again
     # at a smaller scale — drop it outright, whichever side
     # jscpd listed first. The larger clone carries the finding.
+    # Called by _parse_jscpd. Inputs: inner, outer. Returns bool.
     def _contained(inner, outer) -> bool:
         return inner[0] == outer[0] and outer[1] <= inner[1] \
             and inner[2] <= outer[2]
@@ -5605,22 +5756,26 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
     # union-measuring it would inflate severity).
     parent = list(range(len(clones)))
 
+    # Called by _load_json, _js_tokens. Inputs: i. Returns int.
     def find(i: int) -> int:
         while parent[i] != i:
             parent[i] = parent[parent[i]]
             i = parent[i]
         return i
 
+    # Called by _parse_jscpd, overlap_ratio. Inputs: a, b. Returns int.
     def overlap_lines(a: tuple, b: tuple) -> int:
         if a[0] != b[0]:
             return 0
         return max(0, min(a[2], b[2]) - max(a[1], b[1]) + 1)
 
+    # Called by _parse_jscpd. Inputs: a, b. Returns float.
     def overlap_ratio(a: tuple, b: tuple) -> float:
         smaller = min(a[2] - a[1], b[2] - b[1]) + 1
         shared = overlap_lines(a, b)
         return shared / smaller if shared > 0 else 0.0
 
+    # Called by _parse_jscpd. Inputs: a, b. Returns int.
     def gap_lines(a: tuple, b: tuple) -> int:
         """Lines between two regions of one file (negative when
         they overlap)."""
@@ -5630,6 +5785,7 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
 
     _docstring_fragment_cache: dict[int, bool] = {}
 
+    # Called by _parse_jscpd. Inputs: index. Returns bool.
     def docstring_fragment(index: int) -> bool:
         """True when clone *index* is a comment-dominated
         fragment (>=4 identical comment lines, <=1 identical
@@ -5753,6 +5909,7 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
     # region reported again and drops. A cluster with any
     # region outside the parent envelope, or in a file the
     # parent does not touch, is its own duplication.
+    # Called by _parse_jscpd. Inputs: members. Returns dict[str, list[list[int]]].
     def _cluster_spans(members: list[int]) -> dict[str, list[list[int]]]:
         # All members, absorbed included: absorbed fragments are
         # part of the parent duplication's envelope even though
@@ -5819,6 +5976,7 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
     # style-scaffold cluster chained through the same files.
     cluster_parent = {key: key for key in clusters}
 
+    # Called by _parse_jscpd. Inputs: key. Returns key.
     def cluster_find(key):
         while cluster_parent[key] != key:
             cluster_parent[key] = cluster_parent[cluster_parent[key]]
@@ -5878,9 +6036,11 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
         if members else set()
         for key, members in clusters.items()}
 
+    # Called by _parse_jscpd, _cluster_contained. Inputs: own, other. Returns bool.
     def _text_contained(own: set, other: set) -> bool:
         return not own or len(own & other) * 2 >= len(own)
 
+    # Called by _parse_jscpd. Inputs: key. Returns bool.
     def _cluster_contained(key) -> bool:
         own = cluster_spans[key]
         for other_key, other in cluster_spans.items():
@@ -5914,6 +6074,7 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
     # third copy still reports. Actual spans only: a clone in
     # the unoccupied gap of a sprawling chained cluster is
     # inside no span and stays.
+    # Called by _parse_jscpd. Inputs: region, spans_by_file. Returns bool.
     def _region_inside(region, spans_by_file) -> bool:
         rel, start, end = region
         return rel in spans_by_file and any(
@@ -5959,6 +6120,7 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
         readable_any = False
         union_lines = 0
 
+        # Called by _parse_jscpd. Inputs: spans_by_file. Returns None.
         def measure(spans_by_file: dict) -> None:
             nonlocal substantive, readable_any, union_lines
             for rel, spans in spans_by_file.items():
@@ -6024,6 +6186,7 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
                     stat_regions.append((
                         (files[0], span_a[0], span_a[1]),
                         (files[1], span_b[0], span_b[1])))
+        # Called by _parse_jscpd. Inputs: stats. Returns tuple.
         def _stats_rank(stats: dict) -> tuple:
             renamed = stats["norm_code"] \
                 if stats["ratio"] >= 0.8 else 0
@@ -6097,6 +6260,7 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
         #     logic lines is a real clone and stays.
         # A signature fragment that tiled with a body fragment
         # has identical code in its union stats and stays.
+        # Called by _medium, _parse_jscpd. Inputs: stats. Returns bool.
         def _large_declaration(stats: dict) -> bool:
             # Round 4c: a large identical declaration/config
             # surface stays Medium even with a few code-shaped
@@ -6233,6 +6397,7 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
             # clones of <=10 lines with <5 dominating code
             # lines, and scaffold spans whose identical lines
             # are a minority of the span.
+            # Called by _parse_jscpd. Inputs: stats. Returns bool.
             def _medium(stats: dict) -> bool:
                 if _large_declaration(stats):
                     return True
@@ -6471,6 +6636,7 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
     return findings
 
 
+# Called by _parse_osv. Inputs: vulns. Returns str | None.
 def _osv_fixed_version(vulns: list[dict]) -> str | None:
     """First fixed version in the advisories' affected ranges."""
     for vuln in vulns:
@@ -6486,6 +6652,7 @@ def _osv_fixed_version(vulns: list[dict]) -> str | None:
     return None
 
 
+# Translate osv report fields into project-relative findings for the common review queue.
 def _parse_osv(data: dict, root: Path) -> list[Finding]:
     """Parse OSV-Scanner output: one finding per advisory GROUP.
 
@@ -6580,6 +6747,7 @@ _SUMMARY_STOPWORDS = {
 }
 
 
+# Called by merge_advisory_findings. Inputs: finding. Returns dict | None.
 def _advisory_identity(finding: Finding) -> dict | None:
     """Parsed identity of a canonical vulnerability finding."""
     match = _VULN_MESSAGE_RE.match(finding.message or "")
@@ -6606,6 +6774,7 @@ def _advisory_identity(finding: Finding) -> dict | None:
     }
 
 
+# Called by merge_advisory_findings. Inputs: a, b. Returns bool.
 def _same_advisory(a: dict, b: dict) -> bool:
     """True when two vuln identities are one advisory.
 
@@ -6708,6 +6877,7 @@ _PARSERS = {
 }
 
 
+# Called by scanner and tool adapters. Inputs: tool_name, raw_stdout, root. Returns list[Finding].
 def normalize(tool_name: str, raw_stdout, root) -> list[Finding]:
     """Parse one tool's raw stdout into a list of Findings.
 
@@ -6744,6 +6914,7 @@ def normalize(tool_name: str, raw_stdout, root) -> list[Finding]:
     return [f for f in findings if not _is_vendored_finding(f, root)]
 
 
+# Called by normalize. Inputs: finding, root. Returns bool.
 def _is_vendored_finding(finding: Finding, root: Path) -> bool:
     """True if a finding points at a vendored / generated file."""
     if not finding.file:

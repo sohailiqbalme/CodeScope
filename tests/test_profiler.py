@@ -1,3 +1,5 @@
+# Pytest regression coverage for profiler, scanner. Fixtures supply the inputs. Tests return no
+# value and report mismatches through assertions.
 """Profiler tests (speed programme, Phase 2).
 
 The profiler is instrumentation only: these tests prove it records
@@ -13,6 +15,7 @@ from codescope.profiler import ScanProfiler
 from conftest import SAMPLES_DIR
 
 
+# Check that profiler stage records timing and counts.
 def test_profiler_stage_records_timing_and_counts():
     profiler = ScanProfiler(source="test")
     with profiler.stage("discovery") as st:
@@ -45,6 +48,7 @@ def test_profiler_stage_records_timing_and_counts():
     assert offsets == sorted(offsets)
 
 
+# Check that profiler stage marks errors.
 def test_profiler_stage_marks_errors(tmp_path):
     profiler = ScanProfiler(source="test")
     try:
@@ -56,6 +60,7 @@ def test_profiler_stage_marks_errors(tmp_path):
     assert stages["broken"]["status"] == "error"
 
 
+# Check that profiler fingerprint is deterministic.
 def test_profiler_fingerprint_is_deterministic(tmp_path):
     a = tmp_path / "a.py"
     b = tmp_path / "b.py"
@@ -71,10 +76,11 @@ def test_profiler_fingerprint_is_deterministic(tmp_path):
     assert first == second
     stages = {s["name"]: s for s in profiler.report()["stages"]}
     assert stages["fingerprinting"]["files"] == 2
-    assert stages["fingerprinting"]["bytes"] == len("x = 1\nx = 2\n")
+    assert stages["fingerprinting"]["bytes"] == a.stat().st_size + b.stat().st_size
     assert profiler.report()["fingerprints"]["files"] == 2
 
 
+# Check that scan emits performance report. Counts require all eight external programs.
 def test_scan_emits_performance_report(tmp_path, require_all_tools):
     db_path = tmp_path / "perf.db"
     result = scanner.scan(str(SAMPLES_DIR / "sample-python"),
@@ -124,6 +130,7 @@ def test_scan_emits_performance_report(tmp_path, require_all_tools):
     assert [s["name"] for s in on_disk["stages"]] == names
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_profiler_does_not_change_findings(tmp_path):
     """Same rule findings with and without a profiler (fast path:
     symbol table + rules only — the full-scan count check lives in
@@ -131,6 +138,8 @@ def test_profiler_does_not_change_findings(tmp_path):
     from codescope import input as input_mod
     from codescope import rules, symbol_table
 
+    # Select stable identity fields for comparisons independent of result order.
+    # Called by local test harness. Inputs: finding. Returns tuple.
     def _key(finding):
         return (finding.tool, finding.rule_id, finding.file,
                 finding.line, finding.message)
