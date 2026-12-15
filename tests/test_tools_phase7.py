@@ -5,6 +5,7 @@ per-file path returns the same finding keys as the whole-project run
 it replaces. A faster run that silently drops rules would pass a
 timing test and fail these.
 """
+import sys
 import time
 from pathlib import Path
 
@@ -277,7 +278,7 @@ def test_tool_timeout_returns_instead_of_hanging(tmp_path):
     naming the timeout (the scanner turns it into a warning) —
     it never hangs the scan."""
     started = time.monotonic()
-    result = tools._run_one("sleep", ["30"], tmp_path, timeout=1,
+    result = tools._run_one(sys.executable, ["-c", "import time; time.sleep(30)"], tmp_path, timeout=1,
                             handle=tools.ToolRunHandle())
     elapsed = time.monotonic() - started
     assert elapsed < 10, f"timeout did not bite: {elapsed:.1f}s"

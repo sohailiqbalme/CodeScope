@@ -296,9 +296,14 @@ def test_discover_project_single_pass_and_reasons(tmp_path):
     _write(tmp_path, "vendor/lib.py", "def g():\n    return 2\n")
     _write(tmp_path, "sub/requirements.txt", "requests==2.0\n")
     _write(tmp_path, ".venv/lib/code.py", "x = 1\n")
-    os.symlink(str(tmp_path / "app.py"), str(tmp_path / "link.py"))
-    os.symlink("/etc/hostname", str(tmp_path / "outside.py"))
-    os.symlink(str(tmp_path), str(tmp_path / "loop"))
+    try:
+        os.symlink(str(tmp_path / "app.py"), str(tmp_path / "link.py"))
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows denied symbolic link creation (WinError 1314)")
+        raise
+    os.symlink(str(Path(__file__).resolve()), str(tmp_path / "outside.py"))
+    os.symlink(str(tmp_path), str(tmp_path / "loop"), target_is_directory=True)
     _write(tmp_path, "min.js", "var x=" + "1," * 3000 + "2;\n")
     result = input_mod.discover_project(tmp_path)
     assert [p.as_posix() for p in result.files] == [

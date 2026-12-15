@@ -9,6 +9,7 @@ timings are deterministic instead of waiting on real Semgrep.
 """
 import os
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -108,7 +109,7 @@ def test_watchdog_kills_stuck_scan_at_cap(client, monkeypatch):
 def test_cancel_during_tool_kills_subprocess(client, monkeypatch):
     """Cancel mid-tool-call: the running subprocess dies at once,
     the job shows cancelled promptly, and the scan row agrees."""
-    pids: list[int] = []
+    children: list[subprocess.Popen] = []
     started_event = threading.Event()
 
     def sleepy_run_all(root, timeout=300, profiler=None, cache=None,
@@ -119,10 +120,10 @@ def test_cancel_during_tool_kills_subprocess(client, monkeypatch):
         # A real subprocess, registered on the handle exactly like
         # _run_one does — cancel() must kill this process group.
         proc = subprocess.Popen(
-            ["sleep", "60"], start_new_session=True)
+            [sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
         if handle is not None:
             handle.register(proc)
-        pids.append(proc.pid)
+        children.append(proc)
         if on_event is not None:
             on_event("semgrep", "started", {})
         started_event.set()
@@ -151,8 +152,7 @@ def test_cancel_during_tool_kills_subprocess(client, monkeypatch):
     assert body["status"] == "running", body
     assert any(t["tool"] == "semgrep" and t["status"] == "running"
                for t in body["tools"]), body["tools"]
-    pid = pids[0]
-    os.kill(pid, 0)  # the sleep process is alive before the cancel
+    assert children[0].poll() is None
 
     started = time.monotonic()
     resp = client.post(f"/api/scans/{job_id}/cancel")
@@ -169,8 +169,7 @@ def test_cancel_during_tool_kills_subprocess(client, monkeypatch):
     # The killed tool's entry says cancelled, not "running" forever.
     semgrep = next(t for t in body["tools"] if t["tool"] == "semgrep")
     assert semgrep["status"] == "cancelled", semgrep
-    with pytest.raises(ProcessLookupError):
-        os.kill(pid, 0)  # the subprocess is gone
+    assert children[0].poll() is not None
     # The scan row itself is marked cancelled (the job dict never
     # learns the scan id on a cancel — the scanner raises instead
     # of returning — so read the scans table directly).

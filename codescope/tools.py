@@ -123,6 +123,7 @@ from contextlib import nullcontext
 from pathlib import Path
 
 from .config import (
+    TRIVY_DB_DIR,
     GITLEAKS_PER_FILE_MAX,
     OSV_CACHE_TTL_SECONDS,
     OSV_OFFLINE,
@@ -259,6 +260,16 @@ def _kill_proc(proc: subprocess.Popen, force: bool = False) -> None:
     killing the group also kills grandchildren (semgrep-core,
     trivy's helpers) instead of orphaning them.
     """
+    if os.name == "nt":
+        # Windows has no killpg. Restrict taskkill to this live tool and its children.
+        if proc.poll() is None:
+            try:
+                subprocess.run(["taskkill.exe", "/PID", str(proc.pid), "/T", "/F"],
+                               capture_output=True, timeout=3, check=True)
+            except (OSError, subprocess.SubprocessError):
+                proc.kill()
+            proc.wait(timeout=3)
+        return
     try:
         sig = signal.SIGKILL if force else signal.SIGTERM
         os.killpg(proc.pid, sig)
@@ -296,7 +307,13 @@ def _resolve_binary(key: str) -> str | None:
     on_path = shutil.which(name)
     if on_path:
         return on_path
-    venv_bin = Path(__file__).resolve().parent.parent / ".venv" / "bin" / name
+    env = Path(__file__).resolve().parent.parent / ".venv"
+    scripts = "Scripts" if os.name == "nt" else "bin"
+    if key == "semgrep":
+        isolated = shutil.which(name, path=str(env / "semgrep" / scripts))
+        if isolated:
+            return isolated
+    venv_bin = env / scripts / (name + ".exe" if os.name == "nt" else name)
     if venv_bin.is_file():
         if os.access(venv_bin, os.X_OK):
             return str(venv_bin)
@@ -485,7 +502,7 @@ def trivy_db_info() -> dict | None:
     WITHOUT --skip-db-update); a stale DB (past NextUpdate) is
     reported, never silently served.
     """
-    meta_path = Path.home() / ".cache" / "trivy" / "db" / "metadata.json"
+    meta_path = TRIVY_DB_DIR / "metadata.json"
     try:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -558,7 +575,7 @@ def _run_one(binary: str, args: list[str], root: Path, timeout: int,
         proc = subprocess.Popen(
             [binary, *args], cwd=str(root),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, start_new_session=True,
+            text=True, encoding="utf-8", errors="replace", start_new_session=True,
         )
     except OSError as exc:
         return {

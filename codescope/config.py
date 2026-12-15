@@ -2,6 +2,12 @@
 from __future__ import annotations
 
 import os as _os
+from pathlib import Path as _Path
+
+# The Windows CLI uses LocalAppData. Keep the profiler and cache on the same DB.
+_TRIVY_HOME = (_Path(_os.environ["LOCALAPPDATA"]) if _os.name == "nt" and
+               "LOCALAPPDATA" in _os.environ else _Path.home() / ".cache")
+TRIVY_DB_DIR = _Path(_os.environ.get("TRIVY_CACHE_DIR") or _TRIVY_HOME / "trivy") / "db"
 
 EXCLUDE_DIRS = {
     "node_modules", ".git", "venv", ".venv", "__pycache__", "dist", "build",

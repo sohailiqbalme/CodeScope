@@ -71,7 +71,7 @@ def test_profiler_fingerprint_is_deterministic(tmp_path):
     assert first == second
     stages = {s["name"]: s for s in profiler.report()["stages"]}
     assert stages["fingerprinting"]["files"] == 2
-    assert stages["fingerprinting"]["bytes"] == len("x = 1\nx = 2\n")
+    assert stages["fingerprinting"]["bytes"] == a.stat().st_size + b.stat().st_size
     assert profiler.report()["fingerprints"]["files"] == 2
 
 

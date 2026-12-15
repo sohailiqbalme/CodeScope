@@ -73,6 +73,7 @@ import zipfile
 from pathlib import Path
 
 from .config import (
+    TRIVY_DB_DIR,
     BANNED_FUNCTIONS,
     DEPRECATED_PACKAGES,
     FILE_CACHE_MAX_ENTRIES,
@@ -131,7 +132,7 @@ def _vuln_db_fingerprint() -> str:
     from pathlib import Path as _P
 
     candidates = [
-        _P.home() / ".cache" / "trivy" / "db",
+        TRIVY_DB_DIR,
         _P.home() / ".cache" / "osv-scanner",
     ]
     parts: list[str] = []
@@ -585,7 +586,7 @@ class Cache:
             self.registry_misses += 1
             return None
         payload, fetched_at, ttl = row
-        if time.time() - float(fetched_at) > float(ttl):
+        if time.time() - float(fetched_at) >= float(ttl):
             self.conn.execute(
                 "DELETE FROM registry_cache WHERE ecosystem = ?"
                 " AND package = ? AND version = ?",

@@ -27,8 +27,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import resource
 import sys
+
+if sys.platform == "win32":
+    import psutil
+else:
+    import resource
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -48,6 +52,8 @@ def _peak_rss_kib() -> int:
     allocation — read it as "peak memory so far", which is what
     matters for OOM risk.
     """
+    if sys.platform == "win32":
+        return psutil.Process().memory_info().peak_wset // 1024
     value = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     if sys.platform == "darwin":
         return int(value // 1024)

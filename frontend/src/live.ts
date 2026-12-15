@@ -418,6 +418,10 @@ export function useLiveScan(jobId: string | null): LiveState & { refresh: () => 
           after = res.events[res.events.length - 1].seq;
           if (after >= res.last_event_id) break;
         }
+        // Replay builds the feed first. Restore the authoritative counters last
+        // so a refresh cannot count findings already included in the snapshot.
+        const current = TERMINAL.includes(snap.status) ? snap : await api.getState(jobId);
+        if (alive) dispatch({ type: 'snapshot', state: current, recovered: true });
       } catch {
         if (alive) dispatch({ type: 'connected', connected: false });
       }

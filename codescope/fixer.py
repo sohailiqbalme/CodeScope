@@ -87,7 +87,9 @@ def _resolve_tool(name: str) -> str | None:
     on_path = shutil.which(name)
     if on_path:
         return on_path
-    venv_bin = Path(__file__).resolve().parent.parent / ".venv" / "bin" / name
+    directory = Path(__file__).resolve().parent.parent / ".venv"
+    venv_bin = directory / ("Scripts" if os.name == "nt" else "bin") / (
+        name + ".exe" if os.name == "nt" else name)
     if venv_bin.is_file() and os.access(venv_bin, os.X_OK):
         return str(venv_bin)
     return None
@@ -101,7 +103,7 @@ def _run(cmd: list[str], timeout: int = FIX_TIMEOUT):
     cmd = [resolved, *cmd[1:]]
     try:
         proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout,
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
         )
         return proc.returncode, proc.stdout, proc.stderr
     except FileNotFoundError:

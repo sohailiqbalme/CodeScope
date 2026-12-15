@@ -114,7 +114,7 @@ def _extract_zip(zip_path: Path, work: Path) -> Path:
                 if (info.external_attr >> 16) & 0o170000 == 0o120000:
                     raise ValueError(f"ZIP entry is a symlink, not extracted: {name!r}")
                 target = (work / Path(*posix.parts)).resolve()
-                if not str(target).startswith(str(work.resolve()) + "/") and target != work.resolve():
+                if not target.is_relative_to(work.resolve()):
                     raise ValueError(f"ZIP entry escapes the folder: {name!r}")
                 if info.is_dir():
                     target.mkdir(parents=True, exist_ok=True)

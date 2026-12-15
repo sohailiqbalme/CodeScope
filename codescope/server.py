@@ -616,7 +616,7 @@ def _resolve_work_file(work: Path, file_path: str) -> Path | None:
         return None
     candidate = (work / file_path).resolve()
     try:
-        if not str(candidate).startswith(str(work.resolve())):
+        if not candidate.is_relative_to(work.resolve()):
             return None
     except OSError:
         return None

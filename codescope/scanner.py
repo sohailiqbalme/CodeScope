@@ -119,7 +119,7 @@ def _safe_extract_zip(zip_path: Path, dest: Path) -> Path:
             raise ValueError(f"ZIP has more than {MAX_FILES} files")
         for member in members:
             target = (work / member.filename).resolve()
-            if not str(target).startswith(str(work.resolve())):
+            if not target.is_relative_to(work.resolve()):
                 raise ValueError(f"unsafe ZIP entry: {member.filename}")
             if member.is_dir():
                 target.mkdir(parents=True, exist_ok=True)
