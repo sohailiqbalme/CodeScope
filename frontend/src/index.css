@@ -1,3 +1,4 @@
+/* Styles App and the scan, review and inspection views. Theme variables control contrast and responsive rules adapt the layout. */
 /* CodeScope frontend — hand-rolled CSS, no UI kit.
    Light theme is the default; dark theme is applied via
    <html data-theme="dark"> (manual toggle, persisted in localStorage,

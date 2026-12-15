@@ -1,3 +1,5 @@
+# Pytest setup for the suite. Exposes sample paths and verifies required binaries using tools.py
+# before full-scan assertions.
 """Pytest config for CodeScope Wave 5 tests.
 
 Makes the repo root importable so `import codescope` works no matter
@@ -15,6 +17,7 @@ if str(REPO_ROOT) not in sys.path:
 SAMPLES_DIR = REPO_ROOT / "samples"
 
 
+# Called by pytest fixture injection. Returns None.
 @pytest.fixture(scope="module")
 def require_all_tools():
     """Fail fast with a clear message when an external tool is missing.

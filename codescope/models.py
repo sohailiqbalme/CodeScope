@@ -1,3 +1,5 @@
+# Defines the Finding record shared by rules, normalizer, store and exporter. Resolves repeated
+# reports by key and tool priority.
 """CodeScope — whole-project code analyzer (Compiler Construction CS 411).
 
 Shared data model. See DESIGN.md — do not change the Finding fields.
@@ -13,6 +15,8 @@ CATEGORIES = (
 )
 
 
+# Uniform finding exchanged by rules, normalizer, persistence and the UI. The location and rule
+# identify the evidence.
 @dataclass
 class Finding:
     tool: str
@@ -27,6 +31,8 @@ class Finding:
     safe_fix: bool = False
     status: str = "open"
 
+    # Copy the finding fields into a JSON-compatible mapping for storage and API consumers.
+    # Returns dict.
     def to_dict(self) -> dict:
         return {
             "tool": self.tool, "rule_id": self.rule_id, "category": self.category,
@@ -35,6 +41,8 @@ class Finding:
             "safe_fix": self.safe_fix, "status": self.status,
         }
 
+    # Rebuild a finding from a saved row, supplying defaults for older records.
+    # Inputs: d. Returns 'Finding'.
     @classmethod
     def from_dict(cls, d: dict) -> "Finding":
         return cls(
@@ -47,6 +55,7 @@ class Finding:
             status=d.get("status", "open"),
         )
 
+    # Called by dedup_findings. Returns tuple.
     def dedup_key(self) -> tuple:
         """Key for merging the same issue reported by several tools.
 
@@ -77,6 +86,7 @@ TOOL_PRIORITY = (
 _TOOL_PRIORITY_INDEX = {t: i for i, t in enumerate(TOOL_PRIORITY)}
 
 
+# Called by dedup_findings. Inputs: tool. Returns int.
 def tool_priority(tool: str) -> int:
     """Dedup rank of a tool: lower wins; unknown tools sort last."""
     return _TOOL_PRIORITY_INDEX.get(tool, len(TOOL_PRIORITY))

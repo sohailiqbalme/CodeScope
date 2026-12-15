@@ -1,3 +1,5 @@
+# Persists jobs, results, caches, events and fix records in SQLite. Scanner and server use these
+# rows for streaming and restart recovery.
 """CodeScope — SQLite scan store (stdlib sqlite3 only).
 
 Tables (DESIGN.md):
@@ -269,6 +271,7 @@ CREATE INDEX IF NOT EXISTS idx_fix_records_job ON fix_records(job_id);
 STORE_SCHEMA_VERSION = "4"
 
 
+# Called by counts, init_db. Inputs: conn. Returns None.
 def apply_pragmas(conn: sqlite3.Connection) -> None:
     """Per-connection SQLite pragmas (Phase 10).
 
@@ -292,6 +295,7 @@ def apply_pragmas(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA foreign_keys = ON")
 
 
+# Called by init_db, ensure_jobs_table. Inputs: conn. Returns bool.
 def _schema_current(conn: sqlite3.Connection) -> bool:
     """True when this database is already at the current schema.
 
@@ -324,6 +328,7 @@ def _schema_current(conn: sqlite3.Connection) -> bool:
         return False
 
 
+# Called by finish, init_db. Inputs: conn. Returns None. Writes sqlite state.
 def _ensure_scans_error(conn: sqlite3.Connection) -> None:
     """Add the scans.error column (Phase 13: why a scan failed).
 
@@ -336,6 +341,7 @@ def _ensure_scans_error(conn: sqlite3.Connection) -> None:
         conn.commit()
 
 
+# Called by init_db, get_scan. Inputs: conn. Returns None. Writes sqlite state.
 def _ensure_scans_mode(conn: sqlite3.Connection) -> None:
     """Add the scans.mode / scans.skipped_checks_json columns (Phase 12).
 
@@ -357,6 +363,7 @@ def _ensure_scans_mode(conn: sqlite3.Connection) -> None:
         conn.commit()
 
 
+# Called by init_db, ensure_jobs_table. Inputs: conn. Returns None. Writes sqlite state.
 def _ensure_project_cache_mode(conn: sqlite3.Connection) -> None:
     """Add mode to the project_cache key (Phase 12).
 
@@ -400,6 +407,7 @@ def _ensure_project_cache_mode(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+# Called by init_db, ensure_jobs_table. Inputs: conn. Returns None. Writes sqlite state.
 def _ensure_jobs_mode(conn: sqlite3.Connection) -> None:
     """Add the jobs.mode / jobs.skipped_checks_json columns (Phase 12)."""
     cols = [r[1] for r in conn.execute("PRAGMA table_info(jobs)")]
@@ -416,6 +424,7 @@ def _ensure_jobs_mode(conn: sqlite3.Connection) -> None:
         conn.commit()
 
 
+# Called by recover_crashed_jobs. Inputs: conn. Returns None. Writes sqlite state.
 def ensure_jobs_table(conn: sqlite3.Connection) -> None:
     """Create the Phase 13 jobs table (+ the scans.error column).
 
@@ -444,10 +453,13 @@ def ensure_jobs_table(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+# Give persisted records a common timestamp representation.
+# Called by finish, discard. Returns str.
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+# Called by init_db, get_scan. Inputs: conn. Returns None. Writes sqlite state.
 def _ensure_files_total(conn: sqlite3.Connection) -> None:
     """Add the files_total column if this database predates it.
 
@@ -462,6 +474,7 @@ def _ensure_files_total(conn: sqlite3.Connection) -> None:
         conn.commit()
 
 
+# Called by init_db, get_scan. Inputs: conn. Returns None. Writes sqlite state.
 def _ensure_reused_from(conn: sqlite3.Connection) -> None:
     """Add the scans.reused_from_scan_id column (Phase 4 warm scans).
 
@@ -479,6 +492,7 @@ def _ensure_reused_from(conn: sqlite3.Connection) -> None:
         conn.commit()
 
 
+# Called by ensure_cache_tables. Inputs: conn. Returns bool.
 def _cache_schema_current(conn: sqlite3.Connection) -> bool:
     """True when the cache tables are already at the current schema.
 
@@ -511,6 +525,7 @@ def _cache_schema_current(conn: sqlite3.Connection) -> bool:
         return False
 
 
+# Inputs: conn. Returns None. Writes sqlite state.
 def ensure_cache_tables(conn: sqlite3.Connection) -> None:
     """Create the Phase 4 cache tables + schema-version record.
 
@@ -535,6 +550,8 @@ def ensure_cache_tables(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+# Inputs: conn, scan_id, reused_from_scan_id, files_scanned, files_total, total_findings. Returns
+# None. Writes sqlite state.
 def mark_scan_reused(conn: sqlite3.Connection, scan_id: int,
                      reused_from_scan_id: int, files_scanned: int,
                      files_total: int, total_findings: int) -> None:
@@ -554,6 +571,7 @@ def mark_scan_reused(conn: sqlite3.Connection, scan_id: int,
     conn.commit()
 
 
+# Inputs: path. Returns sqlite3.Connection. Writes sqlite state.
 def init_db(path) -> sqlite3.Connection:
     """Create the database (and tables) if missing; return the connection."""
     path = Path(path)
@@ -599,6 +617,7 @@ def init_db(path) -> sqlite3.Connection:
     return conn
 
 
+# Inputs: conn, source, source_type, mode, skipped_checks. Returns int. Writes sqlite state.
 def create_scan(conn: sqlite3.Connection, source: str, source_type: str,
                 mode: str = "standard",
                 skipped_checks: list | None = None) -> int:
@@ -622,6 +641,7 @@ def create_scan(conn: sqlite3.Connection, source: str, source_type: str,
     return int(cur.lastrowid)
 
 
+# Inputs: conn, scan_id, findings. Returns None. Writes sqlite state.
 def save_findings(conn: sqlite3.Connection, scan_id: int,
                   findings: list[Finding]) -> None:
     """Insert findings for a scan and mark the scan finished."""
@@ -681,6 +701,8 @@ class FindingWriter:
     tiered-durability boundary (see DESIGN.md).
     """
 
+    # Inputs: conn, scan_id, batch_size, flush_interval_s, lock, on_finding. Returns None. Updates
+    # instance state.
     def __init__(self, conn: sqlite3.Connection, scan_id: int,
                  batch_size: int = 500, flush_interval_s: float = 0.25,
                  lock: threading.RLock | None = None,
@@ -722,6 +744,7 @@ class FindingWriter:
             return self._stored + len(self._pending) - len(
                 self._pending_deletes)
 
+    # Inputs: findings. Returns int. Updates instance state.
     def add(self, findings) -> int:
         """Stream findings in; returns how many were kept (post-dedup)."""
         kept = 0
@@ -766,6 +789,7 @@ class FindingWriter:
             self._maybe_flush_locked()
         return kept
 
+    # Called by add. Returns None.
     def _maybe_flush_locked(self) -> None:
         if not self._pending and not self._pending_deletes:
             return
@@ -779,6 +803,8 @@ class FindingWriter:
         with self._lock:
             self._flush_locked()
 
+    # Drain pending writes while the caller holds the lock, preserving publication order.
+    # Called by flush, finish. Returns None. Writes sqlite state and updates instance state.
     def _flush_locked(self) -> None:
         if self._pending_deletes:
             self.conn.executemany(
@@ -837,6 +863,7 @@ class FindingWriter:
         self.conn.commit()
         self._last_flush = time.monotonic()
 
+    # Inputs: status, error. Returns None. Writes sqlite state and updates instance state.
     def discard(self, status: str, error: str | None = None) -> None:
         """Drop a cancelled/failed scan's partial findings (Phase 13).
 
@@ -867,6 +894,7 @@ class FindingWriter:
             self.conn.commit()
             self._stored = 0
 
+    # Inputs: status, error. Returns int. Writes sqlite state.
     def finish(self, status: str = "done", error: str | None = None) -> int:
         """Flush and mark the scan row finished. Returns the total."""
         with self._lock:
@@ -891,6 +919,7 @@ class FindingWriter:
 
 # ------------------------------------------------------- lazy findings view
 
+# Called by __len__. Inputs: conn, scan_id, reused_from. Returns int.
 def count_scan_findings(conn: sqlite3.Connection, scan_id: int,
                         reused_from: int | None = None) -> int:
     """Row count for one scan (following the warm-reuse pointer)."""
@@ -919,6 +948,7 @@ def count_scan_findings_by_severity(conn: sqlite3.Connection,
     return {severity: int(n) for severity, n in rows}
 
 
+# Called by __iter__, __getitem__. Inputs: db_path, scan_id, limit, offset. Returns list[Finding].
 def load_findings_page(db_path, scan_id: int, limit: int,
                        offset: int) -> list[Finding]:
     """One page of a scan's findings, in stored order."""
@@ -957,6 +987,7 @@ class StoredFindings(Sequence):
 
     PAGE = 500
 
+    # Inputs: db_path, scan_id, total, reused_from. Returns None. Updates instance state.
     def __init__(self, db_path, scan_id: int, total: int | None = None,
                  reused_from: int | None = None):
         self.db_path = str(db_path)
@@ -964,6 +995,8 @@ class StoredFindings(Sequence):
                            else scan_id)
         self._total = total
 
+    # Expose the result count through Python’s sequence protocol.
+    # Called by Python protocol. Returns int. Updates instance state.
     def __len__(self) -> int:
         if self._total is None:
             conn = sqlite3.connect(self.db_path)
@@ -974,6 +1007,8 @@ class StoredFindings(Sequence):
                 conn.close()
         return self._total
 
+    # Resolve the requested index or slice using the stored finding order.
+    # Called by Python protocol. Inputs: index. Raises IndexError.
     def __getitem__(self, index):
         if isinstance(index, slice):
             start, stop, step = index.indices(len(self))
@@ -991,6 +1026,8 @@ class StoredFindings(Sequence):
         return load_findings_page(
             self.db_path, self.scan_id, 1, index)[0]
 
+    # Provide sequential access to stored findings without requiring a second full result list.
+    # Called by Python protocol. Yields records or a context handle.
     def __iter__(self):
         offset = 0
         while True:
@@ -1033,6 +1070,7 @@ class StoredFindings(Sequence):
 
 # ------------------------------------------------------- persistent jobs
 
+# Inputs: conn, job. Returns None. Writes sqlite state.
 def save_job(conn: sqlite3.Connection, job: dict) -> None:
     """Insert or replace one job row from a server job dict."""
     import json as _json
@@ -1066,6 +1104,7 @@ def save_job(conn: sqlite3.Connection, job: dict) -> None:
     conn.commit()
 
 
+# Called by list_jobs. Inputs: conn, job_id. Returns dict | None.
 def load_job(conn: sqlite3.Connection, job_id: str) -> dict | None:
     """One job row as a server job dict (or None)."""
     import json as _json
@@ -1135,6 +1174,7 @@ def list_jobs(conn: sqlite3.Connection) -> list[dict]:
     return [load_job(conn, r[0]) for r in rows]
 
 
+# Inputs: conn. Returns list[str]. Writes sqlite state.
 def recover_crashed_jobs(conn: sqlite3.Connection) -> list[str]:
     """Mark jobs that were running when the server died as failed.
 
@@ -1194,6 +1234,7 @@ def recover_crashed_jobs(conn: sqlite3.Connection) -> list[str]:
     return recovered
 
 
+# Inputs: conn, scan_id, count, files_total. Returns None. Writes sqlite state.
 def set_files_scanned(conn: sqlite3.Connection, scan_id: int, count: int,
                       files_total: int | None = None) -> None:
     """Record how many files a scan covered.
@@ -1293,6 +1334,7 @@ def get_scan(conn: sqlite3.Connection, scan_id: int) -> dict | None:
     return scan
 
 
+# Read saved scan summaries for the history endpoint.
 def list_scans(conn: sqlite3.Connection) -> list[dict]:
     """Return scan summaries (no findings), newest first."""
     _ensure_files_total(conn)
@@ -1315,6 +1357,8 @@ def list_scans(conn: sqlite3.Connection) -> list[dict]:
 
 # ------------------------------------------------------- 3D backend (v4)
 
+# Restore structured SQLite fields while tolerating missing or malformed legacy values.
+# Called by get_files, get_tools. Inputs: raw, default.
 def _decode_json(raw, default):
     try:
         value = json.loads(raw or "")
@@ -1323,6 +1367,8 @@ def _decode_json(raw, default):
     return value if value is not None else default
 
 
+# Convert the SQLite event row and its JSON payload into the replay representation.
+# Called by list_events, list_file_events. Inputs: row. Returns dict.
 def _event_to_dict(row) -> dict:
     (event_id, job_id, scan_id, seq, event_type, file_id, file_path,
      language, stage, status, timestamp, metadata_json) = row
@@ -1501,6 +1547,7 @@ def upsert_file(conn: sqlite3.Connection, job_id: str, file_id: str,
     )
 
 
+# Called by get_file. Inputs: conn, job_id. Returns list[dict].
 def get_files(conn: sqlite3.Connection, job_id: str) -> list[dict]:
     """The file inventory for a job, in discovery order."""
     rows = conn.execute(
@@ -1577,6 +1624,7 @@ def get_tools(conn: sqlite3.Connection, job_id: str) -> list[dict]:
     ]
 
 
+# Inputs: conn, job_id, finding_index, finding_key, preview. Returns dict. Writes sqlite state.
 def create_fix_record(conn: sqlite3.Connection, job_id: str,
                       finding_index: int, finding_key: str,
                       preview: str = "") -> dict:
@@ -1591,6 +1639,7 @@ def create_fix_record(conn: sqlite3.Connection, job_id: str,
     return get_fix_record(conn, int(cur.lastrowid))
 
 
+# Called by create_fix_record, update_fix_record. Inputs: conn, record_id. Returns dict | None.
 def get_fix_record(conn: sqlite3.Connection, record_id: int) -> dict | None:
     """One fix record by id, or None."""
     row = conn.execute(
@@ -1625,6 +1674,8 @@ def list_fix_records(conn: sqlite3.Connection, job_id: str) -> list[dict]:
     return [_fix_to_dict(r) for r in rows]
 
 
+# Decode the persisted review record for the fix workflow.
+# Called by get_fix_record, list_fix_records. Inputs: row. Returns dict.
 def _fix_to_dict(row) -> dict:
     (rid, job_id, finding_index, finding_key, status, preview,
      created_at, approved_at, applied_at, verification_scan_id,
@@ -1640,6 +1691,8 @@ def _fix_to_dict(row) -> dict:
     }
 
 
+# Inputs: conn, record_id, status, approved_at, applied_at, verification_scan_id,
+# verification_status, detail. Returns dict | None. Writes sqlite state.
 def update_fix_record(conn: sqlite3.Connection, record_id: int,
                       status: str | None = None,
                       approved_at: str | None = None,

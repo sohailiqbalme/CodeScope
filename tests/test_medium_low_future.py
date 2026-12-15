@@ -1,3 +1,5 @@
+# Pytest regression coverage for future. Fixtures supply the inputs. Tests return no value and
+# report mismatches through assertions.
 """F1 regression tests: Medium/Low audit round 2, stream B.
 
 Root causes pinned here (all synthetic, both directions):
@@ -27,17 +29,23 @@ FRESH = (date.today() - timedelta(days=30)).isoformat()
 STALE = (date.today() - timedelta(days=365 * 3)).isoformat()
 
 
+# Called by findings, test_sample_deps_planted_f1_still_fire. Inputs: latest, last_release, extra.
+# Returns mapping.
 def info(latest, last_release=FRESH, **extra):
     return {"latest": latest, "yanked": False,
             "last_release": last_release, **extra}
 
 
+# Called by test_cargo_exact_operator_is_a_pin, test_floor_above_latest_is_not_behind. Inputs:
+# name, spec, manifest, scope, kw. Returns Dependency result.
 def dep(name, spec, manifest="requirements.txt", scope="runtime", **kw):
     return future.Dependency(
         name, future._spec_floor_version(spec), manifest,
         scope=scope, spec=spec, **kw)
 
 
+# Called by test_example_manifest_label, test_requirements_section_scope. Inputs: d, latest, used,
+# last_release, extra. Returns _findings_for_dep result.
 def findings(d, latest, used=True, last_release=FRESH, **extra):
     return future._findings_for_dep(
         d, used, info(latest, last_release, **extra))
@@ -45,6 +53,7 @@ def findings(d, latest, used=True, last_release=FRESH, **extra):
 
 # --- range already allows the latest: NO finding ---------------------------
 
+# Check that range allowing latest does not fire.
 @pytest.mark.parametrize("spec,manifest,latest", [
     (">=3,<5", "pyproject.toml", "4.4.1"),      # floor is not a pin
     (">=3.1.2", "pyproject.toml", "3.1.6"),     # minimum bound
@@ -66,6 +75,7 @@ def test_range_allowing_latest_does_not_fire(spec, manifest, latest):
     assert findings(dep("somelib", spec, manifest), latest) == []
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_digit_in_package_name_is_not_a_version(tmp_path):
     """`lib2>=3,<5`: the pin was once read as "2" from the name."""
     (tmp_path / "pyproject.toml").write_text(
@@ -80,6 +90,7 @@ def test_digit_in_package_name_is_not_a_version(tmp_path):
 
 # --- range excludes the latest: Low, honest wording ------------------------
 
+# Check that range excluding latest is low and not called a pin.
 @pytest.mark.parametrize("spec,manifest,latest", [
     (">=10,<15", "pyproject.toml", "15.0.0"),   # upper-bound cap
     ("^2.0.1", "package.json", "3.1.0"),        # caret excludes major
@@ -99,12 +110,14 @@ def test_range_excluding_latest_is_low_and_not_called_a_pin(
     assert latest in result[0].message
 
 
+# Check that floor above latest is not behind.
 def test_floor_above_latest_is_not_behind():
     assert findings(dep("somelib", ">=99"), "2.0.0") == []
 
 
 # --- exact pins: true detection preserved ----------------------------------
 
+# Expected classification for exact major behind runtime is: Medium.
 def test_exact_major_behind_runtime_is_medium():
     result = findings(dep("somelib", "==5.0.1"), "9.1.0")
     assert len(result) == 1
@@ -114,17 +127,20 @@ def test_exact_major_behind_runtime_is_medium():
     assert "capped" not in result[0].message
 
 
+# Expected classification for exact minor behind runtime is: Low.
 def test_exact_minor_behind_runtime_is_low():
     result = findings(dep("somelib", "==1.16.2", "package.json"), "1.16.3")
     assert [f.severity for f in result] == ["Low"]
     assert "pinned at 1.16.2" in result[0].message
 
 
+# Check that exact pin at latest with padding is clean.
 def test_exact_pin_at_latest_with_padding_is_clean():
     assert findings(dep("somelib", "==1.0"), "1.0.0") == []
     assert findings(dep("somelib", "1.2.3", "package.json"), "1.2.3") == []
 
 
+# Check that cargo exact operator is a pin.
 def test_cargo_exact_operator_is_a_pin():
     result = findings(dep("somelib", "=1.0.0", "Cargo.toml"), "2.0.0")
     assert [f.severity for f in result] == ["Medium"]
@@ -133,6 +149,7 @@ def test_cargo_exact_operator_is_a_pin():
 
 # --- scope: outdatedness caps at Low outside runtime, labelled -------------
 
+# Check that non runtime exact major behind is low labelled.
 @pytest.mark.parametrize("scope", ["dev", "test", "docs", "example",
                                    "fixture"])
 def test_non_runtime_exact_major_behind_is_low_labelled(scope):
@@ -144,6 +161,7 @@ def test_non_runtime_exact_major_behind_is_low_labelled(scope):
         in result[0].message
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_requirements_section_scope(tmp_path):
     """Section comments set scope, as the vulnerability path reads
     them: Documentation / Tests pins cap Low, runtime stays Medium."""
@@ -173,6 +191,7 @@ def test_requirements_section_scope(tmp_path):
         in test[0].message
 
 
+# Check that requirements filename scope.
 def test_requirements_filename_scope(tmp_path):
     (tmp_path / "requirements-dev.txt").write_text(
         "dev-lib==1.0.0\n", encoding="utf-8")
@@ -183,6 +202,7 @@ def test_requirements_filename_scope(tmp_path):
     assert "dev-only dependency" in result[0].message
 
 
+# Check that package JSON dev scope and line.
 def test_package_json_dev_scope_and_line(tmp_path):
     (tmp_path / "package.json").write_text(json.dumps({
         "dependencies": {"runtime-lib": "1.0.0"},
@@ -199,6 +219,7 @@ def test_package_json_dev_scope_and_line(tmp_path):
     assert runtime[0].severity == "Medium"
 
 
+# Check that pyproject docs extra scope.
 def test_pyproject_docs_extra_scope(tmp_path):
     (tmp_path / "pyproject.toml").write_text(
         "[project]\n"
@@ -219,6 +240,7 @@ def test_pyproject_docs_extra_scope(tmp_path):
     assert "pinned at" not in cli[0].message
 
 
+# Check that example manifest label.
 def test_example_manifest_label(tmp_path):
     (tmp_path / "examples" / "demo").mkdir(parents=True)
     (tmp_path / "examples" / "demo" / "package.json").write_text(
@@ -231,6 +253,7 @@ def test_example_manifest_label(tmp_path):
         in result[0].message
 
 
+# Check that same declaration runtime and dev is one runtime dep.
 def test_same_declaration_runtime_and_dev_is_one_runtime_dep(tmp_path):
     (tmp_path / "package.json").write_text(json.dumps({
         "dependencies": {"somelib": "^1.0.0"},
@@ -256,6 +279,7 @@ def test_deprecated_dev_keeps_medium_cap_labelled():
 
 # --- staleness --------------------------------------------------------------
 
+# Check that stale at latest exact is low and says no upgrade.
 def test_stale_at_latest_exact_is_low_and_says_no_upgrade():
     result = findings(dep("somelib", "==1.9.0"), "1.9.0",
                       last_release=STALE)
@@ -265,6 +289,7 @@ def test_stale_at_latest_exact_is_low_and_says_no_upgrade():
     assert "no newer version is available" in result[0].message
 
 
+# Expected classification for stale range allowing latest is: Low.
 def test_stale_range_allowing_latest_is_low():
     result = findings(dep("somelib", ">=1.9.0", "pyproject.toml"),
                       "1.9.0", last_release=STALE)
@@ -274,6 +299,7 @@ def test_stale_range_allowing_latest_is_low():
     assert "pinned at" not in result[0].message
 
 
+# Expected classification for stale exact minor behind is not: Medium.
 def test_stale_exact_minor_behind_is_not_medium():
     result = findings(dep("somelib", "==1.0.0"), "1.1.0",
                       last_release=STALE)
@@ -281,12 +307,14 @@ def test_stale_exact_minor_behind_is_not_medium():
     assert "no release in over 2 years" in result[0].message
 
 
+# Expected classification for stale exact major behind runtime stays: Medium.
 def test_stale_exact_major_behind_runtime_stays_medium():
     result = findings(dep("somelib", "==1.0.0"), "2.0.0",
                       last_release=STALE)
     assert [f.severity for f in result] == ["Medium"]
 
 
+# Check that stale unpinned is low fresh unpinned is clean.
 def test_stale_unpinned_is_low_fresh_unpinned_is_clean():
     assert findings(dep("somelib", None, "pyproject.toml"), "1.0.0") == []
     result = findings(dep("somelib", None, "pyproject.toml"), "1.0.0",
@@ -296,6 +324,7 @@ def test_stale_unpinned_is_low_fresh_unpinned_is_clean():
 
 # --- lockfile-resolved versions ---------------------------------------------
 
+# Check that package lock resolved version is locked.
 def test_package_lock_resolved_version_is_locked(tmp_path):
     (tmp_path / "package.json").write_text(json.dumps(
         {"dependencies": {"somelib": "^1.0.0"}}), encoding="utf-8")
@@ -311,6 +340,7 @@ def test_package_lock_resolved_version_is_locked(tmp_path):
     assert "locked at 1.2.0" in result[0].message
 
 
+# Check that uv lock resolved version is locked.
 def test_uv_lock_resolved_version_is_locked(tmp_path):
     (tmp_path / "pyproject.toml").write_text(
         '[project]\ndependencies = ["somelib>=1.0"]\n', encoding="utf-8")
@@ -324,6 +354,7 @@ def test_uv_lock_resolved_version_is_locked(tmp_path):
     assert "locked at 1.0.0" in result[0].message
 
 
+# Check that range without lockfile allowing latest stays clean.
 def test_range_without_lockfile_allowing_latest_stays_clean(tmp_path):
     (tmp_path / "package.json").write_text(json.dumps(
         {"dependencies": {"somelib": "^1.0.0"}}), encoding="utf-8")
@@ -334,6 +365,7 @@ def test_range_without_lockfile_allowing_latest_stays_clean(tmp_path):
 
 # --- yanked / non-registry ---------------------------------------------------
 
+# Check that yanked only condemns the exact yanked version.
 def test_yanked_only_condemns_the_exact_yanked_version():
     yanked = {"yanked": True}
     exact = findings(dep("somelib", "==2.0.0"), "2.0.0", **yanked)
@@ -347,6 +379,7 @@ def test_yanked_only_condemns_the_exact_yanked_version():
     assert older and "yanked" not in older[0].message
 
 
+# Check that non registry npm spec has no finding.
 @pytest.mark.parametrize("spec", [
     "file:../somelib", "workspace:*", "git+https://example.invalid/x.git",
     "npm:other-lib@1.0.0", "link:../somelib",
@@ -357,6 +390,7 @@ def test_non_registry_npm_spec_has_no_finding(spec):
     assert future._registry_lookup_for(d) == (None, None)
 
 
+# Check that python direct url has no finding.
 def test_python_direct_url_has_no_finding(tmp_path):
     (tmp_path / "requirements.txt").write_text(
         "nose @ https://example.invalid/nose.tar.gz\n", encoding="utf-8")
@@ -367,6 +401,7 @@ def test_python_direct_url_has_no_finding(tmp_path):
 
 # --- spec semantics table (both directions) ---------------------------------
 
+# Check that spec allows table.
 @pytest.mark.parametrize("spec,eco,version,allowed", [
     ("~=1.4.5", "python", "1.4.9", True),
     ("~=1.4.5", "python", "1.5.0", False),
@@ -398,6 +433,7 @@ def test_spec_allows_table(spec, eco, version, allowed):
     assert future._spec_allows(spec, eco, version) is allowed
 
 
+# Check that spec is exact table.
 @pytest.mark.parametrize("spec,eco,exact", [
     ("==1.2.3", "python", True),
     ("==1.*", "python", False),
@@ -450,6 +486,7 @@ def test_sample_deps_planted_f1_still_fire():
 
 # ------------------------------------------- stream D re-verification
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_requirements_unrecognised_header_resets_to_default(tmp_path):
     """'# Packaging' after '# Documentation' resets to the file
     default instead of inheriting docs scope; a long explanatory
@@ -477,6 +514,7 @@ def test_requirements_unrecognised_header_resets_to_default(tmp_path):
         in docs[0].message
 
 
+# Check that requirements unrecognised header resets to filename scope.
 def test_requirements_unrecognised_header_resets_to_filename_scope(
         tmp_path):
     (tmp_path / "requirements-dev.txt").write_text(

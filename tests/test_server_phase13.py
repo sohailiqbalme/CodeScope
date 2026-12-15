@@ -1,3 +1,5 @@
+# Pytest regression coverage for scanner, server, store, tools. Fixtures supply the inputs. Tests
+# return no value and report mismatches through assertions.
 """Phase 13 server-reliability tests (2026-12-02).
 
 The original complaint: a GitHub scan ran >20 minutes and still
@@ -20,6 +22,8 @@ from fastapi.testclient import TestClient
 from codescope import scanner, server, store, tools
 
 
+# Called by pytest fixture injection. Inputs: tmp_path, monkeypatch. Returns TestClient result.
+# Changes test state.
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
     """A TestClient whose server data dir is a fresh tmp dir."""
@@ -29,12 +33,16 @@ def client(tmp_path, monkeypatch):
     return TestClient(server.app)
 
 
+# Called by test_live_scan_recovery_after_kill, test_watchdog_kills_stuck_scan_at_cap. Inputs:
+# client. Returns resp.json()['job_id'].
 def _start_sample_scan(client):
     resp = client.post("/api/scans/sample", json={"sample": "sample-python"})
     assert resp.status_code == 202, resp.text
     return resp.json()["job_id"]
 
 
+# Called by test_watchdog_kills_stuck_scan_at_cap, test_done_job_reattaches_after_restart. Inputs:
+# client, job_id, timeout. Returns body. Raises AssertionError.
 def _wait_terminal(client, job_id, timeout=60):
     """Poll until the job is terminal; return the status body."""
     deadline = time.monotonic() + timeout
@@ -49,6 +57,8 @@ def _wait_terminal(client, job_id, timeout=60):
     raise AssertionError(f"job {job_id} not terminal in {timeout}s: {body}")
 
 
+# Called by test_live_scan_recovery_after_kill. Inputs: client, job_id, timeout, wanted. Returns
+# body. Raises AssertionError.
 def _wait_status(client, job_id, *wanted, timeout=30):
     """Poll until the job status is one of *wanted*."""
     deadline = time.monotonic() + timeout
@@ -61,6 +71,7 @@ def _wait_status(client, job_id, *wanted, timeout=30):
         f"job {job_id} never reached {wanted}: {body}")
 
 
+# Called by sleepy_run_all, canned_run_all. Inputs: reason. Returns mapping.
 def _skipped_result(reason):
     return {"ok": False, "returncode": None, "stdout": "", "stderr": "",
             "elapsed": 0.0, "skipped_reason": reason, "command": None}
@@ -68,12 +79,16 @@ def _skipped_result(reason):
 
 # ------------------------------------------------------- watchdog + cancel
 
+# Limit the replacement dependencies to this case.
 def test_watchdog_kills_stuck_scan_at_cap(client, monkeypatch):
     """A scan stuck inside a tool call ends at the cap (tiny cap in
     the test): the watchdog kills the tool, the job fails with
     scan_timeout, and the error names the stage it died in."""
     monkeypatch.setattr(server, "SCAN_TIMEOUT_SECONDS", 2)
 
+    # Called by local test harness. Inputs: root, timeout, profiler, cache, project_id,
+    # project_fps, rule_files, manifest_fp, on_event, on_tool_done, handle, workers, enabled_tools,
+    # bypass_cache. Returns None. Raises ToolCancelled.
     def slow_run_all(root, timeout=300, profiler=None, cache=None,
                      project_id=None, project_fps=None, rule_files=None,
                      manifest_fp=None, on_event=None, on_tool_done=None,
@@ -106,12 +121,16 @@ def test_watchdog_kills_stuck_scan_at_cap(client, monkeypatch):
     assert row["error"]["error"] == "scan_timeout"
 
 
+# Limit the replacement dependencies to this case.
 def test_cancel_during_tool_kills_subprocess(client, monkeypatch):
     """Cancel mid-tool-call: the running subprocess dies at once,
     the job shows cancelled promptly, and the scan row agrees."""
     children: list[subprocess.Popen] = []
     started_event = threading.Event()
 
+    # Called by local test harness. Inputs: root, timeout, profiler, cache, project_id,
+    # project_fps, rule_files, manifest_fp, on_event, on_tool_done, handle, workers, enabled_tools,
+    # bypass_cache. Returns mapping. Starts a process. Raises ToolCancelled.
     def sleepy_run_all(root, timeout=300, profiler=None, cache=None,
                        project_id=None, project_fps=None, rule_files=None,
                        manifest_fp=None, on_event=None, on_tool_done=None,
@@ -185,6 +204,7 @@ def test_cancel_during_tool_kills_subprocess(client, monkeypatch):
 
 # ------------------------------------------------------------ restart
 
+# Exercise the route through the in-process API client.
 def test_restart_recovery_marks_running_job_failed(client):
     """A job row left 'running' when the server died comes back as
     failed with server_restarted on the next request — never stuck
@@ -228,11 +248,15 @@ def test_restart_recovery_marks_running_job_failed(client):
     assert row["status"] == "failed"
 
 
+# Limit the replacement dependencies to this case.
 def test_live_scan_recovery_after_kill(client, monkeypatch):
     """End to end: a real running job, the worker 'dies' (its fake
     tool never returns), the next request recovers it as failed."""
     kill_switch = threading.Event()
 
+    # Called by local test harness. Inputs: root, timeout, profiler, cache, project_id,
+    # project_fps, rule_files, manifest_fp, on_event, on_tool_done, handle, workers, enabled_tools,
+    # bypass_cache. Returns mapping.
     def stuck_run_all(root, timeout=300, profiler=None, cache=None,
                       project_id=None, project_fps=None, rule_files=None,
                       manifest_fp=None, on_event=None, on_tool_done=None,
@@ -263,6 +287,7 @@ def test_live_scan_recovery_after_kill(client, monkeypatch):
         kill_switch.set()
 
 
+# Exercise the route through the in-process API client.
 def test_done_job_reattaches_after_restart(client):
     """A finished job survives a restart in the DB: same job id,
     same scan id, still done — and no duplicate worker starts."""
@@ -285,11 +310,15 @@ def test_done_job_reattaches_after_restart(client):
 
 # ------------------------------------------------- per-tool progress/timeout
 
+# Limit the replacement dependencies to this case.
 def test_per_tool_timeout_is_a_warning_not_a_hang(client, monkeypatch):
     """A tool timing out is reported as a warning on the results
     ('Semgrep timed out after 5 minutes — its findings are
     missing'), the scan still finishes, and the tools list shows
     the timeout."""
+    # Called by local test harness. Inputs: root, timeout, profiler, cache, project_id,
+    # project_fps, rule_files, manifest_fp, on_event, on_tool_done, handle, workers, enabled_tools,
+    # bypass_cache. Returns results.
     def canned_run_all(root, timeout=300, profiler=None, cache=None,
                        project_id=None, project_fps=None, rule_files=None,
                        manifest_fp=None, on_event=None, on_tool_done=None,
@@ -324,6 +353,7 @@ def test_per_tool_timeout_is_a_warning_not_a_hang(client, monkeypatch):
     assert semgrep.get("elapsed_seconds") == 300.0, semgrep
 
 
+# Limit the replacement dependencies to this case.
 def test_two_track_overlap_tools_start_before_rules_finish(client,
                                                            monkeypatch):
     """Track B starts before Track A finishes: the tools run begins
@@ -334,6 +364,9 @@ def test_two_track_overlap_tools_start_before_rules_finish(client,
     could hide the ordering)."""
     events: list[tuple[str, float]] = []
 
+    # Called by local test harness. Inputs: root, timeout, profiler, cache, project_id,
+    # project_fps, rule_files, manifest_fp, on_event, on_tool_done, handle, workers, enabled_tools,
+    # bypass_cache. Returns mapping.
     def slow_tools(root, timeout=300, profiler=None, cache=None,
                    project_id=None, project_fps=None, rule_files=None,
                    manifest_fp=None, on_event=None, on_tool_done=None,
@@ -347,6 +380,7 @@ def test_two_track_overlap_tools_start_before_rules_finish(client,
     from codescope import rules as rules_mod
     orig_per_file = rules_mod.run_per_file_rules
 
+    # Called by local test harness. Inputs: args, kwargs. Returns orig_per_file result.
     def slow_per_file(*args, **kwargs):
         time.sleep(1.0)
         return orig_per_file(*args, **kwargs)
@@ -354,6 +388,7 @@ def test_two_track_overlap_tools_start_before_rules_finish(client,
     monkeypatch.setattr(rules_mod, "run_per_file_rules", slow_per_file)
     stages: list[tuple[str, float]] = []
 
+    # Called by local test harness. Inputs: stage, index, files, findings. Returns None.
     def progress(stage, index, files, findings):
         stages.append((stage, time.monotonic()))
 

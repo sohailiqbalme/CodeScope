@@ -1,3 +1,4 @@
+/** Renders an actionable error and optional retry or reset callbacks supplied by App and the result views. */
 import { useState } from 'react';
 import type { ApiError } from '../api';
 
@@ -23,6 +24,10 @@ interface ErrorPanelProps {
  * errors, a failed scan, a refused fix, a failed re-scan, or the server
  * being unreachable. It always explains what happened, why, and what to
  * do — and never leaves a blank screen or a stuck spinner behind.
+ */
+/**
+ * Renders an actionable error and optional retry or reset callbacks supplied by App and the
+ * result views.
  */
 export default function ErrorPanel({
   title,

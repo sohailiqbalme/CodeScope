@@ -1,11 +1,11 @@
-export function formatDate(date) {
+export function formatDate(date) { /* Provides double, totalB and a second formatDate definition for duplication and name-collision checks. */ /** Return the ISO date prefix. dates.js imports both definitions to expose the R3 collision. */
   return date.toISOString().slice(0, 10);
 }
-
+/** Return twice the numeric input supplied by app.js. */
 export function double(n) {
   return n * 2;
 }
-
+/** Return the discounted sum for sampleTotal. The matching totalA body is intentional. */
 export function totalB(items) {
   let total = 0;
   for (const item of items) {

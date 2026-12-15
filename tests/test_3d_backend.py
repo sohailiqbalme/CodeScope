@@ -1,3 +1,5 @@
+# Pytest regression coverage for events, models, progress, scanner, server, store, tools. Fixtures
+# supply the inputs. Tests return no value and report mismatches through assertions.
 """3D backend tests (2026-12-02): event system, weighted progress,
 SQLite v4 migration, refresh-recovery snapshot, cancel, Gitleaks
 redaction, AST / semantic endpoints, and the fix workflow.
@@ -18,6 +20,8 @@ from codescope.events import EventManager
 from codescope.models import Finding
 
 
+# Called by pytest fixture injection. Inputs: tmp_path, monkeypatch. Returns TestClient result.
+# Changes test state.
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
     """A TestClient whose server data dir is a fresh tmp dir."""
@@ -27,12 +31,16 @@ def client(tmp_path, monkeypatch):
     return TestClient(server.app)
 
 
+# Called by _done_job, test_events_arrive_during_scan_and_replay. Inputs: client, sample. Returns
+# resp.json()['job_id'].
 def _start_sample_scan(client, sample="sample-python"):
     resp = client.post("/api/scans/sample", json={"sample": sample})
     assert resp.status_code == 202, resp.text
     return resp.json()["job_id"]
 
 
+# Called by _done_job, test_syntax_error_file_fails_ast_stage. Inputs: client, job_id, timeout.
+# Returns body. Raises AssertionError.
 def _wait_terminal(client, job_id, timeout=120):
     deadline = time.monotonic() + timeout
     body = None
@@ -46,6 +54,8 @@ def _wait_terminal(client, job_id, timeout=120):
     raise AssertionError(f"job {job_id} not terminal in {timeout}s: {body}")
 
 
+# Called by test_semantic_js_sample, test_state_snapshot_after_scan. Inputs: client, sample.
+# Returns job_id.
 def _done_job(client, sample="sample-python"):
     job_id = _start_sample_scan(client, sample)
     body = _wait_terminal(client, job_id)
@@ -56,6 +66,7 @@ def _done_job(client, sample="sample-python"):
 # ------------------------------------------------------- event manager unit
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_event_publish_persist_replay_idempotent(tmp_path):
     """Publish -> persist -> replay in order; re-publish is a no-op."""
     db = tmp_path / "events.db"
@@ -118,6 +129,7 @@ def test_event_publish_persist_replay_idempotent(tmp_path):
     assert len(manager.replay(0)) == 3
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_event_flush_failure_requeues_for_retry(tmp_path, monkeypatch):
     """A flush that fails (e.g. "database is locked") re-queues its
     batch instead of dropping the events; the next flush persists
@@ -133,6 +145,8 @@ def test_event_flush_failure_requeues_for_retry(tmp_path, monkeypatch):
     real_insert = store.insert_event
     calls = {"n": 0}
 
+    # Called by local test harness. Inputs: conn, event. Returns real_insert result. Raises
+    # OperationalError.
     def flaky_insert(conn, event):
         calls["n"] += 1
         if calls["n"] == 1:
@@ -152,12 +166,14 @@ def test_event_flush_failure_requeues_for_retry(tmp_path, monkeypatch):
     assert [e["seq"] for e in manager.replay(0)] == [1, 2]
 
 
+# Check that event unknown type raises.
 def test_event_unknown_type_raises(tmp_path):
     manager = EventManager(tmp_path / "e.db", "job-x")
     with pytest.raises(ValueError):
         manager.publish("not_a_real_event")
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_event_side_effects_materialise_state(tmp_path):
     """Flushing events upserts the stage/file/tool rows the snapshot reads."""
     db = tmp_path / "e.db"
@@ -192,6 +208,8 @@ def test_event_side_effects_materialise_state(tmp_path):
 # ------------------------------------------------------- weighted progress
 
 
+# Called by test_weighted_progress_math, test_weighted_progress_failed_stage_and_eta. Inputs: key,
+# status, duration, files_done, files_total. Returns mapping.
 def _stage(key, status, duration=None, files_done=0, files_total=0):
     return {
         "stage": key,
@@ -267,6 +285,7 @@ def test_weighted_progress_failed_stage_and_eta():
     assert out2["eta_seconds"] is None
 
 
+# Check that weighted progress rejects bad weights.
 def test_weighted_progress_rejects_bad_weights():
     with pytest.raises(ValueError):
         progress_mod.validate_weights({"discovery": 100})
@@ -279,6 +298,7 @@ def test_weighted_progress_rejects_bad_weights():
 # ------------------------------------------------------- store v4 migration
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_migration_v3_to_v4_preserves_history(tmp_path):
     """A v3 database (no v4 tables, version '3') upgrades in place:
     scan + finding + job history intact, version '4', v4 tables exist."""
@@ -368,6 +388,7 @@ def test_migration_v3_to_v4_preserves_history(tmp_path):
 # ------------------------------------------------------- finding writer hook
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_finding_writer_on_finding_hook(tmp_path):
     """Detected findings (with row ids) and duplicate removals fire."""
     db = tmp_path / "w.db"
@@ -425,6 +446,7 @@ def test_finding_writer_on_finding_hook(tmp_path):
 # ------------------------------------------------------- scanner event hook
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_scanner_on_event_hook(tmp_path):
     """scan() with on_event emits discoveries + per-file stage events."""
     root = tmp_path / "proj"
@@ -434,6 +456,7 @@ def test_scanner_on_event_hook(tmp_path):
     db = tmp_path / "scan.db"
     events: list = []
 
+    # Called by slow. Inputs: event_type, payload. Returns None.
     def on_event(event_type, payload):
         events.append((event_type, payload))
 
@@ -459,9 +482,14 @@ def test_scanner_on_event_hook(tmp_path):
 # ------------------------------------------------------- API: events + state
 
 
+# Called by test_events_arrive_during_scan_and_replay, test_cancel_persists_cancelled_and_events.
+# Inputs: real_run_all, seconds. Returns slow.
 def _slow_run_all(real_run_all, seconds=4):
     """Wrap the real run_all with a sleep so mid-scan polling can run."""
 
+    # Called by local test harness. Inputs: root, timeout, profiler, cache, project_id,
+    # project_fps, rule_files, manifest_fp, on_event, on_tool_done, handle, workers, enabled_tools,
+    # bypass_cache. Returns real_run_all result. Raises ToolCancelled.
     def slow(
         root,
         timeout=300,
@@ -505,6 +533,7 @@ def _slow_run_all(real_run_all, seconds=4):
     return slow
 
 
+# Limit the replacement dependencies to this case.
 def test_events_arrive_during_scan_and_replay(client, monkeypatch):
     """Events arrive DURING the scan (not only at the end) and replay."""
     real = tools.run_all
@@ -546,6 +575,7 @@ def test_events_arrive_during_scan_and_replay(client, monkeypatch):
     assert client.get("/api/scans/nope/events").status_code == 404
 
 
+# Exercise the route through the in-process API client.
 def test_state_snapshot_after_scan(client):
     """The refresh-recovery snapshot: progress 100, inventory, counts."""
     job_id = _done_job(client)
@@ -574,6 +604,9 @@ def test_state_snapshot_after_scan(client):
     assert status["events_last_id"] > 0
 
 
+# Called by test_syntax_error_file_fails_ast_stage,
+# test_syntax_error_file_still_fails_on_warm_rescan. Inputs: tmp_path. Returns zip_path. Writes
+# files.
 def _t3_zip(tmp_path):
     """Two Python files: one healthy, one with a real syntax error."""
     zip_path = tmp_path / "t3.zip"
@@ -586,6 +619,8 @@ def _t3_zip(tmp_path):
     return zip_path
 
 
+# Called by test_syntax_error_file_fails_ast_stage, test_ast_endpoint_redacts_secret_values.
+# Inputs: client, zip_path. Returns resp.json()['job_id'].
 def _start_zip_scan(client, zip_path):
     with open(zip_path, "rb") as fh:
         resp = client.post(
@@ -596,6 +631,8 @@ def _start_zip_scan(client, zip_path):
     return resp.json()["job_id"]
 
 
+# Called by test_syntax_error_file_fails_ast_stage,
+# test_syntax_error_file_still_fails_on_warm_rescan. Inputs: client, job_id. Returns None.
 def _assert_t3_state(client, job_id):
     """The T3 contract: bad file's AST stage failed with the real
     error, healthy files completed, SYNTAX finding present."""
@@ -620,6 +657,7 @@ def _assert_t3_state(client, job_id):
     assert "SyntaxError at line" in syntax[0]["message"]
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_syntax_error_file_fails_ast_stage(client, tmp_path):
     """T3: a syntax-error file's AST stage is failed, not completed.
 
@@ -634,6 +672,7 @@ def test_syntax_error_file_fails_ast_stage(client, tmp_path):
     _assert_t3_state(client, job_id)
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_syntax_error_file_still_fails_on_warm_rescan(client, tmp_path):
     """T3 on the warm path: re-scanning the unchanged project reuses
     the cached results, and the bad file's AST stage still reports
@@ -657,6 +696,7 @@ _FAKE_PASSWORD = "SuperSecret123!"
 _FAKE_SHORT_PASSWORD = "ShortPass99"
 
 
+# Called by test_ast_endpoint_redacts_secret_values. Inputs: tree. Returns out.
 def _ast_values(tree):
     """Every Constant value (Python) / leaf text (JS) in a tree."""
     out = []
@@ -673,6 +713,7 @@ def _ast_values(tree):
     return out
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_ast_endpoint_redacts_secret_values(client, tmp_path):
     """T4: the AST endpoint never serves a hardcoded secret value.
 
@@ -717,6 +758,7 @@ def test_ast_endpoint_redacts_secret_values(client, tmp_path):
     assert 42 in py_values
 
 
+# Limit the replacement dependencies to this case.
 def test_state_snapshot_survives_restart(client, monkeypatch):
     """A fresh process (empty in-memory JOBS) re-attaches to the state."""
     job_id = _done_job(client)
@@ -733,6 +775,7 @@ def test_state_snapshot_survives_restart(client, monkeypatch):
 # ------------------------------------------------------- cancel
 
 
+# Limit the replacement dependencies to this case.
 def test_cancel_persists_cancelled_and_events(client, monkeypatch):
     """Cancel mid-scan: cancelled status, scan_cancelled event, the
     current stage marked failed, completed events preserved."""
@@ -765,6 +808,7 @@ def test_cancel_persists_cancelled_and_events(client, monkeypatch):
 # ------------------------------------------------------- findings query
 
 
+# Exercise the route through the in-process API client.
 def test_findings_query_filters_and_redaction(client):
     """Filters work; a planted secret value never leaves the server."""
     job_id = _done_job(client)
@@ -810,6 +854,7 @@ def test_findings_query_filters_and_redaction(client):
 # ------------------------------------------------------- file / AST / semantic
 
 
+# Check that file details AST semantic.
 def test_file_details_ast_semantic(client):
     job_id = _done_job(client)
     details = client.get(f"/api/scans/{job_id}/files/main.py")
@@ -863,6 +908,7 @@ def test_file_details_ast_semantic(client):
     assert len(scoped["nodes"]) <= len(sem_json["nodes"])
 
 
+# Exercise the route through the in-process API client.
 def test_semantic_js_sample(client):
     """The JS sample builds a semantic graph too (Tree-sitter)."""
     job_id = _done_job(client, sample="sample-js")
@@ -877,6 +923,7 @@ def test_semantic_js_sample(client):
 # ------------------------------------------------------- fix workflow
 
 
+# Exercise the route through the in-process API client.
 def test_fix_workflow_approve_apply_verify(client):
     """Propose -> approve -> apply -> verification rescan -> Resolved,
     with a fix_approved / fix_applied / verification event sequence."""

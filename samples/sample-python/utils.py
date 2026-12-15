@@ -1,6 +1,6 @@
-"""Utilities (planted: complex function with CCN > 15)."""
+"""Utilities (planted: complex function with CCN > 15)."""  # Maps scores to grades through many branches. Lizard measures the decision count of classify_score.
 
-
+# Return a grade for a numeric score from main. The decision chain intentionally exceeds the complexity threshold.
 def classify_score(score):
     if score >= 97:
         return "A+"

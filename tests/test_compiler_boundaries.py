@@ -1,3 +1,5 @@
+# Pytest regression coverage for parser, rules, scan_context, symbol_table, tools. Fixtures supply
+# the inputs. Tests return no value and report mismatches through assertions.
 """Exercise CodeScope's parser and process boundaries with temporary source text.
 
 Pytest supplies isolated directories. The cases inspect trees and findings from
@@ -11,6 +13,8 @@ import pytest
 from codescope import parser, rules, scan_context, symbol_table, tools
 
 
+# Called by test_no_execution, test_rule_boundaries. Inputs: tmp_path, source. Returns set. Writes
+# files.
 def _find(tmp_path, source):
     """Build the same context and symbol index as a scan and return rule IDs."""
     (tmp_path / "case.py").write_text(source, encoding="utf-8")
@@ -50,6 +54,7 @@ def test_partial_js_tree_and_error():
     assert tree.root_node.has_error and "line 2" in error
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 @pytest.mark.parametrize("source,expected", [
     ("", set()),
     ("# only comments\n", set()),
@@ -68,6 +73,7 @@ def test_rule_boundaries(tmp_path, source, expected):
         assert not found
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_no_execution(tmp_path):
     """A parsed write call must leave the marker absent even with valid syntax."""
     marker = tmp_path / "ran.txt"
@@ -75,6 +81,7 @@ def test_no_execution(tmp_path):
     assert not marker.exists()
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_process_json(tmp_path):
     """Verify subprocess UTF-8 decoding and the finding-bearing exit code."""
     program = "import sys; sys.stdout.buffer.write('[\"café\"]'.encode()); sys.exit(1)"

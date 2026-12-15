@@ -1,3 +1,5 @@
+# Converts worker notifications into ordered events and per-file state in store. Server clients can
+# replay them by sequence number.
 """CodeScope — backend event system (3D backend, 2026-12-02).
 
 A decoupled, persistent event log every analysis module publishes to
@@ -117,6 +119,8 @@ TOOL_EVENT_STATUS = {
 }
 
 
+# Stamp records in UTC for comparison across requests and saved reports.
+# Called by publish. Returns str.
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -128,6 +132,8 @@ def _now_iso() -> str:
 _MAX_BUFFERED_EVENTS = 5000
 
 
+# Called by publish. Inputs: job_id, scan_id, event_type, file_id, stage, status, metadata. Returns
+# str.
 def _stable_event_id(
     job_id: str, scan_id, event_type: str, file_id, stage, status, metadata: dict
 ) -> str:
@@ -159,6 +165,8 @@ class EventManager:
     instead of reusing cursors.
     """
 
+    # Inputs: db_path, job_id, scan_id, flush_batch, flush_interval_s. Returns None. Updates
+    # instance state.
     def __init__(
         self,
         db_path,
@@ -177,11 +185,15 @@ class EventManager:
         self._seq: int | None = None
         self._last_flush = time.monotonic()
 
+    # Inputs: scan_id. Returns None. Updates instance state.
     def set_scan_id(self, scan_id) -> None:
         """The scan this job is currently running (first scan / rescan)."""
         with self._lock:
             self.scan_id = scan_id
 
+    # Open the configured server database with the same migration and concurrency settings as the
+    # worker.
+    # Called by replay, last_seq. Returns sqlite3.Connection.
     def _open_conn(self) -> sqlite3.Connection:
         """A connection with pragmas + the v4 tables (creates a fresh
         database on first use, migrates an old one in place).
@@ -197,6 +209,8 @@ class EventManager:
         store.ensure_jobs_table(conn)
         return conn
 
+    # Reserve a monotonic cursor while the event lock prevents duplicate sequence numbers.
+    # Called by publish. Returns int. Updates instance state.
     def _next_seq_locked(self) -> int:
         if self._seq is None:
             conn = self._open_conn()
@@ -207,6 +221,8 @@ class EventManager:
         self._seq += 1
         return self._seq
 
+    # Inputs: event_type, file_id, file_path, language, stage, status, metadata, event_id, scan_id,
+    # auto_flush. Returns dict | None. Raises ValueError.
     def publish(
         self,
         event_type: str,
@@ -273,11 +289,14 @@ class EventManager:
                 self._flush_locked()
             return dict(event)
 
+    # Called by replay, last_seq. Returns int.
     def flush(self) -> int:
         """Write every buffered event now. Returns events inserted."""
         with self._lock:
             return self._flush_locked()
 
+    # Drain pending writes while the caller holds the lock, preserving publication order.
+    # Called by flush, publish. Returns int. Writes sqlite state and updates instance state.
     def _flush_locked(self) -> int:
         if not self._buffer:
             return 0
@@ -314,6 +333,7 @@ class EventManager:
             conn.close()
         return inserted
 
+    # Called by _flush_locked. Inputs: conn, event. Returns None.
     def _apply_side_effects(self, conn, event: dict) -> None:
         """Materialise the state an event describes (same transaction)."""
         etype = event["event_type"]
@@ -416,6 +436,7 @@ class EventManager:
                 (job_id, event["file_id"]),
             )
 
+    # Returns None. Writes sqlite state.
     def mark_all_files_completed(self) -> None:
         """Mark every non-failed file completed (scan finished).
 

@@ -1,3 +1,5 @@
+# Defines file types, limits, tools and rule lists used by input, tools, cache and rules.
+# Environment overrides are read at import time.
 """CodeScope shared constants. Setup agent fills TOOL_VERSIONS after install."""
 from __future__ import annotations
 

@@ -1,3 +1,5 @@
+# Pytest regression coverage for models, scanner, store. Fixtures supply the inputs. Tests return
+# no value and report mismatches through assertions.
 """Scanner counts and the Trivy/uv.lock warning (fix round 3, 2026-12-01).
 
 "Files scanned" used to count only the own-rules file list while the
@@ -13,12 +15,15 @@ from codescope import scanner, store
 from codescope.models import Finding
 
 
+# Stage isolated input for this regression case so the bundled project stays unchanged.
+# Called by test_count_all_files_excludes_caches. Inputs: root, name. Returns None. Writes files.
 def _write(root: Path, name: str) -> None:
     path = root / name
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("x\n", encoding="utf-8")
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_count_all_files_excludes_caches(tmp_path):
     """_count_all_files counts every file in the working copy except
     EXCLUDE_DIRS (caches, venvs, .git) — the file universe the
@@ -33,11 +38,15 @@ def test_count_all_files_excludes_caches(tmp_path):
     assert scanner._count_all_files(tmp_path) == 4
 
 
+# Called by test_trivy_uv_lock_warning_fires, test_trivy_uv_lock_warning_silent_when_agreeing.
+# Inputs: tool, file. Returns Finding.
 def _finding(tool: str, file: str) -> Finding:
     return Finding(tool=tool, rule_id="X", category="vulnerability",
                    severity="High", file=file, line=0, col=0, message="m")
 
 
+# Called by test_trivy_uv_lock_warning_fires, test_trivy_uv_lock_warning_silent_when_agreeing.
+# Inputs: tmp_path, findings. Returns tuple.
 def _warn_db(tmp_path, findings: list[Finding]):
     """A scan DB holding *findings*, for the warning helper (Phase 10:
     it reads stored rows, not an in-memory list)."""
@@ -48,6 +57,7 @@ def _warn_db(tmp_path, findings: list[Finding]):
     return conn, scan_id
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_trivy_uv_lock_warning_fires(tmp_path):
     """OSV flags a uv.lock and Trivy reports nothing on it: warn,
     and name the OSV count — a bare 'trivy 0' must not read as clean."""
@@ -60,6 +70,7 @@ def test_trivy_uv_lock_warning_fires(tmp_path):
     assert "OSV" in warnings[0] and "Trivy" in warnings[0]
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_trivy_uv_lock_warning_silent_when_agreeing(tmp_path):
     """No warning when Trivy also reports on the uv.lock, or when
     OSV finds nothing there either (both tools agree)."""
@@ -74,6 +85,7 @@ def test_trivy_uv_lock_warning_silent_when_agreeing(tmp_path):
     assert warnings == []
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_store_migrates_old_database(tmp_path):
     """A database created before files_total existed gains the
     column on open, and get_scan returns it (old scans read 0)."""

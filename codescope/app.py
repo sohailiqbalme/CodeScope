@@ -1,3 +1,5 @@
+# Legacy Streamlit dashboard. Project input and review actions call scanner, store and fixer to
+# display scan history and comparisons.
 """CodeScope Streamlit dashboard (Wave 4).
 
 Run with:  streamlit run codescope/app.py
@@ -70,14 +72,19 @@ for key, default in {
         st.session_state[key] = default
 
 
+# Identify a finding across dashboard reruns without relying on its current row position.
+# Called by _is_cancelled. Inputs: f. Returns tuple.
 def _finding_key(f) -> tuple:
     return (f.file, f.line, f.rule_id)
 
 
+# Check whether the reviewer already dismissed this finding in the active session.
+# Called by Streamlit rerun. Inputs: f. Returns bool.
 def _is_cancelled(f) -> bool:
     return _finding_key(f) in st.session_state["cancelled"]
 
 
+# Called by Streamlit rerun. Inputs: scan_id, finding, status. Returns bool. Writes sqlite state.
 def _set_status_in_store(scan_id, finding, status):
     """Persist a finding status in SQLite when store.py is ready."""
     if _store is None or scan_id is None:
@@ -102,6 +109,7 @@ def _set_status_in_store(scan_id, finding, status):
         return False
 
 
+# Called by Streamlit rerun.
 def _load_scan_history():
     """Return [(scan_id, source, ...)] from store, or [] if unavailable."""
     if _store is None:
@@ -117,6 +125,7 @@ def _load_scan_history():
         return []
 
 
+# Called by Streamlit rerun. Inputs: scan_id. Returns None.
 def _load_scan(scan_id):
     """Load one past scan's findings into session state."""
     if _store is None:

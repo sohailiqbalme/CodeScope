@@ -1,3 +1,5 @@
+# Pytest regression coverage for tools. Fixtures supply the inputs. Tests return no value and
+# report mismatches through assertions.
 """Tool runner: parallel execution returns the same dict as sequential.
 
 The real tools are slow (Semgrep alone takes ~19s on click), so these
@@ -11,6 +13,7 @@ checkouts, apart from the round-2 noise fixes).
 from codescope import tools
 
 
+# Limit the replacement dependencies to this case.
 def test_run_all_returns_all_keys_in_order_when_nothing_installed(monkeypatch):
     """run_all with no binaries found returns 8 skipped entries, in
     TOOL_KEYS order — the parallel version must assemble the dict

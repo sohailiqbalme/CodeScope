@@ -1,3 +1,4 @@
+/** Turns completed scan data into counts, filters and downloads. Calls api.ts for working-copy fixes and rescans. */
 import { Fragment, useMemo, useState } from 'react';
 import { api, formatDuration } from '../api';
 import type { ExportFormat, Finding, PerformanceStage, RescanResponse, ScanResults, Severity } from '../api';
@@ -26,10 +27,16 @@ const EXPORT_OPTIONS: { format: ExportFormat; label: string; note: string }[] = 
   { format: 'markdown', label: 'Markdown', note: 'Readable report for documents' },
 ];
 
+/**
+ * Convert profiler KiB into MiB for the memory display.
+ */
 function formatMib(kib: number): string {
   return `${(kib / 1024).toFixed(0)} MiB`;
 }
 
+/**
+ * Format measured milliseconds consistently across short and long stages.
+ */
 function formatMs(ms: number): string {
   if (ms < 1000) return `${Math.round(ms)} ms`;
   return `${(ms / 1000).toFixed(1)}s`;
@@ -39,6 +46,9 @@ function formatMs(ms: number): string {
  *  profiler report already carried on the results, cache stats, and
  *  mode coverage. Shows the longest stages first; the full stage
  *  list is in the perf-scan-<id>.json report next to the database. */
+/**
+ * Render measured stage and cache data beside the finished report.
+ */
 function PerformancePanel({ results }: { results: ScanResults }) {
   const perf = results.performance;
   const cache = results.cache;
@@ -149,6 +159,10 @@ interface ResultsScreenProps {
 
 type ApplyState = 'idle' | 'applying' | 'applied' | 'refused';
 
+/**
+ * Turns completed scan data into counts, filters and downloads. Calls api.ts for
+ * working-copy fixes and rescans.
+ */
 export default function ResultsScreen({ results, onNewScan }: ResultsScreenProps) {
   const [sevFilter, setSevFilter] = useState<Set<Severity>>(new Set());
   const [toolFilter, setToolFilter] = useState('all');
@@ -194,6 +208,9 @@ export default function ResultsScreen({ results, onNewScan }: ResultsScreenProps
     });
   }, [results, sevFilter, toolFilter, ruleFilter, search]);
 
+  /**
+   * Update the selected severity set so both the table and export use the same restriction.
+   */
   function toggleSev(s: Severity) {
     setSevFilter((prev) => {
       const next = new Set(prev);
@@ -203,6 +220,9 @@ export default function ResultsScreen({ results, onNewScan }: ResultsScreenProps
     });
   }
 
+  /**
+   * Change only the selected row’s disclosure state, preserving the other open details.
+   */
   function toggleExpanded(index: number) {
     setExpanded((prev) => {
       const next = new Set(prev);
@@ -212,6 +232,9 @@ export default function ResultsScreen({ results, onNewScan }: ResultsScreenProps
     });
   }
 
+  /**
+   * Request the working-copy change by stable finding index.
+   */
   async function applyFix(f: Finding) {
     setApplyState((p) => ({ ...p, [f.index]: 'applying' }));
     setApplyNote((p) => ({ ...p, [f.index]: '' }));
@@ -240,6 +263,10 @@ export default function ResultsScreen({ results, onNewScan }: ResultsScreenProps
     }
   }
 
+  /**
+   * Request a fresh comparison against the current working copy and refresh the visible
+   * report.
+   */
   async function doRescan() {
     setRescanning(true);
     setRescanError(null);
@@ -257,6 +284,10 @@ export default function ResultsScreen({ results, onNewScan }: ResultsScreenProps
   /** Download the results in one of the four formats. The server
    *  gets the screen's current filters, so the file holds exactly
    *  the findings shown — and says so when filters are active. */
+  /**
+   * Download the active format with the current filters. Release temporary browser URLs
+   * after use.
+   */
   async function doExport(format: ExportFormat) {
     setExportMenuOpen(false);
     setExporting(format);
@@ -279,6 +310,10 @@ export default function ResultsScreen({ results, onNewScan }: ResultsScreenProps
   const filtersActive =
     sevFilter.size > 0 || toolFilter !== 'all' || ruleFilter !== 'all' || search.trim() !== '';
 
+  /**
+   * Express a group count relative to its display maximum while guarding against an empty
+   * scale.
+   */
   function barWidth(value: number, max: number): string {
     return max > 0 ? `${Math.round((value / max) * 100)}%` : '0%';
   }

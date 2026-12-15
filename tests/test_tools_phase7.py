@@ -1,3 +1,5 @@
+# Pytest regression coverage for cache, normalizer, store, tools. Fixtures supply the inputs. Tests
+# return no value and report mismatches through assertions.
 """Phase 7 tool-optimisation tests (2026-12-02).
 
 Each test proves the optimisation keeps the findings: the cached /
@@ -32,6 +34,8 @@ PRIVATE_KEY = (
 )
 
 
+# Called by test_osv_result_cached_on_second_run, test_lizard_cached_matches_whole_run. Inputs:
+# findings. Returns set.
 def _keys(findings) -> set:
     """Finding identity: file + rule + line + message (dicts or objects)."""
     out = set()
@@ -43,6 +47,9 @@ def _keys(findings) -> set:
     return out
 
 
+# Stage isolated input for this regression case so the bundled project stays unchanged.
+# Called by test_ruff_uses_persistent_cache_dir, test_osv_result_cached_on_second_run. Inputs:
+# tmp_path, files. Returns Path. Writes files.
 def _project(tmp_path: Path, files: dict[str, str]) -> Path:
     root = tmp_path / "proj"
     root.mkdir()
@@ -53,6 +60,8 @@ def _project(tmp_path: Path, files: dict[str, str]) -> Path:
     return root
 
 
+# Called by test_osv_result_cached_on_second_run, test_lizard_cached_matches_whole_run. Inputs:
+# tmp_path, root. Returns tuple.
 def _cache_and_fps(tmp_path: Path, root: Path):
     """A Cache on a tmp DB + the project's fingerprint map."""
     db = tmp_path / "cache.db"
@@ -62,6 +71,8 @@ def _cache_and_fps(tmp_path: Path, root: Path):
     return cache, fps
 
 
+# Called by test_trivy_db_update_command, test_ruff_uses_persistent_cache_dir. Inputs: binary.
+# Returns None.
 def _need(binary: str) -> None:
     if tools._resolve_binary(binary) is None:
         pytest.skip(f"{binary} not installed")
@@ -69,6 +80,7 @@ def _need(binary: str) -> None:
 
 # ---------------------------------------------------------------- semgrep
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_semgrep_cached_matches_whole_run(tmp_path):
     """Per-file cached Semgrep == whole-project Semgrep on a project
     with real findings (subprocess shell, eval, pickle, password)."""
@@ -102,6 +114,7 @@ def test_semgrep_cached_matches_whole_run(tmp_path):
     assert _keys(cached["findings"]) == whole_keys
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_semgrep_ruleset_snapshot_is_pinned_json(tmp_path):
     """The snapshot is a local JSON file with real rules, reused
     across runs (no per-scan download from semgrep.dev)."""
@@ -122,6 +135,7 @@ def test_semgrep_ruleset_snapshot_is_pinned_json(tmp_path):
 
 # ------------------------------------------------------------------ trivy
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_trivy_skips_db_update_when_db_exists(tmp_path):
     """With a vulnerability DB present, the scan does NOT update it
     (that is the separate `trivy-db-update` command's job) — the
@@ -135,6 +149,7 @@ def test_trivy_skips_db_update_when_db_exists(tmp_path):
     assert isinstance(db, dict) and db.get("updated_at"), result
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_trivy_db_update_command(tmp_path):
     """`codescope trivy-db-update` refreshes the DB (or reports the
     failure plainly instead of failing silently). The update must
@@ -150,6 +165,7 @@ def test_trivy_db_update_command(tmp_path):
 
 # -------------------------------------------------------------------- osv
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_osv_result_cached_on_second_run(tmp_path):
     """A second OSV run on unchanged manifests reuses the first
     run's result (TTL cache) instead of hitting the network again:
@@ -187,6 +203,7 @@ def test_osv_result_cached_on_second_run(tmp_path):
 
 # ------------------------------------------------------------------- ruff
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_ruff_uses_persistent_cache_dir(tmp_path):
     """Ruff runs with a persistent per-project --cache-dir (not
     --no-cache), so its own content-addressed cache survives."""
@@ -204,6 +221,7 @@ def test_ruff_uses_persistent_cache_dir(tmp_path):
 
 # ----------------------------------------------------------------- lizard
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_lizard_cached_matches_whole_run(tmp_path):
     """Per-file cached Lizard == whole-project Lizard."""
     _need("lizard")
@@ -244,6 +262,7 @@ def test_lizard_cached_matches_whole_run(tmp_path):
 
 # --------------------------------------------------------------- gitleaks
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_gitleaks_cached_matches_whole_run(tmp_path):
     """Per-file cached Gitleaks == whole-project Gitleaks on a file
     with a fake private key (a real finding, not a 0 == 0 check)."""
@@ -273,6 +292,7 @@ def test_gitleaks_cached_matches_whole_run(tmp_path):
 
 # ------------------------------------------------------------ tool timeout
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_tool_timeout_returns_instead_of_hanging(tmp_path):
     """A tool that runs past its timeout returns a skipped result
     naming the timeout (the scanner turns it into a warning) —
@@ -289,11 +309,14 @@ def test_tool_timeout_returns_instead_of_hanging(tmp_path):
 # drop findings (bench-v4, 2026-12-02: "database is locked" under
 # two-track contention lost a whole tool's findings twice)
 
+# Translate the exception into the API error shape consumed by ErrorPanel.
+# Called by local test harness. Inputs: args, kwargs. Returns None. Raises OperationalError.
 def _locked_db_error(*args, **kwargs):
     import sqlite3
     raise sqlite3.OperationalError("database is locked")
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_osv_lookup_failure_falls_back_to_live_run(tmp_path, monkeypatch):
     """An OSV result-cache lookup that raises (locked DB) is a miss,
     not a lost scan: the live run still happens, and a failing
@@ -307,6 +330,7 @@ def test_osv_lookup_failure_falls_back_to_live_run(tmp_path, monkeypatch):
               '"urllib3", "version": "2.4.0", "ecosystem": "PyPI"}, '
               '"vulnerabilities": [{"id": "GHSA-1", "summary": "x"}]}]}]}')
 
+    # Called by local test harness. Inputs: binary, args, cwd, timeout, handle. Returns mapping.
     def _fake_run_one(binary, args, cwd, timeout, handle=None):
         return {"ok": True, "returncode": 0, "stdout": canned,
                 "stderr": "", "elapsed": 1.0, "skipped_reason": None,
@@ -321,6 +345,7 @@ def test_osv_lookup_failure_falls_back_to_live_run(tmp_path, monkeypatch):
     assert not result.get("skipped_reason"), result
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_semgrep_store_failure_keeps_findings(tmp_path, monkeypatch):
     """A Semgrep run whose file-cache store raises (locked DB) still
     returns its findings: the cache is an optimisation, and losing

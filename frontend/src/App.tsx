@@ -1,3 +1,4 @@
+/** Connects the scan form to api.ts, remembers the active job and switches the React view as status and user choices change. */
 import { useEffect, useRef, useState } from 'react';
 import { api, ApiError } from './api';
 import type { Job, LiveFile, PartialFindings, ScanMode, ScanResults } from './api';
@@ -35,6 +36,9 @@ type Theme = 'light' | 'dark';
 /** localStorage key for the current job id (Phase 13 re-attach). */
 const STORED_JOB_ID_KEY = 'codescope-job-id';
 
+/**
+ * Keep the job identifier in browser storage so a reload can resume polling.
+ */
 function rememberJob(jobId: string) {
   try {
     localStorage.setItem(STORED_JOB_ID_KEY, jobId);
@@ -43,6 +47,9 @@ function rememberJob(jobId: string) {
   }
 }
 
+/**
+ * Clear the previous job pointer so the next visit starts on the input screen.
+ */
 function forgetJob() {
   try {
     localStorage.removeItem(STORED_JOB_ID_KEY);
@@ -51,6 +58,9 @@ function forgetJob() {
   }
 }
 
+/**
+ * Prefer the saved appearance and fall back to the operating system preference.
+ */
 function initialTheme(): Theme {
   try {
     const saved = localStorage.getItem('codescope-theme');
@@ -61,6 +71,10 @@ function initialTheme(): Theme {
   return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
 }
 
+/**
+ * Connects the scan form to api.ts, remembers the active job and switches the React view as
+ * status and user choices change.
+ */
 export default function App() {
   const [view, setView] = useState<View>('scan');
   const [theme, setTheme] = useState<Theme>(initialTheme);
@@ -269,6 +283,10 @@ export default function App() {
     };
   }, [view, job]);
 
+  /**
+   * Launch one scan and switch to its live view. Preserve a retry path when the request
+   * fails.
+   */
   async function submit(start: () => Promise<{ job_id: string; status: string; source: string }>) {
     setSubmitting(true);
     setAppError(null);
@@ -318,25 +336,46 @@ export default function App() {
     }
   }
 
+  /**
+   * Retain the URL submission for retry and start it in the selected mode.
+   */
   function handleGithub(url: string) {
+    /**
+     * Keep the chosen source and mode together for a retry of this submission.
+     */
     const run = () => void submit(() => api.startGithubScan(url, mode));
     lastSubmitRef.current = run;
     run();
   }
 
+  /**
+   * Retain the selected File for retry and upload it only when the user submits.
+   */
   function handleZip(file: File) {
+    /**
+     * Keep the chosen source and mode together for a retry of this submission.
+     */
     const run = () => void submit(() => api.startZipScan(file, mode));
     lastSubmitRef.current = run;
     run();
   }
 
+  /**
+   * Remember which sample owns the busy state and submit its server-side name.
+   */
   function handleSample(sample: string) {
     setSubmittingSample(sample);
+    /**
+     * Keep the chosen source and mode together for a retry of this submission.
+     */
     const run = () => void submit(() => api.startSampleScan(sample, mode));
     lastSubmitRef.current = run;
     run();
   }
 
+  /**
+   * Ask the worker to stop. Keep polling until the server confirms the terminal state.
+   */
   async function handleCancel() {
     if (!job) return;
     setCancelling(true);
@@ -359,6 +398,10 @@ export default function App() {
     }
   }
 
+  /**
+   * Release the remembered job and reset selections so one project cannot leak into the next
+   * view.
+   */
   function resetToInput() {
     forgetJob();
     setJob(null);
@@ -375,6 +418,9 @@ export default function App() {
   const jobCancelled = job && (job.status === 'cancelled' || job.status === 'cancelling');
   const jobDone = job?.status === 'done' && results !== null;
 
+  /**
+   * Return a navigation prompt when a deep inspection view has no active job.
+   */
   function renderNeedsJob(note: string) {
     return (
       <section className="card empty-state" aria-live="polite">

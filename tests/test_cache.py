@@ -1,3 +1,5 @@
+# Pytest regression coverage for cache, future, input, rules, scanner, store, symbol_table.
+# Fixtures supply the inputs. Tests return no value and report mismatches through assertions.
 """Cache + incremental rescan tests (speed programme, Phases 4/11/8, 2026-12-02).
 
 - Phase 4: per-file content-hash cache (lookup / store / invalidation
@@ -23,18 +25,25 @@ from codescope import future, rules, scanner, store, symbol_table
 from codescope import input as input_mod
 
 
+# Stage isolated input for this regression case so the bundled project stays unchanged.
+# Called by _fixture, test_two_projects_never_share_cache. Inputs: root, name, text. Returns None.
+# Writes files.
 def _write(root: Path, name: str, text: str) -> None:
     path = root / name
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
 
 
+# Called by test_incremental_parity_one_file_change, test_warm_scan_reuses_and_reports_hit_rate.
+# Inputs: findings. Returns set.
 def _finding_keys(findings) -> set:
     return {
         (f.tool, f.rule_id, f.file, f.line, f.message) for f in findings
     }
 
 
+# Called by test_file_cache_eviction_lru, test_batched_store_flushes_all. Inputs: db_path. Returns
+# cache_mod.Cache.
 def _open_cache(db_path) -> cache_mod.Cache:
     conn = store.init_db(db_path)
     return cache_mod.Cache(conn)
@@ -45,6 +54,7 @@ def _open_cache(db_path) -> cache_mod.Cache:
 # ---------------------------------------------------------------------------
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_file_cache_lookup_store_and_content_invalidation(tmp_path):
     """A cached entry hits for identical bytes and misses when the
     content hash changes; a miss is recorded, not served stale."""
@@ -63,6 +73,7 @@ def test_file_cache_lookup_store_and_content_invalidation(tmp_path):
     assert cache.file_hits == 1 and cache.file_misses == 2
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_file_cache_invalidated_by_config_change(tmp_path, monkeypatch):
     """Changing the banned-function config invalidates every per-file
     entry (the config fingerprint is part of the key)."""
@@ -78,6 +89,7 @@ def test_file_cache_invalidated_by_config_change(tmp_path, monkeypatch):
         "config change must invalidate cached per-file entries")
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_file_cache_invalidated_by_code_change(tmp_path, monkeypatch):
     """Changing the rule code invalidates entries (the versions
     fingerprint hashes the analyzer sources)."""
@@ -92,6 +104,7 @@ def test_file_cache_invalidated_by_code_change(tmp_path, monkeypatch):
     assert cache2.lookup_file("p", "a.py", "sha-aaa") is None
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_file_cache_eviction_lru(tmp_path, monkeypatch):
     """The per-project file cache stays under its cap (oldest first)."""
     monkeypatch.setattr(cache_mod, "FILE_CACHE_MAX_ENTRIES", 3)
@@ -107,6 +120,7 @@ def test_file_cache_eviction_lru(tmp_path, monkeypatch):
     assert count == 3, f"cache grew past its cap: {count} entries"
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_project_identity_stable_and_distinct(tmp_path):
     """Same local dir -> same id; different dirs -> different ids;
     a ZIP keeps its id across a re-zip of identical content."""
@@ -130,6 +144,7 @@ def test_project_identity_stable_and_distinct(tmp_path):
             == cache_mod.project_id_for_source(str(z2), "zip"))
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_batched_store_flushes_all(tmp_path):
     """Bulk store with commit=False + flush() persists every entry.
 
@@ -148,6 +163,7 @@ def test_batched_store_flushes_all(tmp_path):
     assert cache2.lookup_file("p1", "f100.py", "wrong") is None
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_registry_cache_ttl_and_expiry(tmp_path):
     """A fresh registry entry is reused; an expired one is deleted
     on read and never served (stale security data is not trusted)."""
@@ -165,6 +181,7 @@ def test_registry_cache_ttl_and_expiry(tmp_path):
     assert rows == 0, "expired entry was not deleted on read"
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_registry_purge_on_manifest_removal(tmp_path):
     """Removing a dependency from every manifest purges its cached
     registry answer."""
@@ -178,6 +195,7 @@ def test_registry_purge_on_manifest_removal(tmp_path):
     assert cache.registry_lookup("pypi", "nose", "1.0") is not None
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_file_record_matches_brute_force(tmp_path):
     """file_record reads the per-file indexes, not the whole table.
 
@@ -225,6 +243,7 @@ def test_file_record_matches_brute_force(tmp_path):
     assert table.file_record(rel) == records[rel]
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_symbol_records_lossless_roundtrip(tmp_path):
     """A table rebuilt from per-file records keeps package imports,
     config keys, DB tables and the has_* flags (R7/R8/R9 need them)."""
@@ -259,11 +278,14 @@ def test_symbol_records_lossless_roundtrip(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+# Called by pytest fixture injection. Inputs: monkeypatch. Returns None. Changes test state.
 @pytest.fixture
 def no_tools(monkeypatch):
     monkeypatch.setattr(scanner.tools, "run_all", lambda *a, **k: {})
 
 
+# Called by test_cache_never_stores_r3_messages, test_two_projects_never_share_cache. Inputs:
+# tmp_path. Returns tmp_path.
 def _fixture(tmp_path):
     """A small project with cross-file findings (R1/R3/R5) and a
     per-file finding (B6), so parity covers both halves.
@@ -291,6 +313,7 @@ def _fixture(tmp_path):
     return tmp_path
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_warm_scan_reuses_and_reports_hit_rate(tmp_path, no_tools):
     """Second scan of an unchanged project: warm reuse, identical
     findings, real profiler cache counts, all files reused."""
@@ -321,6 +344,7 @@ def test_warm_scan_reuses_and_reports_hit_rate(tmp_path, no_tools):
     assert warm2["cache"]["warm_reuse"] is True
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_incremental_parity_one_file_change(tmp_path, no_tools):
     """1-file change: incremental rescan findings == clean full scan
     of the changed project (ground truth), with the changed file
@@ -354,6 +378,7 @@ def test_incremental_parity_one_file_change(tmp_path, no_tools):
                for f in inc["comparison"]["resolved_findings"])
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_incremental_parity_deleted_and_renamed(tmp_path, no_tools):
     """Deleted and renamed files: incremental == full scan, cache
     entries for the old path are purged, the new path is analyzed."""
@@ -375,6 +400,7 @@ def test_incremental_parity_deleted_and_renamed(tmp_path, no_tools):
     assert _finding_keys(inc["findings"]) == _finding_keys(truth["findings"])
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_incremental_parity_caller_revalidation(tmp_path, no_tools):
     """Changing a definition revalidates its callers across files:
     the affected set names them, and parity still holds."""
@@ -393,6 +419,7 @@ def test_incremental_parity_caller_revalidation(tmp_path, no_tools):
     assert _finding_keys(inc["findings"]) == _finding_keys(truth["findings"])
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_rescan_full_flag_reanalyses_everything(tmp_path, no_tools):
     """rescan --full (use_cache=False) re-analyses every file but
     still matches the incremental result."""
@@ -408,6 +435,7 @@ def test_rescan_full_flag_reanalyses_everything(tmp_path, no_tools):
     assert _finding_keys(full["findings"]) == _finding_keys(truth["findings"])
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_cache_never_stores_r3_messages(tmp_path, no_tools):
     """Cross-file findings (R3's long messages) are never persisted
     in the per-file cache — only compact records + per-file findings."""
@@ -428,6 +456,7 @@ def test_cache_never_stores_r3_messages(tmp_path, no_tools):
     assert "connected by an import" not in blob
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_config_change_invalidates_scan_cache(tmp_path, no_tools, monkeypatch):
     """Changing the banned-function list re-analyses every file and
     the R6 findings follow the new config (never stale)."""
@@ -446,6 +475,7 @@ def test_config_change_invalidates_scan_cache(tmp_path, no_tools, monkeypatch):
     assert not [f for f in second["findings"] if f.rule_id == "R6"]
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_two_projects_never_share_cache(tmp_path, no_tools):
     """Different projects get different identities; scanning project
     B never reuses project A's warm scan."""
@@ -464,6 +494,7 @@ def test_two_projects_never_share_cache(tmp_path, no_tools):
 # ---------------------------------------------------------------------------
 
 
+# Limit the replacement dependencies to this case.
 def test_http_get_json_tunnels_through_proxy(monkeypatch):
     """_http_get_json honours the egress proxy: the connection is
     opened TO the proxy and set_tunnel names the registry host.
@@ -477,25 +508,34 @@ def test_http_get_json_tunnels_through_proxy(monkeypatch):
     created: list = []
     tunneled: list = []
 
+    # Used by getresponse.
     class _FakeResp:
         status = 200
 
+        # Called by local test harness. Returns b'{"latest": "9.9"}'.
         def read(self):
             return b'{"latest": "9.9"}'
 
+    # Used by local test harness.
     class _FakeConn:
+        # Inputs: host, port, timeout. Returns None.
         def __init__(self, host, port=None, timeout=None):
             created.append((host, port))
 
+        # Called by local test harness. Inputs: host, port, headers. Returns None.
         def set_tunnel(self, host, port=None, headers=None):
             tunneled.append((host, port, headers))
 
+        # Called by local test harness. Inputs: args, kwargs. Returns None.
         def request(self, *args, **kwargs):
             pass
 
+        # Called by local test harness. Returns _FakeResp result.
         def getresponse(self):
             return _FakeResp()
 
+        # Called by test_cache_never_stores_r3_messages, test_cache_stats_and_schema_migration.
+        # Returns None.
         def close(self):
             pass
 
@@ -513,6 +553,7 @@ def test_http_get_json_tunnels_through_proxy(monkeypatch):
         "proxy credentials must be sent on the CONNECT")
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_registry_ttl_cache_avoids_repeat_lookups(tmp_path, monkeypatch):
     """The second dependency check reuses the persistent registry
     cache: no second network call for the same package."""
@@ -521,6 +562,7 @@ def test_registry_ttl_cache_avoids_repeat_lookups(tmp_path, monkeypatch):
     files = [Path(f) for f in input_mod.discover_files(tmp_path)]
     calls: list[str] = []
 
+    # Called by local test harness. Inputs: name. Returns mapping.
     def _lookup(name):
         calls.append(name)
         return {"latest": "2.0", "yanked": False, "last_release": None}
@@ -541,6 +583,7 @@ def test_registry_ttl_cache_avoids_repeat_lookups(tmp_path, monkeypatch):
     assert stats["registry_hit_rate"] == 0.5
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_registry_dedup_across_manifests(tmp_path, monkeypatch):
     """The same package in two manifests is looked up once per stage."""
     _write(tmp_path, "requirements.txt", "moment==2.0\n")
@@ -550,6 +593,7 @@ def test_registry_dedup_across_manifests(tmp_path, monkeypatch):
     files = [Path(f) for f in input_mod.discover_files(tmp_path)]
     calls: list[str] = []
 
+    # Called by local test harness. Inputs: name. Returns mapping.
     def _lookup(name):
         calls.append(name)
         return {"latest": "2.0", "yanked": False, "last_release": None}
@@ -561,6 +605,7 @@ def test_registry_dedup_across_manifests(tmp_path, monkeypatch):
     assert calls == ["moment"], f"duplicate lookup not deduped: {calls}"
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_manifest_change_purges_removed_dep_registry(tmp_path, monkeypatch):
     """Editing a manifest to drop a dependency purges its cached
     registry answer; the kept dependency's entry survives."""
@@ -585,6 +630,7 @@ def test_manifest_change_purges_removed_dep_registry(tmp_path, monkeypatch):
     assert cache.registry_lookup("pypi", "nose", "1.0") is not None
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_offline_registry_still_degrades_with_cache(tmp_path, monkeypatch):
     """An offline registry with a cache present: no crash, findings
     still returned, incomplete checks reported (never blocking)."""
@@ -605,6 +651,7 @@ def test_offline_registry_still_degrades_with_cache(tmp_path, monkeypatch):
     assert cache.registry_lookup("pypi", "moment", "2.0") is None
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_cache_stats_and_schema_migration(tmp_path):
     """Old databases gain the cache tables without losing scans;
     stats report real counts."""

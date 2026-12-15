@@ -1,3 +1,5 @@
+# Coordinates project input, cache hits, parsing, symbols, rules, dependencies and tool workers.
+# Persists results in store for CLI and API callers.
 """CodeScope — scan orchestrator.
 
 scan(source, db_path, work_root=None) runs the whole pipeline:
@@ -52,6 +54,7 @@ STAGES = (
 )
 
 
+# Used by scan, _report.
 class ScanCancelled(Exception):
     """Raised when a scan is cancelled via ``should_cancel``.
 
@@ -61,6 +64,8 @@ class ScanCancelled(Exception):
     """
 
 
+# Called by scan. Inputs: progress_callback, should_cancel, stage, index, files_scanned,
+# findings_so_far. Returns None. Raises ScanCancelled.
 def _report(progress_callback, should_cancel, stage, index,
             files_scanned, findings_so_far):
     """Report one pipeline stage, then check for cancellation.
@@ -101,10 +106,12 @@ except Exception as exc:  # pragma: no cover - other wave not finished yet
     symbol_table_mod = None
 
 
+# Called by scan, _prepare_source. Inputs: source. Returns bool.
 def _is_url(source: str) -> bool:
     return source.startswith(("http://", "https://", "git@"))
 
 
+# Called by _prepare_source. Inputs: zip_path, dest. Returns Path. Raises ValueError.
 def _safe_extract_zip(zip_path: Path, dest: Path) -> Path:
     """Extract a ZIP with zip-slip guard, size/file caps (DESIGN.md)."""
     from .config import MAX_FILES, MAX_ZIP_MB
@@ -130,6 +137,8 @@ def _safe_extract_zip(zip_path: Path, dest: Path) -> Path:
     return work
 
 
+# Called by scan. Inputs: source, work_root. Returns tuple[Path, str, list[str]]. Raises
+# ValueError.
 def _prepare_source(source: str, work_root: Path | None) -> tuple[Path, str, list[str]]:
     """Return (working-copy root, source_type, warnings).
 
@@ -161,6 +170,7 @@ def _prepare_source(source: str, work_root: Path | None) -> tuple[Path, str, lis
     raise ValueError(f"source not found: {source}")
 
 
+# Called by _discover_project. Inputs: root, include_vendored, profiler. Returns list[Path].
 def _discover_files(root: Path, include_vendored: bool = False,
                     profiler=None) -> list[Path]:
     """Relative source + manifest files under root, skipping EXCLUDE_DIRS.
@@ -188,6 +198,7 @@ def _discover_files(root: Path, include_vendored: bool = False,
     return found
 
 
+# Called by scan. Inputs: root, profiler.
 def _discover_project(root: Path, profiler=None):
     """One single-pass traversal: rule files, all files, total count,
     manifests and skipped-file reasons (see input.discover_project).
@@ -209,6 +220,7 @@ def _discover_project(root: Path, profiler=None):
     )
 
 
+# Called by _discover_project. Inputs: root. Returns int.
 def _count_all_files(root: Path) -> int:
     """Every file in the working copy except EXCLUDE_DIRS.
 
@@ -229,11 +241,13 @@ def _count_all_files(root: Path) -> int:
     return count
 
 
+# Called by scan, _on_finding. Inputs: rel. Returns str | None.
 def _language_for_cache(rel: str) -> str | None:
     """Language label for a cached file (from its suffix)."""
     return SOURCE_EXTENSIONS.get(Path(rel).suffix.lower())
 
 
+# Called by scan, _on_finding. Inputs: on_event, event_type, payload, auto_flush. Returns None.
 def _emit_event(on_event, event_type: str, payload: dict,
                 auto_flush: bool = True) -> None:
     """Call the scan's event hook (3D backend), never fatally.
@@ -258,6 +272,7 @@ def _emit_event(on_event, event_type: str, payload: dict,
         logger.warning("on_event %s failed: %s", event_type, exc)
 
 
+# Called by scan. Inputs: root, files, profiler. Returns dict[str, tuple[str, int] | None].
 def _fingerprint_files(root: Path, files, profiler=None) -> dict[str, tuple[str, int] | None]:
     """SHA-256 + size for each file (one read each, 1 MiB chunks).
 
@@ -299,6 +314,7 @@ def _fingerprint_files(root: Path, files, profiler=None) -> dict[str, tuple[str,
     return result
 
 
+# Called by scan. Inputs: project_fingerprints, manifests. Returns str | None.
 def _manifest_hash(project_fingerprints: dict[str, str],
                    manifests) -> str | None:
     """One hash for the project's manifest contents (or None)."""
@@ -314,6 +330,7 @@ def _manifest_hash(project_fingerprints: dict[str, str],
     return digest.hexdigest()
 
 
+# Called by scan. Inputs: root, rel, db_path. Returns bool.
 def _is_scan_artifact(root, rel, db_path) -> bool:
     """True when *rel* (relative to the project root) is the scanner's
     own output, not project content: the scan database itself, or a
@@ -338,6 +355,7 @@ _TOOL_DISPLAY_NAMES = {
 }
 
 
+# Called by _tool_failure. Inputs: seconds. Returns str.
 def _timeout_text(seconds: int) -> str:
     """Plain-words duration for a timeout warning ("5 minutes" / "45s")."""
     if seconds >= 60 and seconds % 60 == 0:
@@ -346,6 +364,7 @@ def _timeout_text(seconds: int) -> str:
     return f"{seconds}s"
 
 
+# Called by _on_tool_done. Inputs: tool, result. Returns tuple[str, dict] | None.
 def _tool_failure(tool: str, result: dict) -> tuple[str, dict] | None:
     """(warning, skipped_checks entry) for a failed tool, or None.
 
@@ -383,6 +402,7 @@ def _tool_failure(tool: str, result: dict) -> tuple[str, dict] | None:
     return reason, entry
 
 
+# Called by scan. Inputs: conn, scan_id, warnings. Returns None.
 def _warn_trivy_uv_lock(conn, scan_id: int, warnings: list[str]) -> None:
     """Warn when Trivy reports nothing on a uv.lock that OSV flags.
 
@@ -419,6 +439,10 @@ def _warn_trivy_uv_lock(conn, scan_id: int, warnings: list[str]) -> None:
         )
 
 
+# Called by CLI and API scan workers. Inputs: source, db_path, work_root, progress_callback,
+# should_cancel, profiler, use_cache, project_id, previous_scan_id, on_tool_event, tool_handle,
+# mode, on_scan_id, on_event. Returns dict. Writes sqlite state. Raises ScanCancelled,
+# TimeoutError.
 def scan(source: str, db_path, work_root=None, progress_callback=None,
          should_cancel=None, profiler=None, use_cache=True,
          project_id=None, previous_scan_id=None,
@@ -591,6 +615,7 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
     _handle = tool_handle if tool_handle is not None \
         else tools.ToolRunHandle()
 
+    # Called by scan. Inputs: total_findings. Returns Path | None. Writes files.
     def _finish_report(total_findings: int | None = None) -> Path | None:
         """Write the profiler report next to the DB; return its path."""
         profiler.set_totals(
@@ -605,6 +630,7 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
             logger.warning("could not write performance report: %s", exc)
             return None
 
+    # Called by scan. Inputs: reason. Returns None.
     def _cancel_track_b(reason: str) -> None:
         """Kill the tools track (if running) and wait for it to stop."""
         if track_b_thread is not None and track_b_thread.is_alive():
@@ -705,6 +731,7 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
             track_b_error["exc"] = exc
             logger.warning("tools track failed: %s", exc)
 
+    # Called by scan. Returns dict. Writes sqlite state. Raises exc.
     def _join_track_b() -> dict:
         """Wait for Track B; re-raise a cancellation, else merge warnings."""
         if track_b_thread is None:
@@ -736,9 +763,11 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
             logger.warning("could not persist skipped_checks: %s", exc)
         return tool_results
 
+    # Called by scan. Returns int.
     def _live_findings() -> int:
         return writer.stored if writer is not None else 0
 
+    # Called by scan. Inputs: rel, findings. Returns str | None.
     def _syntax_error_for(rel: str, findings: list) -> str | None:
         """The raw parse error for *rel* when it has a SYNTAX finding.
 
@@ -758,6 +787,7 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
                 return tail
         return None
 
+    # Called by scan. Inputs: rel_list, cache_state_for, failed_rels, syntax_failed. Returns None.
     def _publish_file_stages(rel_list, cache_state_for,
                              failed_rels=frozenset(),
                              syntax_failed=None):
@@ -1497,6 +1527,8 @@ def scan(source: str, db_path, work_root=None, progress_callback=None,
 
 
 
+# Inputs: db_path, previous_scan_id, work_dir, use_cache, progress_callback, should_cancel,
+# profiler, mode, on_event, on_scan_id. Returns dict. Raises ValueError.
 def rescan(db_path, previous_scan_id: int, work_dir,
            use_cache: bool = True, progress_callback=None,
            should_cancel=None, profiler=None,

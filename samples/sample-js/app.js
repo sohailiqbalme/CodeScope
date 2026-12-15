@@ -1,14 +1,14 @@
-import path from "path"; // planted: unused import (Biome-fixable)
+import path from "path"; /* Calls helpers from the JS fixture and includes deliberate R1 and R10 cases. Its totalA block mirrors utils.js for jscpd. */ // planted: unused import (Biome-fixable)
 import { double } from "./utils.js";
 import { todayString } from "./dates.js";
 import { add, greet } from "./clean.js";
 
 const unusedVar = 123; // planted: unused variable (Biome-fixable)
-
+/** Return the ISO date prefix. dates.js imports both definitions to expose the R3 collision. */
 export function formatDate(date) {
   return date.toISOString().slice(0, 10);
 }
-
+/** Return the discounted sum for the sample cart. Keep the body aligned with totalB for duplication analysis. */
 function totalA(items) {
   let total = 0;
   for (const item of items) {

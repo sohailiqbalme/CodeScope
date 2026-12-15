@@ -1,3 +1,4 @@
+/** Queries filtered rows through api.ts and turns explicit review actions into proposal, approval, apply and verification requests. */
 import { useEffect, useMemo, useState } from 'react';
 import { api, ApiError } from '../api';
 import type { Finding, FixRecord, RescanResponse, Severity } from '../api';
@@ -18,6 +19,9 @@ const SEVERITY_LABEL: Record<Severity, string> = {
 };
 
 /** Plain-words label for a fix record status. */
+/**
+ * Translate the persisted review state into the label shown beside the selected finding.
+ */
 function fixStatusLabel(status: string): string {
   switch (status) {
     case 'pending_approval':
@@ -34,6 +38,9 @@ function fixStatusLabel(status: string): string {
 }
 
 /** Verification outcome label from the fix record's verification_status. */
+/**
+ * Distinguish a verified resolution from a pending, failed or unresolved check.
+ */
 function verificationLabel(fix: FixRecord | null): string | null {
   if (!fix || !fix.verification_status) return null;
   switch (fix.verification_status) {
@@ -50,6 +57,10 @@ function verificationLabel(fix: FixRecord | null): string | null {
   }
 }
 
+/**
+ * Queries filtered rows through api.ts and turns explicit review actions into proposal,
+ * approval, apply and verification requests.
+ */
 export default function FindingsView({ jobId, initialFile }: FindingsViewProps) {
   const [severity, setSeverity] = useState('');
   const [category, setCategory] = useState('');
@@ -106,10 +117,16 @@ export default function FindingsView({ jobId, initialFile }: FindingsViewProps) 
   );
   const tools = useMemo(() => [...new Set(findings.map((f) => f.tool))].sort(), [findings]);
 
+  /**
+   * Return to the first page whenever the filter changes the result set.
+   */
   function resetPage() {
     setOffset(0);
   }
 
+  /**
+   * Read the stored decision for the selected row. A new finding can have no proposal yet.
+   */
   async function loadFix(finding: Finding) {
     setFix(null);
     setFixError(null);
@@ -126,11 +143,18 @@ export default function FindingsView({ jobId, initialFile }: FindingsViewProps) 
     }
   }
 
+  /**
+   * Update the detail pane for the chosen record without re-running the scan.
+   */
   function handleSelect(f: Finding) {
     setSelected(f);
     void loadFix(f);
   }
 
+  /**
+   * Run only the requested review transition and surface a refusal without silently
+   * advancing.
+   */
   async function runFixStep(
     step: 'propose' | 'approve' | 'apply' | 'verify',
     label: string,
@@ -164,6 +188,9 @@ export default function FindingsView({ jobId, initialFile }: FindingsViewProps) 
     }
   }
 
+  /**
+   * Refresh evidence for the applied change without losing the current review context.
+   */
   async function runVerificationRescan() {
     setRescanBusy(true);
     setRescanError(null);

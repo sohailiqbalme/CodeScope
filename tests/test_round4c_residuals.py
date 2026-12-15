@@ -1,3 +1,5 @@
+# Pytest regression coverage for normalizer. Fixtures supply the inputs. Tests return no value and
+# report mismatches through assertions.
 """Regression tests for audit round 4c final residuals.
 
 Both directions for every fix: the false/inflated shape must
@@ -9,6 +11,9 @@ import json
 from codescope import normalizer
 
 
+# Stage isolated input for this regression case so the bundled project stays unchanged.
+# Called by test_jscpd_api_wrappers_low, test_biome_missing_dep_prop_still_fires. Inputs: root,
+# rel, text. Returns path. Writes files.
 def _write(root, rel, text):
     path = root / rel
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -16,6 +21,9 @@ def _write(root, rel, text):
     return path
 
 
+# Called by test_biome_missing_dep_prop_still_fires,
+# test_biome_missing_dep_multiline_import_stable_dropped. Inputs: root, diags. Returns normalize
+# result.
 def _biome(root, diags):
     raw = json.dumps({"diagnostics": [{
         "severity": severity,
@@ -28,6 +36,9 @@ def _biome(root, diags):
     return normalizer.normalize("biome", raw, root)
 
 
+# Convert the synthetic clone pairs to findings using the production normalizer.
+# Called by test_jscpd_api_wrappers_low, test_jscpd_small_logic_clone_still_kept. Inputs: root,
+# clones. Returns normalize result.
 def _jscpd(root, clones):
     """clones: [(first, first_start, second, second_start, lines)]"""
     raw = json.dumps({"duplicates": [{
@@ -47,6 +58,7 @@ _MSG = "This hook does not specify its dependency on loadHistory."
 
 # ---------------- residual 1: exhaustive deps, multi-line import
 
+# Expected classification for biome missing dep multiline import stable: excluded.
 def test_biome_missing_dep_multiline_import_stable_dropped(tmp_path):
     # The captured names arrive via a multi-line named import
     # (plus useState setters); the single-line import pattern
@@ -87,6 +99,7 @@ def test_biome_missing_dep_multiline_import_stable_dropped(tmp_path):
         "src/screen.tsx", _HOOK, "warning", 25, _MSG)]) == []
 
 
+# Check that biome missing dep multiline import state still fires.
 def test_biome_missing_dep_multiline_import_state_still_fires(tmp_path):
     # Same multi-line import, but the function also captures a
     # state value: it can go stale and must still fire.
@@ -107,6 +120,7 @@ def test_biome_missing_dep_multiline_import_state_still_fires(tmp_path):
     assert len(findings) == 1
 
 
+# Check that biome missing dep prop still fires.
 def test_biome_missing_dep_prop_still_fires(tmp_path):
     # A genuine missing prop dependency is not a local
     # function at all and keeps firing.
@@ -123,10 +137,13 @@ def test_biome_missing_dep_prop_still_fires(tmp_path):
 
 # ---------------- residual 2: scaffold fragments
 
+# Expected classification for jscpd kwargs tail plus join fragment: excluded.
 def test_jscpd_kwargs_tail_plus_join_fragment_dropped(tmp_path):
     # Call tail (kwargs + close) plus one shared join line,
     # then the sides diverge: scaffold fragment, not a
     # mirrored API (kwargs are not signature lines).
+    # Called by test_jscpd_kwargs_tail_plus_join_fragment_dropped. Inputs: name, rule_id,
+    # missing_name.
     def rule(name, rule_id, missing_name):
         return (
             f"def {name}(inputs, passed, {missing_name}, source,"
@@ -151,6 +168,7 @@ def test_jscpd_kwargs_tail_plus_join_fragment_dropped(tmp_path):
     assert _jscpd(tmp_path, [("src/a.py", 8, "src/b.py", 8, 6)]) == []
 
 
+# Expected classification for jscpd import utc now many regions: excluded.
 def test_jscpd_import_utc_now_many_regions_dropped(tmp_path):
     # Import + signature + one trivial return repeated in
     # many model files is scaffold however often it repeats.
@@ -170,9 +188,11 @@ def test_jscpd_import_utc_now_many_regions_dropped(tmp_path):
     assert _jscpd(tmp_path, clones) == []
 
 
+# Expected classification for jscpd error class many regions: Low.
 def test_jscpd_error_class_many_regions_kept_low(tmp_path):
     # The boilerplate unit with >=2 identical executable
     # lines still reports once at Low (boundary vs above).
+    # Called by test_jscpd_error_class_many_regions_kept_low. Inputs: name, label.
     def error_file(name, label):
         return (
             f"class {name}(Exception):\n"
@@ -196,6 +216,7 @@ def test_jscpd_error_class_many_regions_kept_low(tmp_path):
     assert findings[0].severity == "Low"
 
 
+# Check that jscpd small logic clone still kept.
 def test_jscpd_small_logic_clone_still_kept(tmp_path):
     body = "    total = compute(value)\n    return total + 1\n"
     _write(tmp_path, "src/a.py", "def a(value):\n" + body)
@@ -207,6 +228,7 @@ def test_jscpd_small_logic_clone_still_kept(tmp_path):
 
 # ---------------- residual 4: true JSX / config units kept
 
+# Expected classification for jscpd pure jsx token field: Low.
 def test_jscpd_pure_jsx_token_field_kept_low(tmp_path):
     # Pure-JSX form field: no code line present at all, but a
     # real duplicated UI unit.
@@ -232,6 +254,7 @@ def test_jscpd_pure_jsx_token_field_kept_low(tmp_path):
     assert findings[0].severity == "Low"
 
 
+# Expected classification for jscpd jsx button closing heavy: Low.
 def test_jscpd_jsx_button_closing_heavy_kept_low(tmp_path):
     # Button unit whose clone span is mostly closing frame
     # after the shared opening/content lines.
@@ -260,6 +283,7 @@ def test_jscpd_jsx_button_closing_heavy_kept_low(tmp_path):
     assert findings[0].severity == "Low"
 
 
+# Expected classification for jscpd jsx closing tags only fragment: excluded.
 def test_jscpd_jsx_closing_tags_only_fragment_dropped(tmp_path):
     # Scaffold JSX fragment: closing tags and braces only.
     tail = ("          </Text>\n"
@@ -277,10 +301,12 @@ def test_jscpd_jsx_closing_tags_only_fragment_dropped(tmp_path):
     assert _jscpd(tmp_path, [("src/A.tsx", 5, "src/B.tsx", 5, 6)]) == []
 
 
+# Expected classification for jscpd retry button after props comment: Low.
 def test_jscpd_retry_button_after_props_comment_kept_low(tmp_path):
     # A /** ... */ comment inside the props type must not
     # desync the classifier into reading the rest of the
     # file as comment (the retry-button clone vanished).
+    # Called by test_jscpd_retry_button_after_props_comment_kept_low. Inputs: name, extra.
     def card(name, extra):
         return (
             f"export function {name}({{\n"
@@ -319,6 +345,7 @@ def test_jscpd_retry_button_after_props_comment_kept_low(tmp_path):
     assert findings[0].severity == "Low"
 
 
+# Expected classification for jscpd stylesheet button config: Low.
 def test_jscpd_stylesheet_button_config_kept_low(tmp_path):
     # Duplicated StyleSheet button style across screens: a
     # config/data surface unit, Low at this size.
@@ -355,6 +382,8 @@ def test_jscpd_stylesheet_button_config_kept_low(tmp_path):
 
 # ---------------- residual 5: large declaration surface
 
+# Called by test_jscpd_large_token_surface_medium_with_few_code,
+# test_jscpd_large_surface_many_code_lines_not_declaration_medium. Inputs: code_lines.
 def _token_surface(code_lines):
     fields = "".join(f"  token_{i}: string;\n" for i in range(14))
     entries = "".join(
@@ -364,6 +393,7 @@ def _token_surface(code_lines):
             + code_lines)
 
 
+# Check that jscpd large token surface medium with few code.
 def test_jscpd_large_token_surface_medium_with_few_code(tmp_path):
     # ~30 identical declaration/config lines with two
     # code-shaped lines: honest Medium duplication surface.
@@ -377,6 +407,7 @@ def test_jscpd_large_token_surface_medium_with_few_code(tmp_path):
     assert findings[0].severity == "Medium"
 
 
+# Expected classification for jscpd large surface many code lines not declaration: Medium.
 def test_jscpd_large_surface_many_code_lines_not_declaration_medium(
         tmp_path):
     # Boundary: code beyond a small fraction of the surface
@@ -395,6 +426,7 @@ def test_jscpd_large_surface_many_code_lines_not_declaration_medium(
     assert findings[0].severity == "Low"
 
 
+# Expected classification for jscpd small type surface: excluded.
 def test_jscpd_small_type_surface_still_dropped(tmp_path):
     fields = "".join(f"  field_{i}: string;\n" for i in range(12))
     _write(tmp_path, "src/a.ts",
@@ -404,6 +436,7 @@ def test_jscpd_small_type_surface_still_dropped(tmp_path):
     assert _jscpd(tmp_path, [("src/a.ts", 1, "src/b.ts", 1, 14)]) == []
 
 
+# Expected classification for jscpd large stylesheet surface: Medium.
 def test_jscpd_large_stylesheet_surface_medium(tmp_path):
     # A verbatim makeStyles StyleSheet block (~40 identical
     # config lines) is a large declaration surface: Medium,
@@ -427,10 +460,12 @@ def test_jscpd_large_stylesheet_surface_medium(tmp_path):
 
 # ---------------- residuals 3/6: severity calibration
 
+# Expected classification for jscpd fetch effect frame cluster: Low.
 def test_jscpd_fetch_effect_frame_cluster_low(tmp_path):
     # The fetch-effect frame (retry handler + active-flag
     # effect) shared across screens with different fetches
     # is Low, not Medium on frame lines.
+    # Called by test_jscpd_fetch_effect_frame_cluster_low. Inputs: name, fetch, setter.
     def screen(name, fetch, setter):
         return (
             f"export function {name}Screen() {{\n"
@@ -480,6 +515,7 @@ def test_jscpd_fetch_effect_frame_cluster_low(tmp_path):
     assert all(f.severity == "Low" for f in findings), findings
 
 
+# Expected classification for jscpd API wrappers: Low.
 def test_jscpd_api_wrappers_low(tmp_path):
     # Mirrored simple API wrappers (signature + request +
     # bare member return) are Low, not a dense Medium unit.
@@ -508,6 +544,7 @@ def test_jscpd_api_wrappers_low(tmp_path):
     assert findings[0].severity == "Low"
 
 
+# Expected classification for jscpd mirrored constants and effect: Medium.
 def test_jscpd_mirrored_constants_and_effect_medium(tmp_path):
     # Identical known-id data plus state/effect/retry logic
     # mirrored across apps is honest Medium duplication.

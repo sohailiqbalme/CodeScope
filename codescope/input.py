@@ -1,3 +1,5 @@
+# Prepares Git or ZIP input and classifies project paths. Scanner consumes the inventory after
+# exclusions and vendored-file checks.
 """CodeScope input stage — prepare a project working copy and discover files.
 
 The user supplies a project as a GitHub repository URL or as a ZIP file.
@@ -38,6 +40,7 @@ _HEAD_BYTES = 8192
 _MAX_SKIPPED_RECORDS = 10_000
 
 
+# Called by prepare_source. Inputs: source. Returns bool.
 def _is_github_url(source: str) -> bool:
     """True if *source* looks like a GitHub URL (or any git URL)."""
     lowered = source.lower()
@@ -49,6 +52,8 @@ def _is_github_url(source: str) -> bool:
     )
 
 
+# Called by prepare_source. Inputs: url, work. Returns Path. Removes staged data and starts a
+# process. Raises RuntimeError.
 def _clone_github(url: str, work: Path) -> Path:
     """Clone *url* shallowly into *work* and return *work*.
 
@@ -76,6 +81,8 @@ def _clone_github(url: str, work: Path) -> Path:
     return work
 
 
+# Called by prepare_source. Inputs: zip_path, work. Returns Path. Removes staged data. Raises
+# ValueError.
 def _extract_zip(zip_path: Path, work: Path) -> Path:
     """Safely extract *zip_path* into *work* and return *work*.
 
@@ -114,6 +121,8 @@ def _extract_zip(zip_path: Path, work: Path) -> Path:
                 if (info.external_attr >> 16) & 0o170000 == 0o120000:
                     raise ValueError(f"ZIP entry is a symlink, not extracted: {name!r}")
                 target = (work / Path(*posix.parts)).resolve()
+                # Compare resolved path components across Windows and POSIX separators before
+                # creating anything outside the staging root.
                 if not target.is_relative_to(work.resolve()):
                     raise ValueError(f"ZIP entry escapes the folder: {name!r}")
                 if info.is_dir():
@@ -127,6 +136,7 @@ def _extract_zip(zip_path: Path, work: Path) -> Path:
     return _strip_single_top_level_dir(work)
 
 
+# Called by _extract_zip. Inputs: work. Returns Path.
 def _strip_single_top_level_dir(work: Path) -> Path:
     """If *work* holds exactly one directory and nothing else, move
     that directory's contents up into *work* and return *work*.
@@ -159,6 +169,7 @@ def _strip_single_top_level_dir(work: Path) -> Path:
     return work
 
 
+# Inputs: source, dest_dir. Returns Path. Raises ValueError.
 def prepare_source(source: str | Path, dest_dir: str | Path) -> Path:
     """Prepare a working copy of a project and return its path.
 
@@ -183,6 +194,7 @@ def prepare_source(source: str | Path, dest_dir: str | Path) -> Path:
     )
 
 
+# Called by discover_project. Inputs: path. Returns bool.
 def _is_source_file(path: Path) -> bool:
     """True if *path* is a file the analyzer should look at."""
     if path.name in MANIFEST_FILES:
@@ -191,12 +203,16 @@ def _is_source_file(path: Path) -> bool:
     return suffix in SOURCE_EXTENSIONS or suffix in _EXTRA_EXTENSIONS
 
 
+# Classify a relative path for parser dispatch or leave non-source inputs unclassified.
+# Called by discover_project. Inputs: rel. Returns str | None.
 def _language_for(rel: str) -> str | None:
     """Language name for a relative path, or None when unknown."""
     suffix = Path(rel).suffix.lower()
     return SOURCE_EXTENSIONS.get(suffix)
 
 
+# Fields: rel, reason, detail.
+# Used by _skip.
 @dataclass
 class SkippedFile:
     """One file or directory discovery skipped, and the exact reason.
@@ -213,6 +229,8 @@ class SkippedFile:
     detail: str = ""
 
 
+# Fields: files, all_files, total_files, manifests, skipped, skipped_counts, classifications.
+# Used by discover_project.
 @dataclass
 class DiscoveryResult:
     """Everything one single-pass traversal of the working copy finds.
@@ -245,6 +263,7 @@ class DiscoveryResult:
     classifications: dict[str, dict] = field(default_factory=dict)
 
 
+# Called by discover_project. Inputs: head. Returns dict.
 def _classify_head(head: bytes) -> dict:
     """File-guard verdicts from a file's first bytes (no exclusion).
 
@@ -280,6 +299,7 @@ def _classify_head(head: bytes) -> dict:
     }
 
 
+# Called by discover_files. Inputs: root, profiler. Returns DiscoveryResult.
 def discover_project(root: str | Path, profiler=None) -> DiscoveryResult:
     """One single-pass traversal of the working copy.
 
@@ -311,6 +331,8 @@ def discover_project(root: str | Path, profiler=None) -> DiscoveryResult:
     except OSError:
         root_resolved = root_str
 
+    # Record why discovery omitted this path even when the detailed skip list reaches its cap.
+    # Called by discover_project. Inputs: rel, reason, detail. Returns None.
     def _skip(rel: str, reason: str, detail: str = "") -> None:
         skipped_counts[reason] += 1
         if len(result.skipped) < _MAX_SKIPPED_RECORDS:

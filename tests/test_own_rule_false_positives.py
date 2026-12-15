@@ -1,3 +1,5 @@
+# Pytest regression coverage for input, rules, symbol_table. Fixtures supply the inputs. Tests
+# return no value and report mismatches through assertions.
 """Regression tests for the 2026-12-12 false-positive audit (own rules).
 
 694 Critical/High findings across 6 fresh repos were verified
@@ -20,18 +22,26 @@ from codescope import input as input_mod
 from codescope import rules, symbol_table
 
 
+# Stage isolated input for this regression case so the bundled project stays unchanged.
+# Called by test_r1_await_keyword_is_not_a_callee, test_b4_lockfile_resolved_set_declares. Inputs:
+# root, name, text. Returns None. Writes files.
 def _write(root: Path, name: str, text: str) -> None:
     path = root / name
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
 
 
+# Collect analysis results for the fixture so assertions can compare locations and rule decisions.
+# Called by test_r1_await_keyword_is_not_a_callee, test_b4_lockfile_resolved_set_declares. Inputs:
+# root. Returns run_all result.
 def _run(root: Path):
     files = input_mod.discover_files(root)
     table = symbol_table.build(root, files)
     return rules.run_all(root, files, table)
 
 
+# Called by test_r1_await_keyword_is_not_a_callee, test_b4_lockfile_resolved_set_declares. Inputs:
+# findings, rule_id. Returns list.
 def _ids(findings, rule_id):
     return [f for f in findings if f.rule_id == rule_id]
 
@@ -41,6 +51,7 @@ def _ids(findings, rule_id):
 # ---------------------------------------------------------------------------
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_b4_pyproject_declared_imports_do_not_fire(tmp_path):
     """Direct, optional-dependency and dependency-group declarations
     in pyproject.toml all satisfy an import; an undeclared import
@@ -62,6 +73,7 @@ def test_b4_pyproject_declared_imports_do_not_fire(tmp_path):
     assert "totally_missing_pkg_xyz" in b4[0].message
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_b4_nested_example_manifest_declares(tmp_path):
     """A nested manifest (examples/*/pyproject.toml) declares for
     the code beside it."""
@@ -74,6 +86,7 @@ def test_b4_nested_example_manifest_declares(tmp_path):
     assert len(b4) == 1 and "missing_pkg_xyz" in b4[0].message, b4
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_b4_requirements_variants_and_includes(tmp_path):
     """requirements-dev.txt (not just requirements.txt) counts, and
     its -r include is followed."""
@@ -88,6 +101,7 @@ def test_b4_requirements_variants_and_includes(tmp_path):
     assert len(b4) == 1 and "missing_pkg_xyz" in b4[0].message, b4
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_b4_import_name_alias_and_transitive(tmp_path):
     """Import name != package name (sklearn <- scikit-learn) and a
     known transitive dep (sniffio via anyio) are satisfied."""
@@ -101,6 +115,7 @@ def test_b4_import_name_alias_and_transitive(tmp_path):
     assert len(b4) == 1 and "missing_pkg_xyz" in b4[0].message, b4
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_b4_lockfile_resolved_set_declares(tmp_path):
     """A lockfile's resolved package list (transitive deps
     included) satisfies imports."""
@@ -112,12 +127,14 @@ def test_b4_lockfile_resolved_set_declares(tmp_path):
     assert len(b4) == 1 and "missing_pkg_xyz" in b4[0].message, b4
 
 
+# Check that B4 undeclared import still fires without manifest.
 def test_b4_undeclared_import_still_fires_without_manifest(tmp_path):
     _write(tmp_path, "a.py", "import missing_pkg_xyz\n")
     b4 = _ids(_run(tmp_path), "B4")
     assert len(b4) == 1 and "missing_pkg_xyz" in b4[0].message, b4
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_b4_vendored_manifest_does_not_declare(tmp_path):
     """A vendored package's manifest does not declare anything for
     this project."""
@@ -129,6 +146,7 @@ def test_b4_vendored_manifest_does_not_declare(tmp_path):
     assert len(b4) == 1, b4
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_declared_dependencies_survive_record_roundtrip(tmp_path):
     """The per-file record of a manifest carries its declarations,
     so a table rebuilt from cache records keeps them."""
@@ -149,6 +167,7 @@ def test_declared_dependencies_survive_record_roundtrip(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+# Check that R8 docstring english does not fire.
 def test_r8_docstring_english_does_not_fire(tmp_path):
     _write(tmp_path, "schema.sql",
            "CREATE TABLE users (id INTEGER);\n"
@@ -166,6 +185,7 @@ def test_r8_docstring_english_does_not_fire(tmp_path):
     assert not _ids(_run(tmp_path), "R8")
 
 
+# Check that R8 real queries against missing tables still fire.
 def test_r8_real_queries_against_missing_tables_still_fire(tmp_path):
     _write(tmp_path, "schema.sql", "CREATE TABLE users (id INTEGER);\n")
     _write(tmp_path, "a.py",
@@ -187,6 +207,7 @@ def test_r8_real_queries_against_missing_tables_still_fire(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+# Check that R1 mocha and platform globals do not fire.
 def test_r1_mocha_and_platform_globals_do_not_fire(tmp_path):
     _write(tmp_path, "test.js",
            "describe('suite', () => {\n"
@@ -210,6 +231,7 @@ def test_r1_mocha_and_platform_globals_do_not_fire(tmp_path):
     assert not _ids(_run(tmp_path), "R1")
 
 
+# Check that R1 await keyword is not a callee.
 def test_r1_await_keyword_is_not_a_callee(tmp_path):
     _write(tmp_path, "a.js",
            "async function load(url) {\n"
@@ -219,6 +241,7 @@ def test_r1_await_keyword_is_not_a_callee(tmp_path):
     assert not _ids(_run(tmp_path), "R1")
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r1_declare_function_and_generator_resolve(tmp_path):
     """TS ambient declarations and (async) generator declarations
     define their name, including for calls before the definition
@@ -234,6 +257,7 @@ def test_r1_declare_function_and_generator_resolve(tmp_path):
     assert not _ids(_run(tmp_path), "R1")
 
 
+# Check that R1 truly undefined JS name still fires.
 def test_r1_truly_undefined_js_name_still_fires(tmp_path):
     _write(tmp_path, "a.js",
            "describe('s', () => { it('t', () => { missingFn(); }); });\n")
@@ -241,6 +265,7 @@ def test_r1_truly_undefined_js_name_still_fires(tmp_path):
     assert len(r1) == 1 and "missingFn" in r1[0].message, r1
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r1_regex_fallback_globals_and_generator(tmp_path, monkeypatch):
     """The regex fallback (no Tree-sitter) resolves the same names."""
     monkeypatch.setattr(
@@ -260,6 +285,7 @@ def test_r1_regex_fallback_globals_and_generator(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r2_local_nested_definition_shadows_other_file(tmp_path):
     """A call resolves to the same-file (nested) definition, not to
     a same-named function in another file."""
@@ -275,6 +301,7 @@ def test_r2_local_nested_definition_shadows_other_file(tmp_path):
     assert not _ids(_run(tmp_path), "R2")
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r2_imported_definition_is_the_one_checked(tmp_path):
     """With same-named definitions in two files, the imported one
     decides: a call correct for it does not fire, a call wrong for
@@ -296,6 +323,7 @@ def test_r2_imported_definition_is_the_one_checked(tmp_path):
     assert len(r2) == 1 and "one.js" in r2[0].message, r2
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r2_jsdoc_optional_param_is_not_required(tmp_path):
     """@param {string} [fieldName] makes the parameter optional:
     omitting it is correct, omitting a required one or passing too
@@ -320,6 +348,7 @@ def test_r2_jsdoc_optional_param_is_not_required(tmp_path):
     assert len(r2) == 2, r2
 
 
+# Check that R2 genuinely wrong cross file count still fires.
 def test_r2_genuinely_wrong_cross_file_count_still_fires(tmp_path):
     _write(tmp_path, "lib.js",
            "export function greet(name) { return name; }\n")

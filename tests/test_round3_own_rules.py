@@ -1,3 +1,5 @@
+# Pytest regression coverage for input, parser, rules, symbol_table. Fixtures supply the inputs.
+# Tests return no value and report mismatches through assertions.
 """Regression tests for the round-3 audit, stream A (own rules).
 
 Round 3 verified findings on 10 fresh repos (starlette, attrs, koa,
@@ -27,18 +29,26 @@ from codescope import rules, symbol_table
 from codescope.parser import parse_js
 
 
+# Stage isolated input for this regression case so the bundled project stays unchanged.
+# Called by test_undefined_call_still_fires_r1, test_r3_shared_importer_still_fires. Inputs: root,
+# name, text. Returns None. Writes files.
 def _write(root: Path, name: str, text: str) -> None:
     path = root / name
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
 
 
+# Collect analysis results for the fixture so assertions can compare locations and rule decisions.
+# Called by test_undefined_call_still_fires_r1, test_r3_shared_importer_still_fires. Inputs: root.
+# Returns run_all result.
 def _run(root: Path):
     files = input_mod.discover_files(root)
     table = symbol_table.build(root, files)
     return rules.run_all(root, files, table)
 
 
+# Called by test_undefined_call_still_fires_r1, test_r3_shared_importer_still_fires. Inputs:
+# findings, rule_id, file. Returns list.
 def _ids(findings, rule_id, file=None):
     return [
         f for f in findings
@@ -51,6 +61,7 @@ def _ids(findings, rule_id, file=None):
 # ---------------------------------------------------------------------------
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_syntax_placeholder_fixture_capped_low(tmp_path):
     """Superseded phase 2b: an intentional static-file placeholder
     under test assets is fixture DATA, not a defect at any
@@ -67,6 +78,7 @@ def test_syntax_placeholder_fixture_capped_low(tmp_path):
     assert "[test-context: severity capped at Low]" in syntax[0].message
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_syntax_production_stays_critical(tmp_path):
     """The same unparseable content in production code is Critical,
     with no context label."""
@@ -79,6 +91,7 @@ def test_syntax_production_stays_critical(tmp_path):
                for f in syntax), syntax
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_syntax_fixture_and_example_contexts_capped(tmp_path):
     """Superseded phase 2b: a broken file under fixtures/ is
     fixture data and drops; example code and a test-source file
@@ -97,6 +110,7 @@ def test_syntax_fixture_and_example_contexts_capped(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+# Check that export type star parses.
 def test_export_type_star_parses():
     for src in (
         "export type * from './types.js';\n",
@@ -110,6 +124,7 @@ def test_export_type_star_parses():
         assert error is None, (src, error)
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_export_type_star_no_syntax_and_reexport_resolves(tmp_path):
     """A barrel file of re-exports: no SYNTAX, and every source
     module is recorded as a dependency so the import graph sees it."""
@@ -136,6 +151,7 @@ def test_export_type_star_no_syntax_and_reexport_resolves(tmp_path):
         "src/types.ts", set())
 
 
+# Check that real TS syntax error still fires.
 def test_real_ts_syntax_error_still_fires(tmp_path):
     _write(tmp_path, "src/index.ts",
            "export type * from './types.js';\nconst broken = ;\n")
@@ -148,6 +164,7 @@ def test_real_ts_syntax_error_still_fires(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_match_capture_bindings_are_defined(tmp_path):
     """case C(a): / case C(a=a, b=b): bind a and b (positional,
     keyword, star and mapping-rest captures alike)."""
@@ -177,6 +194,7 @@ def test_match_capture_bindings_are_defined(tmp_path):
     assert not _ids(_run(tmp_path), "B1"), _run(tmp_path)
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_match_unbound_name_still_fires_b1(tmp_path):
     """A name no capture pattern binds is still undefined, in the
     case body and in the guard."""
@@ -196,6 +214,7 @@ def test_match_unbound_name_still_fires_b1(tmp_path):
     assert all(f.severity == "High" for f in b1), b1
 
 
+# Check that dunder class cell in method is defined.
 def test_dunder_class_cell_in_method_is_defined(tmp_path):
     _write(tmp_path, "app.py",
            "class Base:\n"
@@ -216,6 +235,7 @@ def test_dunder_class_cell_in_method_is_defined(tmp_path):
     assert not _ids(_run(tmp_path), "B1"), _run(tmp_path)
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_dunder_class_outside_method_still_fires_b1(tmp_path):
     """__class__ at module level / in a plain function is a real
     NameError and stays B1 High."""
@@ -229,6 +249,7 @@ def test_dunder_class_outside_method_still_fires_b1(tmp_path):
     assert len(b1) == 1 and b1[0].severity == "High", b1
 
 
+# Check that reveal type is type checker builtin.
 def test_reveal_type_is_type_checker_builtin(tmp_path):
     _write(tmp_path, "example.py",
            "class Define:\n"
@@ -244,12 +265,14 @@ def test_reveal_type_is_type_checker_builtin(tmp_path):
     assert not _ids(findings, "B1"), findings
 
 
+# Check that undefined call still fires R1.
 def test_undefined_call_still_fires_r1(tmp_path):
     _write(tmp_path, "app.py", "print(ghost_function(1))\n")
     r1 = _ids(_run(tmp_path), "R1")
     assert len(r1) == 1 and r1[0].severity == "High", r1
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_composite_injected_draw_not_required(tmp_path):
     """@st.composite: draw is injected, so 0-argument calls (same
     file B3 and cross-file R2) are correct."""
@@ -280,6 +303,7 @@ def test_composite_injected_draw_not_required(tmp_path):
     assert not _ids(findings, "R2"), findings
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_composite_wrong_arg_count_still_fires(tmp_path):
     """Too many arguments to a composite function still fire, and a
     plain function's required parameter is still required."""
@@ -307,6 +331,7 @@ def test_composite_wrong_arg_count_still_fires(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r3_sibling_public_apis_no_shadowing_import(tmp_path):
     """Two intentional same-name public APIs in sibling modules;
     one imports a DIFFERENT name from the other. Nothing is hidden."""
@@ -329,6 +354,7 @@ def test_r3_sibling_public_apis_no_shadowing_import(tmp_path):
     assert not _ids(_run(tmp_path), "R3"), _run(tmp_path)
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r3_connected_but_name_never_imported(tmp_path):
     """Connected files, same helper name, but the import binds other
     names only — the hypothetical shadowing must not fire (JS too)."""
@@ -342,6 +368,7 @@ def test_r3_connected_but_name_never_imported(tmp_path):
     assert not _ids(_run(tmp_path), "R3"), _run(tmp_path)
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r3_star_import_collision_still_fires(tmp_path):
     """from x import * binds every public name of x, including the
     one also defined locally: one definition really hides the other."""
@@ -365,6 +392,7 @@ def test_r3_star_import_collision_still_fires(tmp_path):
     assert len(r3) == 1 and r3[0].severity == "Medium", r3
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r3_js_import_binding_collision_still_fires(tmp_path):
     """import {formatDate} next to a local function formatDate is a
     duplicate declaration — a real collision."""
@@ -378,6 +406,7 @@ def test_r3_js_import_binding_collision_still_fires(tmp_path):
     assert len(r3) == 1 and r3[0].severity == "Medium", r3
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r3_shared_importer_still_fires(tmp_path):
     """Importing the same name from both defining files hides one."""
     _write(tmp_path, "a.py", "def name():\n    return 'a'\n")
@@ -389,6 +418,7 @@ def test_r3_shared_importer_still_fires(tmp_path):
     assert len(r3) == 1 and r3[0].severity == "Medium", r3
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r3_python_named_import_wrapper_still_excused(tmp_path):
     """The deliberate Python wrapper shape stays excused."""
     _write(tmp_path, "impl.py",
@@ -410,6 +440,7 @@ def test_r3_python_named_import_wrapper_still_excused(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+# Check that R10 example and testserver hosts do not fire.
 def test_r10_example_and_testserver_hosts_do_not_fire(tmp_path):
     _write(tmp_path, "client.js",
            "const a = 'https://example.com/api/v1/?page=2';\n"
@@ -420,6 +451,7 @@ def test_r10_example_and_testserver_hosts_do_not_fire(tmp_path):
     assert not _ids(_run(tmp_path), "R10"), _run(tmp_path)
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r10_test_fixture_version_string_does_not_fire(tmp_path):
     """A reproduced third-party payload in a test fixture is not
     this code calling a v1 API, even on a real host."""
@@ -433,6 +465,7 @@ def test_r10_test_fixture_version_string_does_not_fire(tmp_path):
     assert not _ids(_run(tmp_path), "R10"), _run(tmp_path)
 
 
+# Check that R10 production old API url still fires.
 def test_r10_production_old_api_url_still_fires(tmp_path):
     _write(tmp_path, "client.js",
            "const data = fetch('https://api.acme.com/v1/users');\n"
@@ -446,6 +479,7 @@ def test_r10_production_old_api_url_still_fires(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r2_guarded_trailing_param_is_optional(tmp_path):
     """artifact is only used conditionally (directly, and passed
     through to a helper that guards it): omitting it is correct."""
@@ -468,6 +502,7 @@ def test_r2_guarded_trailing_param_is_optional(tmp_path):
     assert not _ids(_run(tmp_path), "R2"), _run(tmp_path)
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r2_unguarded_trailing_param_still_required(tmp_path):
     """A trailing parameter dereferenced unguarded stays required:
     omitting it still fires R2 High."""
@@ -483,6 +518,7 @@ def test_r2_unguarded_trailing_param_still_required(tmp_path):
     assert len(r2) == 1 and r2[0].severity == "High", r2
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r2_param_shadowing_same_named_function(tmp_path):
     """run(directory) where run is a parameter resolves to the
     parameter, not to the run() defined in another file."""
@@ -500,6 +536,7 @@ def test_r2_param_shadowing_same_named_function(tmp_path):
     assert not _ids(_run(tmp_path), "R2"), _run(tmp_path)
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_r2_imported_function_wrong_args_still_fires(tmp_path):
     """A call to the imported function itself (not shadowed) with
     the wrong argument count still fires."""
@@ -520,6 +557,7 @@ def test_r2_imported_function_wrong_args_still_fires(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+# Check that R1 worker and phantom host globals.
 def test_r1_worker_and_phantom_host_globals(tmp_path):
     _write(tmp_path, "worker.js",
            "addEventListener('message', function (e) {\n"
@@ -534,6 +572,7 @@ def test_r1_worker_and_phantom_host_globals(tmp_path):
     assert not _ids(_run(tmp_path), "R1"), _run(tmp_path)
 
 
+# Check that R1 undefined JS call still fires.
 def test_r1_undefined_js_call_still_fires(tmp_path):
     _write(tmp_path, "app.js", "ghostFunction(1);\n")
     r1 = _ids(_run(tmp_path), "R1")

@@ -1,3 +1,4 @@
+/** Maps live.ts state to the Three.js scene, stage details, file history and filterable event feed. Reports navigation choices to App. */
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { formatBytes, formatDuration } from '../api';
 import type { Job, JobTool, LiveFile, ProgressStage, ScanEvent } from '../api';
@@ -110,6 +111,9 @@ const FEED_CATEGORY_LABELS: Record<FeedCategory, string> = {
 /** Which activity-feed bucket an event belongs to. Failures always land
  *  in Errors, whatever else they are; unmapped events (scan start/finish,
  *  verification, fixes) only show under All. */
+/**
+ * Bucket events for feed filtering, giving failures priority over the originating stage.
+ */
 function eventCategory(ev: ScanEvent): FeedCategory {
   const type = ev.event_type;
   if (type === 'scan_failed' || type.endsWith('_failed')) return 'errors';
@@ -138,25 +142,40 @@ function eventCategory(ev: ScanEvent): FeedCategory {
   return 'other';
 }
 
+/**
+ * Use a display label while preserving unknown tool keys for diagnosis.
+ */
 function toolDisplayName(tool: string): string {
   return TOOL_DISPLAY_NAMES[tool] ?? tool;
 }
 
+/**
+ * Format a valid server timestamp locally and leave missing times visibly unavailable.
+ */
 function fmtTime(iso: string): string {
   const d = new Date(iso);
   return Number.isNaN(d.getTime()) ? '—' : d.toLocaleTimeString();
 }
 
+/**
+ * Extract the final component of the API’s slash-separated project path.
+ */
 function fileBasename(filePath: string): string {
   const idx = filePath.lastIndexOf('/');
   return idx === -1 ? filePath : filePath.slice(idx + 1);
 }
 
+/**
+ * Group by the first project directory and keep root files in a distinct cluster.
+ */
 function topFolder(filePath: string): string {
   const idx = filePath.indexOf('/');
   return idx === -1 ? '(project root)' : filePath.slice(0, idx);
 }
 
+/**
+ * Prefer active work and failures over completed stages in the selected file’s history.
+ */
 function fileCurrentStage(file: LiveFile): string {
   const ss = file.stage_status ?? {};
   for (const key of ['semantic', 'ast', 'lexical', 'discovery']) {
@@ -175,6 +194,9 @@ function fileCurrentStage(file: LiveFile): string {
   return file.status;
 }
 
+/**
+ * Check both the overall state and individual stages so partial parse failures stay visible.
+ */
 function fileIsFailed(file: LiveFile): boolean {
   return (
     file.status === 'failed' ||
@@ -183,6 +205,9 @@ function fileIsFailed(file: LiveFile): boolean {
 }
 
 /** Tools-station status, derived the same way the 3D scene derives it. */
+/**
+ * Combine quality and security stage states with individual tool failures.
+ */
 function toolsStationStatus(stages: ProgressStage[], tools: JobTool[]): string {
   const sec = stages.find((s) => s.key === 'security');
   const qual = stages.find((s) => s.key === 'quality');
@@ -204,6 +229,10 @@ function toolsStationStatus(stages: ProgressStage[], tools: JobTool[]): string {
   return 'waiting';
 }
 
+/**
+ * Maps live.ts state to the Three.js scene, stage details, file history and filterable event
+ * feed. Reports navigation choices to App.
+ */
 export default function LiveScanScreen({
   job,
   cancelling,
@@ -231,6 +260,9 @@ export default function LiveScanScreen({
   const sceneWrapRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
+    /**
+     * Keep React state in sync when the user exits fullscreen with the keyboard.
+     */
     const onFs = (): void => setIsFullscreen(Boolean(document.fullscreenElement));
     document.addEventListener('fullscreenchange', onFs);
     return () => document.removeEventListener('fullscreenchange', onFs);
@@ -276,11 +308,17 @@ export default function LiveScanScreen({
     .filter((ev) => feedFilter === 'all' || eventCategory(ev) === feedFilter)
     .slice(0, 20);
 
+  /**
+   * Focus the station panel and clear any conflicting cluster selection.
+   */
   function handleSelectStation(key: string | null): void {
     setSelectedStation(key);
     if (key) setSelectedCluster(null);
   }
 
+  /**
+   * Focus the file and reset the previous file’s expanded history.
+   */
   function handleSelectFile(filePath: string | null): void {
     setSelectedFile(filePath);
     if (filePath) {
@@ -289,12 +327,19 @@ export default function LiveScanScreen({
     }
   }
 
+  /**
+   * Show the folder’s file list in place of an individual station or particle.
+   */
   function handleSelectCluster(folder: string): void {
     setSelectedCluster(folder);
     setSelectedStation(null);
     setSelectedFile(null);
   }
 
+  /**
+   * Coordinate the scene container with browser fullscreen state and handle unsupported
+   * requests.
+   */
   function toggleFullscreen(): void {
     const el = sceneWrapRef.current;
     if (!el) return;
@@ -712,6 +757,10 @@ interface StationPanelProps {
   onClose: () => void;
 }
 
+/**
+ * Render measured stage progress without implying a known denominator when counts are
+ * absent.
+ */
 function StageFraction({ stage }: { stage: ProgressStage }) {
   return (
     <dl className="live-stage-stats">
@@ -742,6 +791,9 @@ function StageFraction({ stage }: { stage: ProgressStage }) {
   );
 }
 
+/**
+ * List tool statuses and timings from the active job, including skipped checks.
+ */
 function ToolRows({ tools, title }: { tools: JobTool[]; title: string }) {
   if (tools.length === 0) return null;
   return (
@@ -777,6 +829,9 @@ function ToolRows({ tools, title }: { tools: JobTool[]; title: string }) {
   );
 }
 
+/**
+ * Display the selected station’s actual stage counts, timing and tool evidence.
+ */
 function StationPanel({
   stationKey,
   label,
@@ -880,6 +935,10 @@ interface FilePanelProps {
   onClose: () => void;
 }
 
+/**
+ * Display one file’s processing history and route detail requests to the corresponding
+ * inspector.
+ */
 function FilePanel({
   file,
   history,

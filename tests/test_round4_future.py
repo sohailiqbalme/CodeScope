@@ -1,3 +1,5 @@
+# Pytest regression coverage for future. Fixtures supply the inputs. Tests return no value and
+# report mismatches through assertions.
 """Regression tests for audit round 4 (F1 workspace packages).
 
 Both directions: a workspace-internal package produces no
@@ -9,6 +11,9 @@ import json
 from codescope import future
 
 
+# Stage isolated input for this regression case so the bundled project stays unchanged.
+# Called by _package, test_workspace_package_not_registry_checked. Inputs: root, rel, text. Returns
+# path. Writes files.
 def _write(root, rel, text):
     path = root / rel
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -16,10 +21,13 @@ def _write(root, rel, text):
     return path
 
 
+# Called by test_workspace_package_not_registry_checked,
+# test_packages_layout_without_workspaces_field. Inputs: root, rel, data. Returns _write result.
 def _package(root, rel, data):
     return _write(root, rel, json.dumps(data, indent=2) + "\n")
 
 
+# Check that workspace package not registry checked.
 def test_workspace_package_not_registry_checked(tmp_path, monkeypatch):
     _package(tmp_path, "package.json", {
         "name": "demo-root",
@@ -46,6 +54,7 @@ def test_workspace_package_not_registry_checked(tmp_path, monkeypatch):
 
     looked_up = []
 
+    # Called by local test harness. Inputs: name.
     def fake_npm_info(name):
         looked_up.append(name)
         return None  # registry offline for the external package
@@ -64,6 +73,7 @@ def test_workspace_package_not_registry_checked(tmp_path, monkeypatch):
     assert all("@demo" not in f.message for f in findings)
 
 
+# Check that packages layout without workspaces field.
 def test_packages_layout_without_workspaces_field(tmp_path):
     _package(tmp_path, "apps/web/package.json", {
         "name": "web",
@@ -75,6 +85,7 @@ def test_packages_layout_without_workspaces_field(tmp_path):
     assert deps["@demo/shared"].non_registry is True
 
 
+# Check that spec excluding local version stays registry.
 def test_spec_excluding_local_version_stays_registry(tmp_path):
     # A spec the workspace copy cannot satisfy is not the
     # workspace package; it stays registry-checked.

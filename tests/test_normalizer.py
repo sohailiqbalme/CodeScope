@@ -1,9 +1,12 @@
+# Pytest regression coverage for normalizer. Fixtures supply the inputs. Tests return no value and
+# report mismatches through assertions.
 """Normalizer: bad JSON never raises and returns []; valid input parses."""
 import json
 
 from codescope import normalizer
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_bad_json_returns_empty(tmp_path):
     """Malformed JSON returns [] for every JSON-based tool, never raises."""
     for tool in ("ruff", "semgrep", "biome", "gitleaks", "trivy", "osv-scanner"):
@@ -12,11 +15,13 @@ def test_bad_json_returns_empty(tmp_path):
         assert normalizer.normalize(tool, None, tmp_path) == []
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_unknown_tool_returns_empty(tmp_path):
     """An unknown tool name returns [] instead of raising."""
     assert normalizer.normalize("nosuchtool", "{}", tmp_path) == []
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_ruff_json_parses(tmp_path):
     """A real Ruff JSON shape becomes one Finding with the right fields."""
     raw = json.dumps([{
@@ -36,6 +41,7 @@ def test_ruff_json_parses(tmp_path):
     assert f.safe_fix is True
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_lizard_bad_input_returns_empty(tmp_path):
     """Lizard's CSV parser returns [] on garbage instead of raising."""
     assert normalizer.normalize("lizard", "not,a,valid,row\n", tmp_path) == []
@@ -44,6 +50,8 @@ def test_lizard_bad_input_returns_empty(tmp_path):
 # --- Regression tests for the 2026-12-01 over-flagging fixes ---
 
 
+# Called by test_biome_style_rules_dropped, test_biome_format_on_js_dropped. Inputs: path,
+# category, severity, line. Returns str.
 def _biome_raw(path: str, category: str, severity: str, line: int) -> str:
     """One Biome diagnostic in the real 2.6.9 --reporter=json shape."""
     return json.dumps({"diagnostics": [{
@@ -58,6 +66,7 @@ def _biome_raw(path: str, category: str, severity: str, line: int) -> str:
     }]})
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_biome_format_on_docs_dropped(tmp_path):
     """Biome: a formatting finding on README/docs/svg/yaml is noise —
     it is dropped, not reported."""
@@ -67,6 +76,7 @@ def test_biome_format_on_docs_dropped(tmp_path):
         assert findings == [], f"Biome format on {doc} was not dropped"
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_biome_format_on_js_dropped(tmp_path):
     """Biome: a pure formatting finding on a real code file is dropped
     entirely (2026-12-01 round 2) — it carries no line number and no
@@ -77,6 +87,7 @@ def test_biome_format_on_js_dropped(tmp_path):
     assert findings == [], "Biome format on a code file was not dropped"
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_biome_real_lint_on_js_kept(tmp_path):
     """Biome: a real lint finding on a code file is kept as reported —
     the docs/format filter must not hide real lint."""
@@ -91,6 +102,8 @@ def test_biome_real_lint_on_js_kept(tmp_path):
     assert findings[0].file == "app.ts"
 
 
+# Called by test_jscpd_src_duplicate_kept, test_jscpd_docs_duplicate_dropped. Inputs: first,
+# second, lines. Returns str.
 def _jscpd_raw(first: str, second: str, lines: int = 10) -> str:
     """One jscpd duplicate in the real JSON shape."""
     return json.dumps({"duplicates": [{
@@ -101,6 +114,7 @@ def _jscpd_raw(first: str, second: str, lines: int = 10) -> str:
     }]})
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_jscpd_test_file_duplicate_dropped(tmp_path):
     """jscpd: duplication between test files is normal setup code —
     it is dropped."""
@@ -112,6 +126,7 @@ def test_jscpd_test_file_duplicate_dropped(tmp_path):
     assert findings == []
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_jscpd_docs_duplicate_dropped(tmp_path):
     """jscpd: duplication in .po translation files and docs is not a
     code problem — it is dropped."""
@@ -129,6 +144,7 @@ def test_jscpd_docs_duplicate_dropped(tmp_path):
     assert findings == []
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_jscpd_same_file_duplicate_dropped(tmp_path):
     """jscpd: duplication inside ONE file (repeated wrappers, platform
     branches) is not a cross-file problem — it is dropped."""
@@ -140,6 +156,7 @@ def test_jscpd_same_file_duplicate_dropped(tmp_path):
     assert findings == []
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_jscpd_src_duplicate_kept(tmp_path):
     """jscpd: duplication between two real source files is still
     reported — the filter must not hide real duplication."""
@@ -157,6 +174,8 @@ def test_jscpd_src_duplicate_kept(tmp_path):
 # --- Regression tests: 12-language test (2026-12-01) ---
 
 
+# Called by test_jscpd_mid_file_duplicate_kept, test_jscpd_go_test_file_duplicate_dropped. Inputs:
+# first, second, lines, first_start, second_start. Returns str.
 def _jscpd_raw2(first: str, second: str, lines: int,
                 first_start: int = 1, second_start: int = 1) -> str:
     """One jscpd duplicate with explicit fragment start lines."""
@@ -168,6 +187,7 @@ def _jscpd_raw2(first: str, second: str, lines: int,
     }]})
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_jscpd_go_test_file_duplicate_dropped(tmp_path):
     """jscpd: Go test files end in `_test.go` and sit at the repo root
     (no test/ directory) — cobra's 189 jscpd findings were all in
@@ -181,6 +201,7 @@ def test_jscpd_go_test_file_duplicate_dropped(tmp_path):
     assert findings == []
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_jscpd_test_class_and_test_dir_dropped(tmp_path):
     """jscpd: `*Test.java` / `*Tests.cs` files and `*Test`
     directories (Kotlin `commonTest`, `jvmTest`) are test code."""
@@ -213,6 +234,7 @@ _APACHE_HEADER = (
 )
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_jscpd_license_header_duplicate_dropped(tmp_path):
     """jscpd: the identical license header at the top of every file
     is not duplicated code — 230 of Slim's 342 findings and 75 of
@@ -231,6 +253,7 @@ def test_jscpd_license_header_duplicate_dropped(tmp_path):
     assert findings == [], "license-header duplicate was not dropped"
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_jscpd_duplicate_past_the_header_is_kept(tmp_path):
     """jscpd: a duplicate that starts in the header but runs past it
     into identical real code is still reported — the filter must
@@ -273,6 +296,7 @@ def test_jscpd_duplicate_past_the_header_is_kept(tmp_path):
     assert findings == [], "header-plus-scaffold duplicate was kept"
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_jscpd_mid_file_duplicate_kept(tmp_path):
     """jscpd: a duplicate of identical logic in the middle of two
     files is real duplication, even when both files also share a
@@ -302,6 +326,7 @@ def test_jscpd_mid_file_duplicate_kept(tmp_path):
     assert len(findings) == 1, "mid-file duplicate was dropped"
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_biome_style_rules_dropped(tmp_path):
     """Biome: `lint/style/*` findings are style preferences, not
     defects — `noNonNullAssertion` alone fired 172 times on ky, a
@@ -319,6 +344,7 @@ def test_biome_style_rules_dropped(tmp_path):
 # --- Regression tests: fix round 3 (2026-12-01) ---
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_biome_docs_asset_files_dropped(tmp_path):
     """Biome: findings on documentation assets are dropped — all 32
     of commons-cli's remaining Biome findings were in
@@ -344,6 +370,7 @@ def test_biome_docs_asset_files_dropped(tmp_path):
     assert len(findings) == 1, "Biome finding on real source was dropped"
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_lizard_kotlin_parses(tmp_path):
     """Lizard: Kotlin IS supported in this setup (1.26.1 ships a
     KotlinReader for .kt/.kts) — the turbine '0' was a true negative

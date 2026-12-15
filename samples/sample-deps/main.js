@@ -1,4 +1,4 @@
-const moment = require("moment");
+const moment = require("moment"); /* Uses moment and lodash from package.json so dependency checks see real call sites. */
 const _ = require("lodash");
 
 const today = moment().format("YYYY-MM-DD");

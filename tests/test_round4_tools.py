@@ -1,3 +1,5 @@
+# Pytest regression coverage for normalizer. Fixtures supply the inputs. Tests return no value and
+# report mismatches through assertions.
 """Regression tests for audit round 4 (external tools / normalizer).
 
 Both directions for every fix: the false / wrong-severity shape
@@ -10,6 +12,9 @@ import json
 from codescope import normalizer
 
 
+# Stage isolated input for this regression case so the bundled project stays unchanged.
+# Called by test_ruff_style_families_are_low, test_biome_aria_props_dynamic_role. Inputs: root,
+# rel, text. Returns path. Writes files.
 def _write(root, rel, text):
     path = root / rel
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -17,6 +22,8 @@ def _write(root, rel, text):
     return path
 
 
+# Called by test_biome_aria_props_dynamic_role, test_biome_no_important_styles_low. Inputs: root,
+# diags. Returns normalize result.
 def _biome(root, diags):
     """diags: [(rel, category, severity, line, message)]"""
     raw = json.dumps({"diagnostics": [{
@@ -30,6 +37,8 @@ def _biome(root, diags):
     return normalizer.normalize("biome", raw, root)
 
 
+# Called by test_semgrep_len_plain_all_still_fires, test_semgrep_len_returning_count_not_len_all.
+# Inputs: root, rel, check_id, line. Returns normalize result.
 def _semgrep(root, rel, check_id, line=1):
     raw = json.dumps({"results": [{
         "check_id": check_id,
@@ -49,6 +58,7 @@ _LEN_RULE = ("python.sqlalchemy.performance."
 
 # ------------------------------------------------------------- semgrep
 
+# Check that semgrep logger redacted token not disclosure.
 def test_semgrep_logger_redacted_token_not_disclosure(tmp_path):
     _write(tmp_path, "mail.py",
            "def send(to_email, token):\n"
@@ -58,6 +68,7 @@ def test_semgrep_logger_redacted_token_not_disclosure(tmp_path):
     assert _semgrep(tmp_path, "mail.py", _CRED_RULE, line=3) == []
 
 
+# Check that semgrep logger token count not disclosure.
 def test_semgrep_logger_token_count_not_disclosure(tmp_path):
     _write(tmp_path, "call_log.py",
            "def log_call(record):\n"
@@ -67,6 +78,7 @@ def test_semgrep_logger_token_count_not_disclosure(tmp_path):
     assert _semgrep(tmp_path, "call_log.py", _CRED_RULE, line=2) == []
 
 
+# Check that semgrep logger real credential still fires.
 def test_semgrep_logger_real_credential_still_fires(tmp_path):
     # The credential itself passed to the logger, however the
     # message is worded, is the real disclosure.
@@ -83,6 +95,7 @@ def test_semgrep_logger_real_credential_still_fires(tmp_path):
         assert findings[0].severity == "Medium"
 
 
+# Check that semgrep len returning count not len all.
 def test_semgrep_len_returning_count_not_len_all(tmp_path):
     _write(tmp_path, "repo.py",
            "def insert(db, stmt):\n"
@@ -93,6 +106,7 @@ def test_semgrep_len_returning_count_not_len_all(tmp_path):
     assert _semgrep(tmp_path, "repo.py", _LEN_RULE, line=2) == []
 
 
+# Check that semgrep len plain all still fires.
 def test_semgrep_len_plain_all_still_fires(tmp_path):
     _write(tmp_path, "repo.py",
            "def count(db):\n"
@@ -104,6 +118,8 @@ def test_semgrep_len_plain_all_still_fires(tmp_path):
 
 # ------------------------------------------------------------- ruff
 
+# Called by test_ruff_style_families_are_low, test_ruff_correctness_and_security_keep_severity.
+# Inputs: root, codes. Returns normalize result.
 def _ruff(root, codes):
     raw = json.dumps([{
         "code": code,
@@ -115,6 +131,7 @@ def _ruff(root, codes):
     return normalizer.normalize("ruff", raw, root)
 
 
+# Expected classification for ruff style families are: Low.
 def test_ruff_style_families_are_low(tmp_path):
     _write(tmp_path, "app.py", "x = 1\n")
     codes = ["I001", "E501", "W291", "D103", "UP035", "C408",
@@ -124,6 +141,7 @@ def test_ruff_style_families_are_low(tmp_path):
     assert all(f.severity == "Low" for f in findings), findings
 
 
+# Check that ruff correctness and security keep severity.
 def test_ruff_correctness_and_security_keep_severity(tmp_path):
     _write(tmp_path, "app.py", "x = 1\n")
     by_code = {f.rule_id: f for f in _ruff(
@@ -139,6 +157,7 @@ def test_ruff_correctness_and_security_keep_severity(tmp_path):
 
 # ------------------------------------------------------------- trivy
 
+# Expected classification for trivy ds0002 root user medium not: High.
 def test_trivy_ds0002_root_user_medium_not_high(tmp_path):
     _write(tmp_path, "Dockerfile",
            "FROM python:3.12\nCMD [\"python\", \"app.py\"]\n")
@@ -166,6 +185,7 @@ _MISSING = "This hook does not specify its dependency on load."
 _EXTRA = "This hook specifies more dependencies than necessary: attempt."
 
 
+# Expected classification for biome exhaustive extra trigger dep: excluded.
 def test_biome_exhaustive_extra_trigger_dep_dropped(tmp_path):
     _write(tmp_path, "src/screen.tsx",
            "export function Screen({ attempt }) {\n"
@@ -176,6 +196,7 @@ def test_biome_exhaustive_extra_trigger_dep_dropped(tmp_path):
         "src/screen.tsx", _HOOK, "warning", 2, _EXTRA)]) == []
 
 
+# Check that biome exhaustive missing dep still fires.
 def test_biome_exhaustive_missing_dep_still_fires(tmp_path):
     _write(tmp_path, "src/screen.tsx",
            "export function Screen() {\n"
@@ -188,6 +209,7 @@ def test_biome_exhaustive_missing_dep_still_fires(tmp_path):
     assert findings[0].severity == "Low"
 
 
+# Check that biome exhaustive eslint disable honoured.
 def test_biome_exhaustive_eslint_disable_honoured(tmp_path):
     # Suppression inside the hook, above the dependency array
     # (the intentional-omission shape), and the next-line form.
@@ -220,6 +242,7 @@ def test_biome_exhaustive_eslint_disable_honoured(tmp_path):
             rel, _HOOK, "warning", line, _MISSING)]) == [], rel
 
 
+# Check that biome exhaustive neighbour suppression does not leak.
 def test_biome_exhaustive_neighbour_suppression_does_not_leak(tmp_path):
     # The second hook's suppression must not silence the first.
     _write(tmp_path, "src/screen.tsx",
@@ -239,6 +262,7 @@ def test_biome_exhaustive_neighbour_suppression_does_not_leak(tmp_path):
 
 # ------------------------------------------------------------- biome a11y
 
+# Check that biome valid anchor skip link with target.
 def test_biome_valid_anchor_skip_link_with_target(tmp_path):
     _write(tmp_path, "src/app.tsx",
            "export function App() {\n"
@@ -262,6 +286,7 @@ def test_biome_valid_anchor_skip_link_with_target(tmp_path):
     assert len(findings) == 1
 
 
+# Check that biome noninteractive tabindex scroll region.
 def test_biome_noninteractive_tabindex_scroll_region(tmp_path):
     _write(tmp_path, "src/table.tsx",
            "export function Table() {\n"
@@ -284,6 +309,7 @@ def test_biome_noninteractive_tabindex_scroll_region(tmp_path):
     assert len(findings) == 1
 
 
+# Check that biome aria props dynamic role.
 def test_biome_aria_props_dynamic_role(tmp_path):
     _write(tmp_path, "src/mock.tsx",
            "export function View({ accessibilityRole, label }) {\n"
@@ -304,6 +330,7 @@ def test_biome_aria_props_dynamic_role(tmp_path):
     assert len(findings) == 1
 
 
+# Check that biome react native raw text wrapper.
 def test_biome_react_native_raw_text_wrapper(tmp_path):
     _write(tmp_path, "src/label.tsx",
            "export function Label({ mode }) {\n"
@@ -323,6 +350,7 @@ def test_biome_react_native_raw_text_wrapper(tmp_path):
     assert len(findings) == 1
 
 
+# Expected classification for biome no important styles: Low.
 def test_biome_no_important_styles_low(tmp_path):
     _write(tmp_path, "src/index.css",
            "@media (prefers-reduced-motion: reduce) {\n"

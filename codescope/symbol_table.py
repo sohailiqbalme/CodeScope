@@ -1,3 +1,5 @@
+# Visits Python ASTs and JS/TS trees to index bindings, calls, imports and data references. Rules
+# and the semantic view consume the index.
 """CodeScope semantic stage — the whole-project symbol table.
 
 First pass over ALL files, then the rules run against the finished table
@@ -31,6 +33,7 @@ from . import parser as parser_mod
 # ---------------------------------------------------------------------------
 
 
+# Used by walk, _add_js_function.
 @dataclass
 class FunctionDef:
     """One function definition found in the project."""
@@ -68,6 +71,8 @@ class FunctionDef:
     is_overload: bool = False
 
 
+# Fields: module, file, line, is_local, guarded, names, source_names, level, is_reexport.
+# Used by visit_Import, load_file_record.
 @dataclass
 class Import:
     """One import statement."""
@@ -94,6 +99,8 @@ class Import:
     is_reexport: bool = False
 
 
+# Fields: name, file, line, col, arg_count, is_attribute, locally_bound.
+# Used by walk, _record_call.
 @dataclass
 class CallSite:
     """One place a function is called."""
@@ -114,6 +121,8 @@ class CallSite:
     locally_bound: bool = False
 
 
+# Fields: key, file, line.
+# Used by visit_Subscript, visit_Attribute.
 @dataclass
 class ConfigUse:
     """One config["KEY"] / config.KEY use in code."""
@@ -123,6 +132,8 @@ class ConfigUse:
     line: int
 
 
+# Fields: table, file, line, statement.
+# Used by load_file_record, _scan_string_for_sql_and_api.
 @dataclass
 class SqlUse:
     """One SQL string in code that names a table."""
@@ -133,6 +144,8 @@ class SqlUse:
     statement: str = ""  # SELECT / INSERT / UPDATE / DELETE
 
 
+# Fields: url, file, line.
+# Used by load_file_record, _scan_string_for_sql_and_api.
 @dataclass
 class ApiUse:
     """One string literal that looks like an old-API (v1) URL."""
@@ -142,6 +155,7 @@ class ApiUse:
     line: int
 
 
+# Used by build.
 @dataclass
 class SymbolTable:
     """The whole-project symbol table (see DESIGN.md)."""
@@ -307,6 +321,7 @@ class SymbolTable:
             "js_fallback": rel in self.js_fallback_files,
         }
 
+    # Inputs: record, rebuild. Returns None. Updates instance state.
     def load_file_record(self, record: dict, rebuild: bool = True) -> None:
         """Merge one :meth:`file_record` back into the table.
 
@@ -363,6 +378,7 @@ class SymbolTable:
         if rebuild:
             self.rebuild_derived()
 
+    # Called by load_file_record. Inputs: rel, rebuild. Returns None. Updates instance state.
     def purge_file(self, rel: str, rebuild: bool = True) -> None:
         """Drop every per-file entry for *rel* (deleted / renamed file).
 
@@ -413,6 +429,7 @@ class SymbolTable:
         if rebuild:
             self.rebuild_derived()
 
+    # Called by build, purge_file. Returns None. Updates instance state.
     def rebuild_derived(self) -> None:
         """Rebuild every derived set / index from the per-file data.
 
@@ -535,6 +552,7 @@ class SymbolTable:
                 self.name_callers.setdefault(site.name, set()).add(file)
 
 
+# Called by file_record. Inputs: obj. Returns dict.
 def _dataclass_dict(obj) -> dict:
     """``dataclasses.asdict`` for one record (plain JSON-able dict)."""
     from dataclasses import asdict
@@ -625,6 +643,7 @@ _RESERVED_API_HOST_SUFFIXES = (
 _EXAMPLE_API_HOSTS = {"example.com", "example.org", "example.net"}
 
 
+# Called by is_old_api_url. Inputs: authority. Returns bool.
 def _is_reserved_api_host(authority: str) -> bool:
     """True for example / reserved / loopback URL authorities."""
     host = authority.rsplit("@", 1)[-1]  # drop any userinfo
@@ -640,6 +659,7 @@ def _is_reserved_api_host(authority: str) -> bool:
     )
 
 
+# Called by _scan_string_for_sql_and_api. Inputs: text_value. Returns bool.
 def is_old_api_url(text_value: str) -> bool:
     """True when *text_value* contains an absolute URL with a /v1/
     path segment on a real (non-reserved) host (see _API_V1_URL_RE).
@@ -658,18 +678,21 @@ _CREATE_TABLE_RE = re.compile(
 )
 
 
+# Called by walk, _collect_js_regex. Inputs: table, file, name. Returns None.
 def _note_name_use(table: SymbolTable, file: str, name: str) -> None:
     """Record a name load globally AND per file (Phase 6 records)."""
     table.name_uses.add(name)
     table.name_uses_by_file.setdefault(file, set()).add(name)
 
 
+# Called by walk, _collect_js_regex. Inputs: table, file, name. Returns None.
 def _note_exported(table: SymbolTable, file: str, name: str) -> None:
     """Record a JS export globally AND per file (Phase 6 records)."""
     table.exported_functions.add(name)
     table.exported_by_file.setdefault(file, set()).add(name)
 
 
+# Called by walk, visit_Constant. Inputs: text_value, file, line, table. Returns None.
 def _scan_string_for_sql_and_api(text_value: str, file: str, line: int, table: SymbolTable):
     """Record SQL-table and old-API uses found inside one string literal.
 
@@ -700,6 +723,7 @@ def _scan_string_for_sql_and_api(text_value: str, file: str, line: int, table: S
         table.api_uses.append(ApiUse(url=text_value, file=file, line=line))
 
 
+# Called by build, rebuild_derived. Inputs: module, local_stems, local_packages. Returns bool.
 def _is_local_module(module: str, local_stems: set[str], local_packages: set[str]) -> bool:
     """True if *module*'s top level is a file/package of this project."""
     if not module:
@@ -708,10 +732,14 @@ def _is_local_module(module: str, local_stems: set[str], local_packages: set[str
     return top in local_stems or top in local_packages
 
 
+# Select files understood by the Python visitor.
+# Called by resolved_local_target. Inputs: rel. Returns bool.
 def _is_python_file(rel: str) -> bool:
     return Path(rel).suffix.lower() == ".py"
 
 
+# Select extensions supported by the JS and TS collectors.
+# Called by resolved_local_target. Inputs: rel. Returns bool.
 def _is_js_file(rel: str) -> bool:
     return Path(rel).suffix.lower() in {".js", ".jsx", ".ts", ".tsx"}
 
@@ -727,6 +755,7 @@ def _is_js_file(rel: str) -> bool:
 _STDLIB_TOP_LEVELS = frozenset(getattr(sys, "stdlib_module_names", ()))
 
 
+# Used by rebuild_derived, resolve_local_import.
 class ImportResolver:
     """Exact + suffix index over one project file list.
 
@@ -740,6 +769,7 @@ class ImportResolver:
     matches, exactly as before).
     """
 
+    # Inputs: files. Returns None. Updates instance state.
     def __init__(self, files):
         self.files = [Path(f).as_posix() for f in files]
         self.file_set = set(self.files)
@@ -749,6 +779,7 @@ class ImportResolver:
             for i in range(len(parts)):
                 self._suffix.setdefault("/".join(parts[i:]), f)
 
+    # Called by resolve_local_import. Inputs: cand. Returns str | None.
     def lookup(self, cand: str) -> str | None:
         """File whose path is *cand* or ends with ``'/' + cand``.
 
@@ -760,11 +791,14 @@ class ImportResolver:
             return cand
         return self._suffix.get(cand)
 
+    # Called by resolve_local_import. Inputs: cand. Returns str | None.
     def lookup_exact(self, cand: str) -> str | None:
         """File whose path is exactly *cand*, or None."""
         return cand if cand in self.file_set else None
 
 
+# Called by resolved_local_target. Inputs: importer_file, imp, table, files, resolver. Returns str
+# | None.
 def resolve_local_import(importer_file: str, imp, table,
                          files: list[str], resolver: ImportResolver | None = None,
                          ) -> str | None:
@@ -828,6 +862,7 @@ def resolve_local_import(importer_file: str, imp, table,
     return None
 
 
+# Called by resolved_local_target. Inputs: importer_file, module, files. Returns str | None.
 def js_local_target(importer_file: str, module: str,
                     files: list[str]) -> str | None:
     """Resolve a JS/TS relative import to the file it points at, or None."""
@@ -859,6 +894,7 @@ def js_local_target(importer_file: str, module: str,
     return None
 
 
+# Called by rebuild_derived. Inputs: file, imp, table, resolver, files. Returns str | None.
 def resolved_local_target(file: str, imp, table,
                           resolver: ImportResolver | None = None,
                           files: list[str] | None = None) -> str | None:
@@ -881,6 +917,7 @@ def resolved_local_target(file: str, imp, table,
 # ---------------------------------------------------------------------------
 
 
+# Called by visit_For, visit_With. Inputs: node. Returns list[str].
 def _target_names(node) -> list[str]:
     """Plain variable names bound by an assignment target node."""
     names: list[str] = []
@@ -894,6 +931,7 @@ def _target_names(node) -> list[str]:
     return names
 
 
+# Called by visit_FunctionDef. Inputs: decorator_list. Returns bool.
 def _is_composite_decorator(decorator_list) -> bool:
     """True when a decorator is a hypothesis-style ``@composite`` /
     ``@st.composite`` (bare, or call-wrapped).
@@ -916,6 +954,7 @@ def _is_composite_decorator(decorator_list) -> bool:
     return False
 
 
+# Called by visit_Match. Inputs: pattern. Returns set[str].
 def _pattern_capture_names(pattern) -> set[str]:
     """Names a ``match`` case pattern binds (see rules.py's copy —
     the collector needs the same set so captures count as defined
@@ -931,6 +970,7 @@ def _pattern_capture_names(pattern) -> set[str]:
     return names
 
 
+# Called by visit_FunctionDef. Inputs: decorator_list. Returns bool.
 def _is_overload_decorator(decorator_list) -> bool:
     """True when one of the decorators is ``@overload`` (``typing`` /
     ``typing_extensions``): the def is one signature of an overloaded
@@ -943,9 +983,11 @@ def _is_overload_decorator(decorator_list) -> bool:
     return False
 
 
+# Used by _collect_python_tree.
 class _PythonCollector(ast.NodeVisitor):
     """Walk one Python file and fill the shared SymbolTable."""
 
+    # Inputs: table, file, tree. Returns None. Updates instance state.
     def __init__(self, table: SymbolTable, file: str,
                  tree: ast.Module | None = None):
         self.table = table
@@ -978,18 +1020,24 @@ class _PythonCollector(ast.NodeVisitor):
         # of the same name in another file (see CallSite.locally_bound).
         self._local_stack: list[set[str]] = []
 
+    # Called by visit_Import, visit_ImportFrom. Returns bool.
     def _is_guarded(self) -> bool:
         return self._guard_depth > 0
 
     # -- bookkeeping ------------------------------------------------------
+    # Bind this name only in the active lexical frame.
+    # Called by visit_For, visit_With. Inputs: name. Returns None.
     def _define(self, name: str):
         self._defined.add(name)
         if self._local_stack:
             self._local_stack[-1].add(name)
 
+    # Called by _record_call. Inputs: name. Returns bool.
     def _is_locally_bound(self, name: str) -> bool:
         return any(name in scope for scope in self._local_stack)
 
+    # Preserve call-site evidence for arity and unresolved-name checks.
+    # Called by visit_Call. Inputs: node. Returns None.
     def _record_call(self, node: ast.Call):
         func = node.func
         name: str | None = None
@@ -1021,6 +1069,9 @@ class _PythonCollector(ast.NodeVisitor):
             self._function_stack[-1].calls.append(name)
 
     # -- definitions ------------------------------------------------------
+    # Keep parameters and local definitions inside the function scope while exposing the function
+    # name to its parent.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None. Updates instance state.
     def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef):
         self._define(node.name)
         args = node.args
@@ -1086,6 +1137,8 @@ class _PythonCollector(ast.NodeVisitor):
 
     visit_AsyncFunctionDef = visit_FunctionDef
 
+    # Separate class-level definitions from module names and method locals.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None. Updates instance state.
     def visit_ClassDef(self, node: ast.ClassDef):
         self._define(node.name)
         for decorator in node.decorator_list:
@@ -1101,6 +1154,8 @@ class _PythonCollector(ast.NodeVisitor):
             self._guard_depth -= 1
             self._class_depth -= 1
 
+    # Keep conditional alternatives distinct when recording bindings and references.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None. Updates instance state.
     def visit_If(self, node: ast.If):
         self.visit(node.test)
         self._guard_depth += 1
@@ -1112,6 +1167,8 @@ class _PythonCollector(ast.NodeVisitor):
         finally:
             self._guard_depth -= 1
 
+    # Distinguish guarded code from its fallback handlers when resolving definitions.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None. Updates instance state.
     def visit_Try(self, node: ast.Try):
         self._guard_depth += 1
         try:
@@ -1128,6 +1185,8 @@ class _PythonCollector(ast.NodeVisitor):
 
     visit_TryStar = visit_Try
 
+    # Limit parameter bindings to the anonymous function body.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None.
     def visit_Lambda(self, node: ast.Lambda):
         local_scope: set[str] = set()
         for arg in node.args.args + node.args.kwonlyargs:
@@ -1145,6 +1204,8 @@ class _PythonCollector(ast.NodeVisitor):
             self._local_stack.pop()
 
     # -- imports ----------------------------------------------------------
+    # Record the visible alias separately from the module being imported.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None.
     def visit_Import(self, node: ast.Import):
         for alias in node.names:
             bound = alias.asname or alias.name.split(".")[0]
@@ -1160,6 +1221,8 @@ class _PythonCollector(ast.NodeVisitor):
                 (self.file, node.lineno)
             )
 
+    # Resolve the locally visible name even when the imported symbol was renamed.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None.
     def visit_ImportFrom(self, node: ast.ImportFrom):
         module = node.module or ""
         names: list[str] = []
@@ -1186,6 +1249,9 @@ class _PythonCollector(ast.NodeVisitor):
             )
 
     # -- assignments / other bindings --------------------------------------
+    # Read the right side before binding its targets so a later definition cannot justify an
+    # earlier use.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None.
     def visit_Assign(self, node: ast.Assign):
         self.visit(node.value)
         # Module-level `__all__ = ["name", ...]` lists the public API.
@@ -1205,21 +1271,30 @@ class _PythonCollector(ast.NodeVisitor):
             for name in _target_names(target):
                 self._define(name)
 
+    # Separate the annotated binding from its optional value. The annotation does not enforce a
+    # runtime type here.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None.
     def visit_AnnAssign(self, node: ast.AnnAssign):
         if node.value is not None:
             self.visit(node.value)
         for name in _target_names(node.target):
             self._define(name)
 
+    # Track the value and the target binding for a read-modify-write expression.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None.
     def visit_AugAssign(self, node: ast.AugAssign):
         self.visit(node.value)
         for name in _target_names(node.target):
             self._define(name)
 
+    # Make a walrus binding visible to subsequent expressions in this scope.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None.
     def visit_NamedExpr(self, node: ast.NamedExpr):
         self.visit(node.value)
         self._define(node.target.id)
 
+    # Use the iterable and target separately so the loop body sees its iteration variables.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None.
     def visit_For(self, node: ast.For | ast.AsyncFor):
         self.visit(node.iter)
         for name in _target_names(node.target):
@@ -1231,6 +1306,8 @@ class _PythonCollector(ast.NodeVisitor):
 
     visit_AsyncFor = visit_For
 
+    # Bind context manager aliases for the body that consumes them.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None.
     def visit_With(self, node: ast.With | ast.AsyncWith):
         for item in node.items:
             self.visit(item.context_expr)
@@ -1242,11 +1319,15 @@ class _PythonCollector(ast.NodeVisitor):
 
     visit_AsyncWith = visit_With
 
+    # Account for the optional exception alias in its handler.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None.
     def visit_ExceptHandler(self, node: ast.ExceptHandler):
         if node.name:
             self._define(node.name)
         self.generic_visit(node)
 
+    # Record names introduced by patterns before inspecting the corresponding case bodies.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None.
     def visit_Match(self, node: ast.Match):
         # Capture patterns bind names (case C(a): binds a); define
         # them before walking the case bodies so calls/uses there
@@ -1257,6 +1338,8 @@ class _PythonCollector(ast.NodeVisitor):
                 self._define(name)
         self.generic_visit(node)
 
+    # Account for the generator target when examining comprehension references.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None.
     def visit_comprehension(self, node: ast.comprehension):
         self.visit(node.iter)
         for name in _target_names(node.target):
@@ -1265,6 +1348,8 @@ class _PythonCollector(ast.NodeVisitor):
             self.visit(cond)
 
     # -- calls, config, SQL, API strings -----------------------------------
+    # Use the AST context to distinguish a reference from a binding.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None.
     def visit_Name(self, node: ast.Name):
         # A name that is LOADED anywhere is used there — including when
         # it is passed as a callback, stored in a dict, or assigned to
@@ -1275,10 +1360,15 @@ class _PythonCollector(ast.NodeVisitor):
             self.table.name_uses_by_file.setdefault(
                 self.file, set()).add(node.id)
 
+    # Use the callee form and its arguments to distinguish a direct call from a method or dynamic
+    # dispatch.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None.
     def visit_Call(self, node: ast.Call):
         self._record_call(node)
         self.generic_visit(node)
 
+    # Collect literal configuration keys for the project-wide R7 comparison.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None.
     def visit_Subscript(self, node: ast.Subscript):
         if (
             isinstance(node.value, ast.Name)
@@ -1292,6 +1382,9 @@ class _PythonCollector(ast.NodeVisitor):
             )
         self.generic_visit(node)
 
+    # Retain qualified references for later checks without treating every attribute as a
+    # module-level name.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None.
     def visit_Attribute(self, node: ast.Attribute):
         # ``module.func`` / ``obj.attr`` loads the attribute name too
         # (e.g. ``termui.hidden_prompt_func`` reads that function).
@@ -1309,14 +1402,18 @@ class _PythonCollector(ast.NodeVisitor):
             )
         self.generic_visit(node)
 
+    # Collect literal evidence for project checks without evaluating a source expression.
+    # Called by ast.NodeVisitor. Inputs: node. Returns None.
     def visit_Constant(self, node: ast.Constant):
         if isinstance(node.value, str) and id(node) not in self._docstring_ids:
             _scan_string_for_sql_and_api(node.value, self.file, node.lineno, self.table)
 
+    # Called by _collect_python_tree. Returns None. Updates instance state.
     def finish(self):
         self.table.variables[self.file] = self._defined
 
 
+# Called by build, _collect_python. Inputs: table, file, tree, profiler. Returns None.
 def _collect_python_tree(table: SymbolTable, file: str, tree: ast.Module,
                          profiler=None):
     """Collect symbols from an already-parsed Python tree.
@@ -1336,6 +1433,8 @@ def _collect_python_tree(table: SymbolTable, file: str, tree: ast.Module,
                      files=1)
 
 
+# Visit the Python tree and store a compact record that later rules can reuse.
+# Called by build. Inputs: table, file, text, profiler. Returns None.
 def _collect_python(table: SymbolTable, file: str, text: str, profiler=None):
     # Profiler buckets (no-op when profiler is None): "python_parsing"
     # is the ast.parse call itself, "ast_processing" is the collector
@@ -1485,6 +1584,7 @@ _JS_BINDING_FIELD = {
 }
 
 
+# Called by walk. Inputs: parent, node. Returns bool.
 def _js_identifier_is_binding(parent, node) -> bool:
     """True when JS *node* (an identifier) is bound by *parent*,
     rather than read there. See _JS_DEF_PARENT_TYPES above."""
@@ -1506,6 +1606,7 @@ def _js_identifier_is_binding(parent, node) -> bool:
     return bool(named) and named[0].id == node.id
 
 
+# Called by _js_param_info, _collect_js_regex. Inputs: body. Returns list[str].
 def _regex_destructure_names(body: str) -> list[str]:
     """Names bound by the inside of a ``{...}`` / ``[...]`` pattern
     in the regex fallback: ``{a, b: c, d = 1, ...e}`` binds ``a``,
@@ -1527,6 +1628,7 @@ def _regex_destructure_names(body: str) -> list[str]:
     return names
 
 
+# Called by build, _collect_js_tree_sitter. Inputs: table, file, text, profiler. Returns None.
 def _collect_js_regex(table: SymbolTable, file: str, text: str,
                       profiler=None):
     """Fallback JS/TS scan with regular expressions (no Tree-sitter).
@@ -1683,6 +1785,7 @@ def _collect_js_regex(table: SymbolTable, file: str, text: str,
                      (time.monotonic() - _regex_t0) * 1000.0, files=1)
 
 
+# Called by _add_js_function, _collect_js_regex. Inputs: text. Returns list[str].
 def _split_js_params(text: str) -> list[str]:
     """Split a JS parameter-list string on top-level commas.
 
@@ -1723,6 +1826,8 @@ def _split_js_params(text: str) -> list[str]:
     return [p for p in parts if p]
 
 
+# Called by _add_js_function, _collect_js_regex. Inputs: raw_params. Returns tuple[list[str], int,
+# bool, int].
 def _js_param_info(raw_params: list[str]) -> tuple[list[str], int, bool, int]:
     """Bound names, required count, varargs flag and positional count
     for a list of raw JS parameter strings.
@@ -1763,6 +1868,7 @@ def _js_param_info(raw_params: list[str]) -> tuple[list[str], int, bool, int]:
     return names, min_args, has_varargs, positional_count
 
 
+# Called by jsdoc_min_args, _collect_js_regex. Inputs: text, def_offset. Returns set[str].
 def _jsdoc_optional_params(text: str, def_offset: int) -> set[str]:
     """Parameter names a JSDoc block right before a definition marks
     optional: ``@param {string} [fieldName]`` (also
@@ -1801,6 +1907,7 @@ def _jsdoc_optional_params(text: str, def_offset: int) -> set[str]:
     return optional
 
 
+# Called by jsdoc_min_args, _collect_js_regex. Inputs: min_args, params, optional. Returns int.
 def _apply_jsdoc_optionality(min_args: int, params: list[str],
                              optional: set[str]) -> int:
     """Reduce a required-argument count by JSDoc-optional params."""
@@ -1809,6 +1916,7 @@ def _apply_jsdoc_optionality(min_args: int, params: list[str],
     return max(0, min_args - len(optional & set(params)))
 
 
+# Called by _collect_js_regex. Inputs: table, file, name, line, text, after_paren. Returns tuple.
 def _add_js_function(table, file, name, line, text, after_paren):
     depth = 1  # after_paren is just past the opening "("
     buf: list[str] = []
@@ -1840,6 +1948,7 @@ def _add_js_function(table, file, name, line, text, after_paren):
     return names, i + 1
 
 
+# Called by _collect_js_regex. Inputs: text, after_paren. Returns bool.
 def _js_signature_has_no_body(text: str, after_paren: int) -> bool:
     """True when a JS/TS function declaration has no body: after the
     parameter list (and any ``: return-type`` annotation) comes ``;``
@@ -1861,6 +1970,7 @@ _JS_IMPORT_BINDINGS_RE = re.compile(
 )
 
 
+# Called by walk, _collect_js_imports_and_strings. Inputs: statement_text. Returns list[str].
 def _js_import_binding_names(statement_text: str) -> list[str]:
     """Binding names an import statement brings into scope.
 
@@ -1888,6 +1998,7 @@ def _js_import_binding_names(statement_text: str) -> list[str]:
     return names
 
 
+# Called by walk, _collect_js_imports_and_strings. Inputs: statement_text. Returns list[str].
 def _js_import_source_names(statement_text: str) -> list[str]:
     """Original names a JS/TS import brings in, before any ``as`` alias.
 
@@ -1914,6 +2025,7 @@ def _js_import_source_names(statement_text: str) -> list[str]:
     return names
 
 
+# Called by _collect_js_imports_and_strings. Inputs: statement_text. Returns list[str].
 def _js_reexport_source_names(statement_text: str) -> list[str]:
     """Original names a re-export pulls from its source module.
 
@@ -1937,6 +2049,7 @@ def _js_reexport_source_names(statement_text: str) -> list[str]:
     return [n for n in names if re.fullmatch(r"[A-Za-z_$][\w$]*", n)]
 
 
+# Called by _collect_js_regex. Inputs: table, file, text. Returns None.
 def _collect_js_imports_and_strings(table: SymbolTable, file: str, text: str):
     for match in re.finditer(
         r"""import\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]""", text
@@ -1969,6 +2082,8 @@ def _collect_js_imports_and_strings(table: SymbolTable, file: str, text: str):
         _scan_string_for_sql_and_api(value, file, line, table)
 
 
+# Called by walk, _collect_js_imports_and_strings. Inputs: table, file, module, line, names,
+# source_names, is_reexport. Returns None.
 def _record_js_import(table: SymbolTable, file: str, module: str, line: int,
                       names: list[str] | None = None,
                       source_names: list[str] | None = None,
@@ -2024,11 +2139,14 @@ _JS_FUNCTION_NODE_TYPES = {
 }
 
 
+# Slice the original UTF-8 buffer by native byte offsets before decoding the selected lexeme.
+# Called by walk, visit. Inputs: node, text_bytes. Returns str.
 def _js_text(node, text_bytes: bytes) -> str:
     return text_bytes[node.start_byte:node.end_byte].decode(
         "utf-8", errors="replace")
 
 
+# Called by walk, _collect_js_tree_sitter. Inputs: func_node, text_bytes. Returns list[dict].
 def _js_param_positions(func_node, text_bytes: bytes) -> list[dict]:
     """One entry per positional parameter of a JS/TS function node:
     ``{name, required, rest, default_node}``. ``name`` is None for a
@@ -2090,6 +2208,8 @@ def _js_param_positions(func_node, text_bytes: bytes) -> list[dict]:
     return positions
 
 
+# Identify bindings needed to distinguish locally defined names from unresolved calls.
+# Called by walk, _collect_js_tree_sitter. Inputs: root, text_bytes. Returns set[str].
 def _js_scope_bindings(root, text_bytes: bytes) -> set[str]:
     """Names declared in *root*'s own scope (module or function body).
 
@@ -2105,6 +2225,7 @@ def _js_scope_bindings(root, text_bytes: bytes) -> set[str]:
     """
     names: set[str] = set()
 
+    # Called by visit. Inputs: value. Returns bool.
     def is_require_rooted(value) -> bool:
         """``require('m')`` or ``require('m').prop``: an import-like
         binding, not a local shadow — a call to it must stay
@@ -2121,6 +2242,9 @@ def _js_scope_bindings(root, text_bytes: bytes) -> set[str]:
         return func is not None and func.type == "identifier" \
             and _js_text(func, text_bytes) == "require"
 
+    # Traverse child records within the enclosing collector, preserving its scope and accumulated
+    # evidence.
+    # Called by visit_If, visit_Try. Inputs: node. Returns None.
     def visit(node):
         ntype = node.type
         if node is not root and ntype in _JS_FUNCTION_NODE_TYPES:
@@ -2166,6 +2290,7 @@ def _js_scope_bindings(root, text_bytes: bytes) -> set[str]:
     return names
 
 
+# Called by walk, cond_ok. Inputs: node, name, text_bytes.
 def _js_guard_polarity(node, name: str, text_bytes: bytes):
     """What *node* being true says about parameter *name*.
 
@@ -2231,6 +2356,7 @@ def _js_guard_polarity(node, name: str, text_bytes: bytes):
     return None
 
 
+# Called by _collect_js_tree_sitter. Inputs: body, name, text_bytes, pass_through_ok. Returns bool.
 def _js_param_uses_guarded(body, name: str, text_bytes: bytes,
                            pass_through_ok) -> bool:
     """True when every use of parameter *name* in *body* is guarded.
@@ -2248,10 +2374,12 @@ def _js_param_uses_guarded(body, name: str, text_bytes: bytes,
     the parameter is judged unguarded (it may run any time).
     """
 
+    # Called by walk, cond_ok. Inputs: node. Returns bool.
     def is_name(node) -> bool:
         return node.type == "identifier" \
             and _js_text(node, text_bytes) == name
 
+    # Called by walk. Inputs: node. Returns bool.
     def cond_ok(node) -> bool:
         """Uses inside a condition position: testing the parameter
         itself is safe; anything more is judged normally."""
@@ -2291,6 +2419,7 @@ def _js_param_uses_guarded(body, name: str, text_bytes: bytes,
                     return True
         return walk(node, False)
 
+    # Called by walk. Inputs: node. Returns bool.
     def exits(node) -> bool:
         """Statement definitely leaves the function (return/throw)."""
         if node.type in ("return_statement", "throw_statement"):
@@ -2300,6 +2429,9 @@ def _js_param_uses_guarded(body, name: str, text_bytes: bytes,
             return bool(named) and exits(named[-1])
         return False
 
+    # Traverse child records within the enclosing collector, preserving its scope and accumulated
+    # evidence.
+    # Called by cond_ok, __init__. Inputs: node, guarded. Returns bool.
     def walk(node, guarded: bool) -> bool:
         ntype = node.type
         if is_name(node):
@@ -2441,6 +2573,7 @@ def _js_param_uses_guarded(body, name: str, text_bytes: bytes,
     return walk(body, False)
 
 
+# Called by build. Inputs: table, file, text, profiler, tree. Returns None.
 def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str,
                             profiler=None, tree=None):
     """JS/TS collection using the Tree-sitter tree.
@@ -2472,11 +2605,13 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str,
     # 'ateElement(fixture)),\n'). Slice the bytes and decode instead.
     text_bytes = text.encode("utf-8", errors="replace")
 
+    # Called by walk. Inputs: node. Returns str.
     def node_text(node) -> str:
         return text_bytes[node.start_byte:node.end_byte].decode(
             "utf-8", errors="replace"
         )
 
+    # Called by walk. Inputs: node, params, min_args. Returns _apply_jsdoc_optionality result.
     def jsdoc_min_args(node, params, min_args):
         """min_args reduced by JSDoc-optional params (see
         _jsdoc_optional_params). Only the last few KB before the
@@ -2491,6 +2626,9 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str,
     # parameter pass after the walk (see _js_param_uses_guarded).
     js_func_nodes: list[tuple[FunctionDef, object]] = []
 
+    # Traverse child records within the enclosing collector, preserving its scope and accumulated
+    # evidence.
+    # Called by cond_ok, __init__. Inputs: node, current_func, parent, scopes. Returns None.
     def walk(node, current_func: FunctionDef | None = None,
              parent=None, scopes: tuple = ()):
         ntype = node.type
@@ -2809,7 +2947,11 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str,
     # see _js_scope_bindings), so a call to a module-local name is
     # locally_bound while a call to an imported function is not.
     module_scope = frozenset(
+        # Build module bindings before following calls so traversal order does not create a false
+        # unresolved reference.
         _js_scope_bindings(tree.root_node, text_bytes))
+    # The context retains the owning Tree throughout this walk. Persist facts, never borrowed
+    # native node handles.
     walk(tree.root_node, scopes=(module_scope,))
 
     # Guarded trailing parameters are optional by design (see
@@ -2825,6 +2967,8 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str,
             by_name.setdefault(funcdef.name, []).append(funcdef)
         effective = {id(fd): fd.min_args for fd, _n in js_func_nodes}
 
+        # Called by walk, _collect_js_tree_sitter. Inputs: callee, position, local_names. Returns
+        # bool.
         def pass_through_ok(callee: str, position: int,
                             local_names: set[str]) -> bool:
             if callee in local_names:
@@ -2886,6 +3030,7 @@ def _collect_js_tree_sitter(table: SymbolTable, file: str, text: str,
     table.variables[file] = defined | _JS_GLOBALS
 
 
+# Called by walk, visit. Inputs: node, text_bytes. Returns list[str].
 def _ts_pattern_bindings(node, text_bytes: bytes) -> list[str]:
     """Names bound by a Tree-sitter destructuring pattern node.
 
@@ -2899,6 +3044,7 @@ def _ts_pattern_bindings(node, text_bytes: bytes) -> list[str]:
     """
     bindings: list[str] = []
 
+    # Called by build, _ts_pattern_bindings. Inputs: n. Returns str.
     def text(n) -> str:
         return text_bytes[n.start_byte:n.end_byte].decode(
             "utf-8", errors="replace"
@@ -2937,6 +3083,7 @@ def _ts_pattern_bindings(node, text_bytes: bytes) -> list[str]:
     return bindings
 
 
+# Called by _ts_params, _js_param_positions. Inputs: node, text_bytes. Returns str | None.
 def _ts_param_name(node, text_bytes: bytes) -> str | None:
     """Name bound by one Tree-sitter parameter node.
 
@@ -2958,6 +3105,7 @@ def _ts_param_name(node, text_bytes: bytes) -> str | None:
     return None
 
 
+# Called by walk. Inputs: func_node, text_bytes. Returns tuple[list[str], int, bool, int].
 def _ts_params(func_node, text_bytes: bytes) -> tuple[list[str], int, bool, int]:
     """Parameter names, required count, varargs flag and POSITIONAL
     count of a function node.
@@ -2995,6 +3143,7 @@ def _ts_params(func_node, text_bytes: bytes) -> tuple[list[str], int, bool, int]
     has_varargs = False
     positional_count = 0
 
+    # Called by _ts_params. Inputs: node. Returns str.
     def ident_text(node) -> str:
         return text_bytes[node.start_byte:node.end_byte].decode(
             "utf-8", errors="replace"
@@ -3076,11 +3225,13 @@ _MANIFEST_PRUNE_DIRS = {
 }
 
 
+# Called by _requirement_name, _parse_pipfile_text. Inputs: name. Returns str.
 def _normalize_package_name(name: str) -> str:
     """PEP 503 normalisation: lower-case, runs of -_. become -."""
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
+# Called by _names_from_specs, _parse_setup_py_text. Inputs: spec. Returns str | None.
 def _requirement_name(spec: str) -> str | None:
     """Package name from one requirement spec, or None.
 
@@ -3103,6 +3254,7 @@ def _requirement_name(spec: str) -> str | None:
     return _normalize_package_name(match.group(0))
 
 
+# Called by walk, _discover_manifests. Inputs: rel. Returns bool.
 def _is_manifest_rel(rel: str) -> bool:
     path = Path(rel)
     if any(part in _MANIFEST_PRUNE_DIRS for part in path.parts[:-1]):
@@ -3117,10 +3269,14 @@ def _is_manifest_rel(rel: str) -> bool:
     return path.parent.name == "requirements" and name.endswith(".txt")
 
 
+# Called by _collect_declared_dependencies. Inputs: root, listed. Returns list[str].
 def _discover_manifests(root: Path, listed: list[str]) -> list[str]:
     """Manifest paths (relative POSIX) from the file list + a walk."""
     found = {Path(f).as_posix() for f in listed if _is_manifest_rel(f)}
     if root.is_dir():
+        # Traverse child records within the enclosing collector, preserving its scope and
+        # accumulated evidence.
+        # Called by cond_ok, __init__. Inputs: directory, depth. Returns None.
         def walk(directory: Path, depth: int) -> None:
             if depth > 8 or len(found) > 500:
                 return
@@ -3144,6 +3300,7 @@ def _discover_manifests(root: Path, listed: list[str]) -> list[str]:
     return sorted(found)
 
 
+# Called by _collect_declared_dependencies. Inputs: text. Returns tuple[set[str], list[str]].
 def _parse_requirements_text(text: str) -> tuple[set[str], list[str]]:
     """(declared names, -r/-c include paths) from a requirements file."""
     names: set[str] = set()
@@ -3175,6 +3332,7 @@ def _parse_requirements_text(text: str) -> tuple[set[str], list[str]]:
     return names, includes
 
 
+# Called by _parse_pipfile_text, _parse_lockfile_text. Inputs: text.
 def _toml_loads(text: str):
     """Parsed TOML dict, or None when no TOML parser is available."""
     try:
@@ -3190,6 +3348,7 @@ def _toml_loads(text: str):
         return None
 
 
+# Called by _parse_pyproject_text. Inputs: specs. Returns set[str].
 def _names_from_specs(specs) -> set[str]:
     names: set[str] = set()
     if isinstance(specs, (list, tuple)):
@@ -3201,6 +3360,7 @@ def _names_from_specs(specs) -> set[str]:
     return names
 
 
+# Called by _collect_declared_dependencies. Inputs: text. Returns set[str].
 def _parse_pyproject_text(text: str) -> set[str]:
     """Declared names from pyproject.toml (PEP 621 + poetry/uv/pdm)."""
     data = _toml_loads(text)
@@ -3256,6 +3416,7 @@ def _parse_pyproject_text(text: str) -> set[str]:
     return names
 
 
+# Called by _collect_declared_dependencies. Inputs: name, text. Returns set[str].
 def _parse_lockfile_text(name: str, text: str) -> set[str]:
     """Resolved package names from uv.lock / poetry.lock /
     Pipfile.lock — the full resolved set, transitive deps included."""
@@ -3282,6 +3443,8 @@ def _parse_lockfile_text(name: str, text: str) -> set[str]:
         r"^name\s*=\s*\"([^\"]+)\"", text, re.MULTILINE)}
 
 
+# Interpret pipfile text for the enclosing analysis pass.
+# Called by _collect_declared_dependencies. Inputs: text. Returns set[str].
 def _parse_pipfile_text(text: str) -> set[str]:
     data = _toml_loads(text)
     if data is None:
@@ -3294,6 +3457,8 @@ def _parse_pipfile_text(text: str) -> set[str]:
     return names
 
 
+# Interpret setup cfg text for the enclosing analysis pass.
+# Called by _collect_declared_dependencies. Inputs: text. Returns set[str].
 def _parse_setup_cfg_text(text: str) -> set[str]:
     import configparser
 
@@ -3320,6 +3485,7 @@ def _parse_setup_cfg_text(text: str) -> set[str]:
     return names
 
 
+# Called by _collect_declared_dependencies. Inputs: text. Returns set[str].
 def _parse_setup_py_text(text: str) -> set[str]:
     """Requirement specs inside install_requires / extras_require
     literals in setup.py. The file is read, never executed."""
@@ -3334,6 +3500,7 @@ def _parse_setup_py_text(text: str) -> set[str]:
     return names
 
 
+# Called by build. Inputs: table, root, listed. Returns None.
 def _collect_declared_dependencies(table: SymbolTable, root: Path,
                                    listed: list[str]) -> None:
     """Parse every dependency manifest under *root* into the table.
@@ -3522,6 +3689,7 @@ def declared_import_names(declared: set[str]) -> set[str]:
 # ---------------------------------------------------------------------------
 
 
+# Called by build. Inputs: table, root, files, texts. Returns None.
 def _collect_config_and_tables(table: SymbolTable, root: Path, files: list[str],
                                texts: dict[str, str | None] | None = None):
     """Collect config keys (config.json) and DB tables (*.sql).
@@ -3530,6 +3698,7 @@ def _collect_config_and_tables(table: SymbolTable, root: Path, files: list[str],
     come from the context instead of being re-read from disk;
     otherwise each file is read here, as before.
     """
+    # Called by _collect_config_and_tables. Inputs: rel. Returns str | None.
     def _text(rel: str) -> str | None:
         if texts is not None:
             return texts.get(rel)
@@ -3572,6 +3741,8 @@ def _collect_config_and_tables(table: SymbolTable, root: Path, files: list[str],
 # ---------------------------------------------------------------------------
 
 
+# Read the source evidence used by this analysis pass, keeping decoding policy local.
+# Called by build. Inputs: root, rel. Returns str | None.
 def _read_text(root: Path, rel: str) -> str | None:
     try:
         return (root / rel).read_text(encoding="utf-8", errors="replace")
@@ -3579,6 +3750,8 @@ def _read_text(root: Path, rel: str) -> str | None:
         return None
 
 
+# Called by scanner.scan and server._build_semantic. Inputs: root, files, all_files, profiler,
+# context. Returns SymbolTable.
 def build(root: str | Path, files, all_files=None, profiler=None,
           context=None) -> SymbolTable:
     """Build the whole-project symbol table for *files* under *root*.

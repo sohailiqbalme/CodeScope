@@ -1,3 +1,5 @@
+# Translates Quick, Standard or Deep into enabled tools, dependency checks and cache policy for
+# scanner, server and cli.
 """CodeScope — scan modes (speed programme, Phase 12).
 
 A scan runs in one of three modes:
@@ -155,6 +157,7 @@ DEEP_BYPASSED_CACHES: tuple[dict[str, str], ...] = (
 )
 
 
+# Called by is_full_audit, coverage_note. Inputs: mode. Returns str. Raises ValueError.
 def validate_mode(mode) -> str:
     """Normalise a mode string, or raise ValueError with a clear message."""
     if isinstance(mode, str) and mode.strip().lower() in SCAN_MODES:

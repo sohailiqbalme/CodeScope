@@ -1,3 +1,4 @@
+/** Maps browser requests, ZIP uploads and server JSON to typed job, finding and error objects used by App and the inspection views. */
 // CodeScope API client — talks to the FastAPI server on the same origin
 // under /api. Every call either returns parsed data or throws an ApiError
 // carrying the server's {error, detail, what_to_do} body (or a plain-words
@@ -9,12 +10,19 @@ export interface ApiErrorBody {
   what_to_do?: string;
 }
 
+/**
+ * Represents a failed request with status, explanation and recovery advice for ErrorPanel.
+ */
 export class ApiError extends Error {
   readonly status: number | null;
   readonly detail: string;
   readonly whatToDo: string;
   readonly raw: string;
 
+  /**
+   * Initialize the API error with status, user-facing recovery advice and raw diagnostic
+   * detail.
+   */
   constructor(
     message: string,
     opts: { status?: number | null; detail?: string; whatToDo?: string; raw?: string } = {},
@@ -446,6 +454,9 @@ export interface FindingsQueryParams {
   offset?: number;
 }
 
+/**
+ * Recover useful error detail when the server returns JSON or an unexpected response body.
+ */
 async function parseErrorBody(res: Response): Promise<ApiErrorBody> {
   try {
     const body = await res.json();
@@ -464,12 +475,18 @@ async function parseErrorBody(res: Response): Promise<ApiErrorBody> {
  *  (Caught by the real-backend paint check: the results screen showed
  *  0 for every severity because by_severity['high'] is undefined when
  *  the server sent 'High'.) */
+/**
+ * Map the API severity spelling to a consistent browser filter and badge key.
+ */
 function normalizeSeverity(raw: unknown): Severity {
   const s = String(raw ?? '').toLowerCase();
   if (s === 'critical' || s === 'high' || s === 'medium' || s === 'low') return s;
   return 'low';
 }
 
+/**
+ * Adapt one wire record to the display model without losing the index used by fix requests.
+ */
 function normalizeFinding(raw: Record<string, unknown>): Finding {
   return {
     ...(raw as unknown as Finding),
@@ -477,6 +494,9 @@ function normalizeFinding(raw: Record<string, unknown>): Finding {
   };
 }
 
+/**
+ * Adapt the complete server response before results, filters and counts share it.
+ */
 function normalizeResults(raw: Record<string, unknown>): ScanResults {
   const bySeverity: Record<string, number> = {};
   for (const [k, v] of Object.entries(
@@ -498,7 +518,13 @@ function normalizeResults(raw: Record<string, unknown>): ScanResults {
   };
 }
 
+/**
+ * Normalize both sides of the comparison so resolved and remaining rows use the same fields.
+ */
 function normalizeRescan(raw: Record<string, unknown>): RescanResponse {
+  /**
+   * Normalize each returned row and treat an absent comparison list as empty.
+   */
   const norm = (list: unknown) =>
     ((list as Record<string, unknown>[]) ?? []).map(normalizeFinding);
   return {
@@ -508,6 +534,10 @@ function normalizeRescan(raw: Record<string, unknown>): RescanResponse {
   };
 }
 
+/**
+ * Send the browser-owned body to FastAPI. JSON maps objects, arrays, numbers, booleans and
+ * null by value. Network or HTTP failures reject with ApiError.
+ */
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let res: Response;
   try {
@@ -534,10 +564,18 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  /**
+   * Check API availability without creating a scan.
+   * @returns A promise for the decoded response. Request errors reject with ApiError.
+   */
   health(): Promise<{ status: string }> {
     return request('/api/health');
   },
 
+  /**
+   * POST the URL and mode as JSON and return the queued job handle.
+   * @returns A promise for the decoded response. Request errors reject with ApiError.
+   */
   startGithubScan(url: string, mode: ScanMode = 'standard'): Promise<StartScanResponse> {
     return request('/api/scans', {
       method: 'POST',
@@ -546,6 +584,11 @@ export const api = {
     });
   },
 
+  /**
+   * POST the File and mode as multipart data. The browser supplies the boundary and the
+   * server owns the extracted copy.
+   * @returns A promise for the decoded response. Request errors reject with ApiError.
+   */
   startZipScan(file: File, mode: ScanMode = 'standard'): Promise<StartScanResponse> {
     const form = new FormData();
     form.append('file', file);
@@ -553,6 +596,11 @@ export const api = {
     return request('/api/scans', { method: 'POST', body: form });
   },
 
+  /**
+   * POST a sample identifier and mode as JSON. FastAPI validates them and returns a job
+   * identifier.
+   * @returns A promise for the decoded response. Request errors reject with ApiError.
+   */
   startSampleScan(sample: string, mode: ScanMode = 'standard'): Promise<StartScanResponse> {
     return request('/api/scans/sample', {
       method: 'POST',
@@ -561,6 +609,10 @@ export const api = {
     });
   },
 
+  /**
+   * Poll status using the server-issued identifier rather than repeating the submission.
+   * @returns A promise for the decoded response. Request errors reject with ApiError.
+   */
   getJob(jobId: string): Promise<Job> {
     return request(`/api/scans/${encodeURIComponent(jobId)}`);
   },
@@ -568,6 +620,11 @@ export const api = {
   /** Findings so far for a running scan (progressive results): the
    *  first page + counts. Returns 409 while the scan row does not
    *  exist yet — callers polling during a scan should retry. */
+  /**
+   * Request a page of findings as the writer commits them. A 409 means the scan row is not
+   * ready.
+   * @returns A promise for the decoded response. Request errors reject with ApiError.
+   */
   async getPartialFindings(
     jobId: string,
     limit = 10,
@@ -586,6 +643,10 @@ export const api = {
     return { ...(raw as unknown as PartialFindings), findings, by_severity: bySeverity };
   },
 
+  /**
+   * Fetch the completed report and normalize field values for the React views.
+   * @returns A promise for the decoded response. Request errors reject with ApiError.
+   */
   async getResults(jobId: string): Promise<ScanResults> {
     const raw = await request<Record<string, unknown>>(
       `/api/scans/${encodeURIComponent(jobId)}/results`,
@@ -601,6 +662,10 @@ export const api = {
    *  real anchor click (a blob URL that never lands is not a
    *  download). The filename comes from the server's
    *  Content-Disposition header. */
+  /**
+   * Request a filtered export and return browser-managed file data or an API error.
+   * @returns A promise for the decoded response. Request errors reject with ApiError.
+   */
   async exportScan(
     jobId: string,
     format: ExportFormat,
@@ -648,6 +713,10 @@ export const api = {
     URL.revokeObjectURL(url);
   },
 
+  /**
+   * Request the working-copy change by stable finding index.
+   * @returns A promise for the decoded response. Request errors reject with ApiError.
+   */
   applyFix(jobId: string, findingIndex: number): Promise<ApplyResponse> {
     return request(`/api/scans/${encodeURIComponent(jobId)}/apply`, {
       method: 'POST',
@@ -656,6 +725,10 @@ export const api = {
     });
   },
 
+  /**
+   * Request a comparison with the previous scan of this working copy.
+   * @returns A promise for the decoded response. Request errors reject with ApiError.
+   */
   async rescan(jobId: string): Promise<RescanResponse> {
     const raw = await request<Record<string, unknown>>(
       `/api/scans/${encodeURIComponent(jobId)}/rescan`,
@@ -664,6 +737,10 @@ export const api = {
     return normalizeRescan(raw);
   },
 
+  /**
+   * Signal cancellation and return the server’s current job state.
+   * @returns A promise for the decoded response. Request errors reject with ApiError.
+   */
   cancel(jobId: string): Promise<{ status: string }> {
     return request(`/api/scans/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' });
   },
@@ -671,6 +748,10 @@ export const api = {
   /* ---- 3D live analysis (Worker B) ---- */
 
   /** Cursor event stream: poll with after = last_event_id. */
+  /**
+   * Read the next page of ordered events after the supplied sequence number.
+   * @returns A promise for the decoded response. Request errors reject with ApiError.
+   */
   getEvents(jobId: string, after = 0, limit = 200): Promise<EventsResponse> {
     return request(
       `/api/scans/${encodeURIComponent(jobId)}/events?after=${after}&limit=${limit}`,
@@ -678,25 +759,46 @@ export const api = {
   },
 
   /** Full state snapshot (refresh recovery). */
+  /**
+   * Retrieve materialized file and stage state for refresh recovery.
+   * @returns A promise for the decoded response. Request errors reject with ApiError.
+   */
   getState(jobId: string): Promise<ScanState> {
     return request(`/api/scans/${encodeURIComponent(jobId)}/state`);
   },
 
+  /**
+   * Fetch the serialized AST for a relative file path. Native node pointers stay on the
+   * server.
+   * @returns A promise for the decoded response. Request errors reject with ApiError.
+   */
   getFileAst(jobId: string, filePath: string): Promise<AstResponse> {
     const encoded = filePath.split('/').map(encodeURIComponent).join('/');
     return request(`/api/scans/${encodeURIComponent(jobId)}/files/${encoded}/ast`);
   },
 
+  /**
+   * Load the selected file’s recorded stage history and finding count.
+   * @returns A promise for the decoded response. Request errors reject with ApiError.
+   */
   getFileDetails(jobId: string, filePath: string): Promise<FileDetails> {
     const encoded = filePath.split('/').map(encodeURIComponent).join('/');
     return request(`/api/scans/${encodeURIComponent(jobId)}/files/${encoded}`);
   },
 
+  /**
+   * Get graph nodes and edges, optionally limited to a project file.
+   * @returns A promise for the decoded response. Request errors reject with ApiError.
+   */
   getSemantic(jobId: string, file?: string): Promise<SemanticResponse> {
     const q = file ? `?file=${encodeURIComponent(file)}` : '';
     return request(`/api/scans/${encodeURIComponent(jobId)}/semantic${q}`);
   },
 
+  /**
+   * Send the filter and pagination fields without changing stored findings.
+   * @returns A promise for the decoded response. Request errors reject with ApiError.
+   */
   async queryFindings(
     jobId: string,
     params: FindingsQueryParams = {},
@@ -713,10 +815,18 @@ export const api = {
     return { ...(raw as unknown as FindingsQueryResponse), findings };
   },
 
+  /**
+   * Read review decisions attached to this job.
+   * @returns A promise for the decoded response. Request errors reject with ApiError.
+   */
   listFixes(jobId: string): Promise<{ job_id: string; fixes: FixRecord[] }> {
     return request(`/api/scans/${encodeURIComponent(jobId)}/fixes`);
   },
 
+  /**
+   * Request a change preview for review without applying it.
+   * @returns A promise for the decoded response. Request errors reject with ApiError.
+   */
   proposeFix(jobId: string, findingIndex: number): Promise<FixRecord> {
     return request(`/api/scans/${encodeURIComponent(jobId)}/fixes/${findingIndex}/propose`, {
       method: 'POST',
@@ -725,6 +835,11 @@ export const api = {
 
   /** Approve returns the fix record directly (unlike apply/verify,
    *  which wrap it in {fix: ...}); normalise both shapes here. */
+  /**
+   * Record permission for the proposed safe change. The server can reject an invalid
+   * transition.
+   * @returns A promise for the decoded response. Request errors reject with ApiError.
+   */
   async approveFix(jobId: string, findingIndex: number): Promise<{ fix: FixRecord }> {
     const raw = await request<Record<string, unknown>>(
       `/api/scans/${encodeURIComponent(jobId)}/fixes/${findingIndex}/approve`,
@@ -736,12 +851,20 @@ export const api = {
     return raw as unknown as { fix: FixRecord };
   },
 
+  /**
+   * Apply an approved record only to the isolated working copy.
+   * @returns A promise for the decoded response. Request errors reject with ApiError.
+   */
   applyFixRecord(jobId: string, findingIndex: number): Promise<{ fix: FixRecord }> {
     return request(`/api/scans/${encodeURIComponent(jobId)}/fixes/${findingIndex}/apply`, {
       method: 'POST',
     });
   },
 
+  /**
+   * Start the second analysis pass that checks whether the selected finding remains.
+   * @returns A promise for the decoded response. Request errors reject with ApiError.
+   */
   verifyFix(jobId: string, findingIndex: number): Promise<{ fix: FixRecord }> {
     return request(`/api/scans/${encodeURIComponent(jobId)}/fixes/${findingIndex}/verify`, {
       method: 'POST',
@@ -751,6 +874,10 @@ export const api = {
 
 /** Validate a GitHub repo URL before anything is sent. Returns the problem
  *  in plain words, or null when the URL looks right. */
+/**
+ * Return a local validation message for unsupported repository addresses before any request
+ * is sent.
+ */
 export function validateGithubUrl(raw: string): string | null {
   const url = raw.trim();
   if (!url) return 'Enter a GitHub repository URL to scan.';
@@ -770,6 +897,9 @@ export function validateGithubUrl(raw: string): string | null {
 /** Validate a ZIP file before upload. Returns the problem, or null. */
 export const MAX_ZIP_BYTES = 50 * 1024 * 1024; // 50 MB
 
+/**
+ * Reject missing, oversized or incorrectly named uploads before constructing multipart data.
+ */
 export function validateZipFile(file: File): string | null {
   const name = file.name.toLowerCase();
   if (!name.endsWith('.zip')) {
@@ -784,12 +914,18 @@ export function validateZipFile(file: File): string | null {
   return null;
 }
 
+/**
+ * Scale the byte count for a readable size label without changing the stored count.
+ */
 export function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
 
+/**
+ * Turn elapsed time into a compact duration for scan summaries.
+ */
 export function formatDuration(seconds: number): string {
   if (seconds < 60) return `${seconds.toFixed(1)}s`;
   const m = Math.floor(seconds / 60);

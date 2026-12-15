@@ -1,3 +1,5 @@
+# Converts stage durations, bytes, counters and process memory into the performance report returned
+# and saved by scanner.
 """CodeScope — real-time scan profiler (speed programme, Phase 2).
 
 A ``ScanProfiler`` records per-stage timings for one scan: wall time,
@@ -39,10 +41,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
+# Stamp records in UTC for comparison across requests and saved reports.
+# Called by report, __init__. Returns str.
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+# Called by add, stage. Returns int.
 def _peak_rss_kib() -> int:
     """Peak resident set size of this process, in KiB.
 
@@ -53,6 +58,7 @@ def _peak_rss_kib() -> int:
     matters for OOM risk.
     """
     if sys.platform == "win32":
+        # Windows exposes its peak working set in bytes. Reports use KiB on every platform.
         return psutil.Process().memory_info().peak_wset // 1024
     value = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     if sys.platform == "darwin":
@@ -60,6 +66,7 @@ def _peak_rss_kib() -> int:
     return int(value)
 
 
+# Used by stage.
 class _StageHandle:
     """Mutable record for one stage while it runs.
 
@@ -68,6 +75,7 @@ class _StageHandle:
     finished record on exit.
     """
 
+    # Inputs: name, started_offset_ms, meta. Returns None. Updates instance state.
     def __init__(self, name: str, started_offset_ms: float, **meta):
         self.name = name
         self.started_offset_ms = started_offset_ms
@@ -77,6 +85,8 @@ class _StageHandle:
         self.status = "ok"
         self.meta = dict(meta)
 
+    # Freeze timing and counts in the report format before the mutable stage handle is released.
+    # Called by stage. Inputs: duration_ms, peak_rss_kib. Returns dict.
     def to_record(self, duration_ms: float, peak_rss_kib: int) -> dict:
         record = {
             "name": self.name,
@@ -104,6 +114,7 @@ class ScanProfiler:
         report = profiler.report()
     """
 
+    # Inputs: scan_id, source. Returns None. Updates instance state.
     def __init__(self, scan_id: int | None = None, source: str = ""):
         self.scan_id = scan_id
         self.source = source
@@ -135,9 +146,12 @@ class ScanProfiler:
         self._total_findings = 0
 
     # ------------------------------------------------------------ timing
+    # Measure the stage start relative to the scan clock so independent spans can be ordered.
+    # Called by add, stage. Returns float.
     def _offset_ms(self) -> float:
         return (time.monotonic() - self._started_mono) * 1000.0
 
+    # Called by fingerprint. Inputs: name, meta. Yields records or a context handle.
     @contextmanager
     def stage(self, name: str, **meta):
         """Time one stage; yields a handle to record counts on."""
@@ -173,6 +187,8 @@ class ScanProfiler:
         self._stages.append(record)
         return record
 
+    # Inputs: name, duration_ms, files, n_bytes, findings, meta. Returns None. Updates instance
+    # state.
     def add(self, name: str, duration_ms: float, files: int = 0,
             n_bytes: int = 0, findings: int = 0, **meta) -> None:
         """Accumulate time/counts into a named sub-stage bucket.
@@ -209,6 +225,7 @@ class ScanProfiler:
                 bucket[key] = value
 
     # ------------------------------------------------------- fingerprinting
+    # Inputs: root, files. Returns dict[str, str]. Updates instance state.
     def fingerprint(self, root, files) -> dict[str, str]:
         """SHA-256 every file; record a ``fingerprinting`` stage.
 
@@ -242,6 +259,8 @@ class ScanProfiler:
         return result
 
     # ------------------------------------------------------------ totals
+    # Update only supplied aggregate counts so independent stages can contribute separately.
+    # Inputs: files, n_bytes, findings. Returns None. Updates instance state.
     def set_totals(self, files: int | None = None,
                    n_bytes: int | None = None,
                    findings: int | None = None) -> None:
@@ -253,6 +272,7 @@ class ScanProfiler:
             self._total_findings = findings
 
     # ------------------------------------------------------------ report
+    # Called by write_json. Returns dict.
     def report(self) -> dict:
         """The structured performance report (JSON-serialisable)."""
         stages = [dict(s) for s in self._stages]

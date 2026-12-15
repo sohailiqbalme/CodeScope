@@ -1,3 +1,4 @@
+/** Maps file states and station progress from LiveScanScreen to Three.js objects. Selection callbacks return file or station keys. */
 import { useEffect, useRef } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
@@ -115,6 +116,10 @@ const COLOR_CACHED = '#2dd4bf';
 const COLOR_PARTIAL = '#f59e0b';
 
 /** Deterministic 0..1 hash of a string (stable jitter per file). */
+/**
+ * Derive a repeatable fraction from a path so particles keep stable positions across
+ * renders.
+ */
 function hash01(input: string): number {
   let h = 2166136261;
   for (let i = 0; i < input.length; i++) {
@@ -124,6 +129,9 @@ function hash01(input: string): number {
   return ((h >>> 0) % 10000) / 10000;
 }
 
+/**
+ * Group by the first project directory and keep root files in a distinct cluster.
+ */
 function topFolder(filePath: string): string {
   const idx = filePath.indexOf('/');
   return idx === -1 ? '(project root)' : filePath.slice(0, idx);
@@ -131,6 +139,9 @@ function topFolder(filePath: string): string {
 
 type StationStatus = 'waiting' | 'running' | 'completed' | 'failed';
 
+/**
+ * Select the visual state of a station from observed stage and tool states.
+ */
 function stationStatus(key: string, stages: ProgressStage[], tools: JobTool[]): StationStatus {
   if (key === 'tools') {
     const sec = stages.find((s) => s.key === 'security');
@@ -154,6 +165,9 @@ function stationStatus(key: string, stages: ProgressStage[], tools: JobTool[]): 
  *  furthest completed per-file stage, halfway toward a running stage,
  *  at its failed stage when it failed, at the hub (5) when completed,
  *  drifting toward the hub while the scan runs and it bears findings. */
+/**
+ * Project completed and active stages onto the path and retain the failure flag for styling.
+ */
 function fileArcPosition(file: LiveFile, scanRunning: boolean): { t: number; failed: boolean } {
   const ss = file.stage_status ?? {};
   let furthest = -1;
@@ -174,6 +188,9 @@ function fileArcPosition(file: LiveFile, scanRunning: boolean): { t: number; fai
   return { t, failed: false };
 }
 
+/**
+ * Check both the overall state and individual stages so partial parse failures stay visible.
+ */
 function fileIsFailed(file: LiveFile): boolean {
   if (file.status === 'failed') return true;
   return Object.values(file.stage_status ?? {}).some((s) => s === 'failed');
@@ -182,6 +199,9 @@ function fileIsFailed(file: LiveFile): boolean {
 /** Particle colour by file state. Cached (teal) and
  *  partially-revalidated (amber) are distinct from plain completed
  *  (green); finding-bearing is purple only while the scan runs. */
+/**
+ * Choose the particle color from file status, cache reuse and finding evidence.
+ */
 function fileColorHex(file: LiveFile, scanRunning: boolean): string {
   if (fileIsFailed(file)) return COLOR_FAILED;
   if (file.cache_state === 'reused_from_cache') return COLOR_CACHED;
@@ -196,6 +216,9 @@ function fileColorHex(file: LiveFile, scanRunning: boolean): string {
 /** Files counted on a station's label: furthest completed per-file
  *  stage for the four compiler stations, files in the tools phase for
  *  the tools station, completed files at the normalization hub. */
+/**
+ * Count files associated with this station using their recorded per-stage state.
+ */
 function stationFileCount(key: string, files: LiveFile[]): number {
   if (key === 'normalization') {
     return files.filter((f) => f.status === 'completed').length;
@@ -220,6 +243,9 @@ function stationFileCount(key: string, files: LiveFile[]): number {
 }
 
 /** Interpolated point on the station arc for a float arc parameter. */
+/**
+ * Write the interpolated path position into a reusable vector to avoid per-frame allocation.
+ */
 function arcPoint(t: number, out: THREE.Vector3): THREE.Vector3 {
   const clamped = Math.max(0, Math.min(5, t));
   const i = Math.min(4, Math.floor(clamped));
@@ -234,6 +260,9 @@ function arcPoint(t: number, out: THREE.Vector3): THREE.Vector3 {
 /* Canvas labels                                                       */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Trace the rounded label background on the supplied canvas context before painting.
+ */
 function roundRectPath(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -251,6 +280,9 @@ function roundRectPath(
   ctx.closePath();
 }
 
+/**
+ * Paint station status and counts into the canvas used by the scene texture.
+ */
 function drawLabel(
   canvas: HTMLCanvasElement,
   title: string,
@@ -277,6 +309,9 @@ function drawLabel(
   ctx.fillText(subline, 26, 114, canvas.width - 52);
 }
 
+/**
+ * Create a canvas-backed label texture owned by the scene until teardown.
+ */
 function makeLabelTexture(
   title: string,
   subline: string,
@@ -299,6 +334,9 @@ function makeLabelTexture(
 /* Station structures                                                  */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Create a lit station material with configurable glow for the current display state.
+ */
 function stdMat(color: string, emissiveIntensity = 0.35): THREE.MeshStandardMaterial {
   return new THREE.MeshStandardMaterial({
     color,
@@ -309,6 +347,9 @@ function stdMat(color: string, emissiveIntensity = 0.35): THREE.MeshStandardMate
   });
 }
 
+/**
+ * Produce a shared visual base for the pipeline stations.
+ */
 function baseDisc(): THREE.Mesh {
   const disc = new THREE.Mesh(
     new THREE.CylinderGeometry(2.4, 2.6, 0.16, 40),
@@ -319,6 +360,9 @@ function baseDisc(): THREE.Mesh {
 }
 
 /** Invisible-but-raycastable hit volume for a station. */
+/**
+ * Provide a generous picking target and preserve its station key for raycasting.
+ */
 function hitVolume(stationKey: string): THREE.Mesh {
   const hit = new THREE.Mesh(
     new THREE.CylinderGeometry(2.9, 2.9, 5.5, 12),
@@ -329,6 +373,9 @@ function hitVolume(stationKey: string): THREE.Mesh {
   return hit;
 }
 
+/**
+ * Assemble the station meshes and return the group with any animated hub element.
+ */
 function buildStationGroup(station: StationInfo): { group: THREE.Group; hubOrbiter: THREE.Mesh | null } {
   const group = new THREE.Group();
   const color = station.color;
@@ -430,6 +477,9 @@ function buildStationGroup(station: StationInfo): { group: THREE.Group; hubOrbit
     }
     case 'tools': {
       // Two grouped tool blocks.
+      /**
+       * Build one station detail mesh in local coordinates.
+       */
       const block = (cx: number, shade: string, heights: number[]): void => {
         heights.forEach((h, i) => {
           const box = new THREE.Mesh(new THREE.BoxGeometry(0.7, h, 0.7), stdMat(shade, 0.4));
@@ -511,12 +561,18 @@ interface SceneRefs {
   sim: ParticleSim;
 }
 
+/**
+ * Release graphics resources owned by a material when its scene is replaced.
+ */
 function disposeMaterial(m: THREE.Material): void {
   const withMap = m as THREE.SpriteMaterial;
   if (withMap.map) withMap.map.dispose();
   m.dispose();
 }
 
+/**
+ * Traverse the detached object tree and release geometry and material resources.
+ */
 function disposeObject(obj: THREE.Object3D): void {
   obj.traverse((child) => {
     const mesh = child as THREE.Mesh;
@@ -537,6 +593,10 @@ const tmpRed = new THREE.Color(COLOR_FAILED);
 /* Component                                                           */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Maps file states and station progress from LiveScanScreen to Three.js objects. Selection
+ * callbacks return file or station keys.
+ */
 export default function LiveScene(props: LiveSceneProps) {
   const {
     files,
@@ -754,6 +814,9 @@ export default function LiveScene(props: LiveSceneProps) {
     sceneRef.current = refs;
 
     /* ---- Animation loop ---- */
+    /**
+     * Update camera and particle positions before scheduling the next visible frame.
+     */
     const animate = (): void => {
       if (refs.disposed) return;
       refs.rafId = requestAnimationFrame(animate);
@@ -862,10 +925,17 @@ export default function LiveScene(props: LiveSceneProps) {
     const pointer = new THREE.Vector2();
     let downX = 0;
     let downY = 0;
+    /**
+     * Remember the start of a gesture so camera drags can be distinguished from clicks.
+     */
     const onPointerDown = (e: PointerEvent): void => {
       downX = e.clientX;
       downY = e.clientY;
     };
+    /**
+     * Resolve a short pointer gesture against scene targets and notify the selection
+     * callbacks.
+     */
     const onPointerUp = (e: PointerEvent): void => {
       if (Math.hypot(e.clientX - downX, e.clientY - downY) > 6) return;
       const rect = renderer.domElement.getBoundingClientRect();
@@ -915,6 +985,9 @@ export default function LiveScene(props: LiveSceneProps) {
     renderer.domElement.addEventListener('pointerup', onPointerUp);
 
     /* ---- User grabbing the camera cancels a preset move ---- */
+    /**
+     * Yield camera control to the user when an orbit gesture begins.
+     */
     const onControlsStart = (): void => {
       refs.desiredCamPos = null;
       refs.desiredTarget = null;
@@ -922,6 +995,9 @@ export default function LiveScene(props: LiveSceneProps) {
     controls.addEventListener('start', onControlsStart);
 
     /* ---- Pause rendering while the tab is hidden ---- */
+    /**
+     * Suspend drawing for a hidden document and resume without creating a second frame loop.
+     */
     const onVisibility = (): void => {
       if (refs.disposed) return;
       if (document.hidden) {

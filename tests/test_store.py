@@ -1,8 +1,11 @@
+# Pytest regression coverage for models, store. Fixtures supply the inputs. Tests return no value
+# and report mismatches through assertions.
 """Store round-trip: a scan + findings survive SQLite and come back equal."""
 from codescope import store
 from codescope.models import Finding
 
 
+# Called by test_list_scans, test_store_round_trip. Inputs: over. Returns Finding result.
 def _finding(**over):
     base = dict(
         tool="codescope", rule_id="R1", category="error", severity="High",
@@ -14,6 +17,7 @@ def _finding(**over):
     return Finding(**base)
 
 
+# Check that store round trip.
 def test_store_round_trip(tmp_path):
     db = tmp_path / "test.db"
     conn = store.init_db(db)
@@ -34,6 +38,7 @@ def test_store_round_trip(tmp_path):
     conn.close()
 
 
+# Check that list scans.
 def test_list_scans(tmp_path):
     db = tmp_path / "test.db"
     conn = store.init_db(db)
@@ -49,6 +54,7 @@ def test_list_scans(tmp_path):
     conn.close()
 
 
+# Check that get missing scan returns none.
 def test_get_missing_scan_returns_none(tmp_path):
     conn = store.init_db(tmp_path / "test.db")
     assert store.get_scan(conn, 9999) is None

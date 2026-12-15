@@ -1,3 +1,4 @@
+/** Requests a selected file tree from api.ts. Shows matching nodes, source lines and parse errors for the current scan. */
 import { useEffect, useMemo, useState } from 'react';
 import { api, ApiError } from '../api';
 import type { AstNode, AstResponse, LiveFile } from '../api';
@@ -12,6 +13,9 @@ interface AstExplorerProps {
 
 const AST_LANGUAGES = ['.py', '.js', '.jsx', '.ts', '.tsx'];
 
+/**
+ * Identify the parser behind the tree so users can interpret its node names.
+ */
 function parserLabel(language: string | null): string {
   const lang = (language ?? '').toLowerCase();
   if (lang === 'python') return 'Python ast';
@@ -19,6 +23,9 @@ function parserLabel(language: string | null): string {
   return 'No parser for this language';
 }
 
+/**
+ * Choose an inspectable source when navigation did not provide a specific file.
+ */
 function defaultFile(files: LiveFile[], initialFile?: string | null): string | null {
   if (initialFile && files.some((f) => f.file_path === initialFile)) return initialFile;
   const parsed = files.find((f) =>
@@ -27,6 +34,9 @@ function defaultFile(files: LiveFile[], initialFile?: string | null): string | n
   return parsed?.file_path ?? files[0]?.file_path ?? null;
 }
 
+/**
+ * Count nested nodes recursively to label a collapsed subtree.
+ */
 function countDescendants(node: AstNode): number {
   let n = 1;
   for (const child of node.children ?? []) n += countDescendants(child);
@@ -34,6 +44,9 @@ function countDescendants(node: AstNode): number {
 }
 
 /** Does this subtree contain a node whose type matches the query? */
+/**
+ * Keep ancestors of search hits visible so the path to a matching node remains navigable.
+ */
 function subtreeMatches(node: AstNode, q: string): boolean {
   if (node.type.toLowerCase().includes(q)) return true;
   return (node.children ?? []).some((c) => subtreeMatches(c, q));
@@ -48,6 +61,10 @@ interface TreeNodeProps {
   onSelect: (path: string[], node: AstNode) => void;
 }
 
+/**
+ * Render one node and its visible children recursively, preserving selection and expansion
+ * callbacks.
+ */
 function TreeNode({ node, path, depth, search, selectedPath, onSelect }: TreeNodeProps) {
   const q = search.trim().toLowerCase();
   const matches = q !== '' && node.type.toLowerCase().includes(q);
@@ -108,6 +125,10 @@ function TreeNode({ node, path, depth, search, selectedPath, onSelect }: TreeNod
   );
 }
 
+/**
+ * Requests a selected file tree from api.ts. Shows matching nodes, source lines and parse
+ * errors for the current scan.
+ */
 export default function AstExplorer({ jobId, files, initialFile, onClose }: AstExplorerProps) {
   const [selectedFile, setSelectedFile] = useState<string | null>(() =>
     defaultFile(files, initialFile),
@@ -166,6 +187,9 @@ export default function AstExplorer({ jobId, files, initialFile, onClose }: AstE
 
   const nodeTotal = ast?.tree ? countDescendants(ast.tree) : 0;
 
+  /**
+   * Update the detail pane for the chosen record without re-running the scan.
+   */
   function handleSelect(path: string[], node: AstNode) {
     setSelectedPath(path.join(' > '));
     setSelectedNode(node);

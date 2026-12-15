@@ -1,3 +1,5 @@
+# Turns Python source into tokens or an AST and JS/TS source into native Tree-sitter trees. Scan
+# context and the explorer consume trees and diagnostics.
 """CodeScope parsing stage — tokens and syntax trees (lexer + parser).
 
 Python files are parsed with the stdlib :mod:`ast` and :mod:`tokenize`
@@ -42,6 +44,7 @@ def tree_sitter_status() -> str:
     return "tree-sitter available"
 
 
+# Called by standalone lexer demo and parser tests. Inputs: text. Returns list[str].
 def tokenize_python(text: str) -> list[str]:
     """Return the token strings of Python *text* (lexer stage).
 
@@ -49,6 +52,8 @@ def tokenize_python(text: str) -> list[str]:
     out; what remains is the meaningful token stream. On a tokenize
     error the tokens collected so far are returned.
     """
+    # The tokenizer owns lexical state. Filtering trivia here keeps punctuation and operators
+    # visible to the standalone demo.
     tokens: list[str] = []
     skip = {
         tokenize.ENDMARKER,
@@ -68,6 +73,8 @@ def tokenize_python(text: str) -> list[str]:
     return tokens
 
 
+# Called by scan_context.build_scan_context and parse_file. Inputs: path, text. Returns
+# tuple[ast.Module | None, str | None].
 def parse_python(path: str | Path, text: str) -> tuple[ast.Module | None, str | None]:
     """Parse Python *text* into an AST.
 
@@ -76,6 +83,8 @@ def parse_python(path: str | Path, text: str) -> tuple[ast.Module | None, str | 
     ``"SyntaxError at line 3: expected ':'"``. Never raises for bad code.
     """
     try:
+        # CPython resolves grammar and operator precedence. AST construction does not import or
+        # execute the submitted module.
         tree = ast.parse(text, filename=str(path))
     except SyntaxError as exc:
         line = exc.lineno or 0
@@ -85,6 +94,7 @@ def parse_python(path: str | Path, text: str) -> tuple[ast.Module | None, str | 
     return tree, None
 
 
+# Called by parse_js. Inputs: kind.
 def _load_js_language(kind: str):
     """Load a Tree-sitter Language object for *kind* ('js', 'ts', 'tsx').
 
@@ -93,6 +103,8 @@ def _load_js_language(kind: str):
     (and records the reason) when the language package is missing.
     """
     global _JS_LOAD_ERROR
+    # Keep the Python Language wrapper alive for reuse. The grammar wheel owns its static native
+    # language descriptor.
     if kind in _JS_LANGUAGES:
         return _JS_LANGUAGES[kind]
     lang = None
@@ -107,6 +119,8 @@ def _load_js_language(kind: str):
             # regex scan and `console.log(...)` was misread as a bare
             # `log(...)` call, a false R1). Try the old name first, then
             # the current one.
+            # The installed extension returns a PyCapsule. Language wraps the descriptor without a
+            # manual free in CodeScope.
             lang = Language(_call_language_fn(ts_js, ("language_javascript", "language")))
         elif kind == "ts":
             import tree_sitter_typescript as ts_ts  # type: ignore[import]
@@ -123,6 +137,7 @@ def _load_js_language(kind: str):
     return lang
 
 
+# Called by _load_js_language. Inputs: module, names. Returns fn result. Raises AttributeError.
 def _call_language_fn(module, names: tuple[str, ...]):
     """Call the first available language factory on *module*.
 
@@ -139,6 +154,7 @@ def _call_language_fn(module, names: tuple[str, ...]):
     )
 
 
+# Called by parse_js. Inputs: node, depth.
 def _first_error_line(node, depth: int = 0):
     """Line number (1-based) of the first ERROR node under *node*."""
     if node.type == "ERROR":
@@ -167,6 +183,8 @@ def _first_error_line(node, depth: int = 0):
 _TS_TYPE_STAR_EXPORT_RE = re.compile(r"\b(export\s+)type(\s+\*)")
 
 
+# Blank the type marker in a star re-export so the installed grammar can preserve source positions.
+# Called by parse_js. Inputs: text. Returns str.
 def _blank_ts_type_star_exports(text: str) -> str:
     return _TS_TYPE_STAR_EXPORT_RE.sub(
         lambda m: m.group(1) + " " * 4 + m.group(2), text)
@@ -195,7 +213,10 @@ _TS_IMPORT_TYPE_RE = re.compile(
     r"(?P<call>import\s*\(\s*(?P<quote>['\"])[^'\"]*(?P=quote)\s*\))")
 
 
+# Mask unsupported import type queries before TS parsing while retaining ordinary dynamic imports.
+# Called by parse_js. Inputs: text. Returns str.
 def _blank_ts_import_types(text: str) -> str:
+    # Inputs: match. Returns str.
     def replace(match: re.Match) -> str:
         call = match.group("call")
         # Same-length identifier: ``import("./x")`` -> ``Ixxxxxxx``.
@@ -204,6 +225,7 @@ def _blank_ts_import_types(text: str) -> str:
     return _TS_IMPORT_TYPE_RE.sub(replace, text)
 
 
+# Called by scan_context.build_scan_context and parse_file. Inputs: path, text. Returns tuple.
 def parse_js(path: str | Path, text: str):
     """Parse JavaScript / TypeScript *text* with Tree-sitter.
 
@@ -229,10 +251,14 @@ def parse_js(path: str | Path, text: str):
         # blanked length-preservingly.
         text = _blank_ts_import_types(_blank_ts_type_star_exports(text))
     try:
+        # The binding borrows the encoded bytes during parsing. The returned Tree wrapper manages
+        # the native tree and node lifetime.
         parser = Parser(lang)
         tree = parser.parse(text.encode("utf-8", errors="replace"))
     except Exception as exc:
         return None, f"Tree-sitter parse failed for {path}: {exc}"
+    # Keep recoverable trees inspectable. Tree-sitter rows start at zero while user diagnostics
+    # start at one.
     root = tree.root_node
     if root.has_error:
         line = _first_error_line(root) or 0
@@ -240,6 +266,7 @@ def parse_js(path: str | Path, text: str):
     return tree, None
 
 
+# Called by server.get_file_ast and standalone parser callers. Inputs: path, text.
 def parse_file(path: str | Path, text: str):
     """Dispatch to the right parser by file extension.
 

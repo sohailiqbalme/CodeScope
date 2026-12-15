@@ -1,3 +1,5 @@
+# Matches manifest dependencies with source usage and registry metadata. Produces F1 findings and
+# coverage warnings for scanner.
 """CodeScope — future-error dependency checks (F1).
 
 Parses dependency manifests, checks each pinned dependency against its
@@ -72,6 +74,7 @@ IMPORT_ALIASES = {
 STALE_YEARS = 2  # no release in >2 years counts as stale (Low signal)
 
 
+# Called by add, pypi_info. Inputs: name. Returns str.
 def _norm(name: str) -> str:
     """Normalise a package name for comparison (PEP 503 style)."""
     return re.sub(r"[-_.]+", "-", name).lower()
@@ -102,6 +105,7 @@ def _norm(name: str) -> str:
 # are not the registry package at all and produce no F1 finding.
 
 
+# Called by __init__, _registry_lookup_for. Inputs: manifest. Returns str | None.
 def _ecosystem_for_manifest(manifest: str) -> str | None:
     name = (manifest or "").lower()
     if name == "package.json":
@@ -130,6 +134,7 @@ _NON_REGISTRY_PREFIXES = (
 )
 
 
+# Called by __init__, _spec_allows. Inputs: spec. Returns bool.
 def _is_non_registry_spec(spec: str | None) -> bool:
     if not spec:
         return False
@@ -137,6 +142,7 @@ def _is_non_registry_spec(spec: str | None) -> bool:
     return lowered.startswith(_NON_REGISTRY_PREFIXES) or "://" in lowered
 
 
+# Called by _major_of, _spec_allows. Inputs: version. Returns tuple[int, ...].
 def _version_parts(version: str | None) -> tuple[int, ...]:
     """Numeric release components of a version ("v1.2.3-rc1" -> (1,2,3))."""
     if not version:
@@ -151,6 +157,7 @@ def _version_parts(version: str | None) -> tuple[int, ...]:
     return tuple(int(p) for p in m.group(1).split("."))
 
 
+# Called by _cmp_versions. Inputs: version. Returns tuple[int, int].
 def _version_stage(version: str | None) -> tuple[int, int]:
     """(stage_rank, stage_number): dev < alpha < beta < rc < final < post."""
     if not version:
@@ -179,6 +186,8 @@ def _version_stage(version: str | None) -> tuple[int, int]:
     return (4, 0)
 
 
+# Normalize time values for consistent age comparisons.
+# Called by _cmp_versions. Inputs: version. Returns int.
 def _epoch(version: str | None) -> int:
     if version and "!" in str(version):
         head = str(version).split("!", 1)[0].strip()
@@ -187,6 +196,7 @@ def _epoch(version: str | None) -> int:
     return 0
 
 
+# Called by _spec_allows, _versions_equal. Inputs: a, b. Returns int.
 def _cmp_versions(a: str | None, b: str | None) -> int:
     """-1/0/1 version comparison with zero-padding (1.0 == 1.0.0)."""
     if _epoch(a) != _epoch(b):
@@ -203,10 +213,12 @@ def _cmp_versions(a: str | None, b: str | None) -> int:
     return 0
 
 
+# Called by _findings_for_dep, _maven_range_allows. Inputs: a, b. Returns bool.
 def _versions_equal(a: str | None, b: str | None) -> bool:
     return bool(a and b) and _cmp_versions(a, b) == 0
 
 
+# Called by _major_behind. Inputs: version. Returns int | None.
 def _major_of(version: str | None) -> int | None:
     parts = _version_parts(version)
     return parts[0] if parts else None
@@ -218,6 +230,7 @@ _COMPARATOR_RE = re.compile(
     r"(v?\d[0-9A-Za-z.\-+!]*?(?:\.\*)?|\*|x|X)\s*$")
 
 
+# Called by _spec_allows, _spec_is_exact. Inputs: spec, ecosystem. Returns list[str].
 def _split_comparators(spec: str, ecosystem: str | None) -> list[str]:
     """Comparator tokens of one AND-set (no ``||`` alternatives)."""
     text = spec.strip().strip("()")
@@ -231,6 +244,7 @@ def _split_comparators(spec: str, ecosystem: str | None) -> list[str]:
     return [t for t in re.split(r"[\s,]+", text) if t]
 
 
+# Called by _comparator_allows. Inputs: parts, precision. Returns tuple[int, ...].
 def _caret_upper(parts: tuple[int, ...], precision: int) -> tuple[int, ...]:
     """Exclusive upper bound of a caret range (^1.2.3 -> 2.0.0,
     ^0.2.3 -> 0.3.0, ^0.0.3 -> 0.0.4, ^0.0 -> 0.1.0, ^0 -> 1.0.0)."""
@@ -245,6 +259,7 @@ def _caret_upper(parts: tuple[int, ...], precision: int) -> tuple[int, ...]:
     return tuple(padded[:idx + 1] + [0] * (2 - idx))
 
 
+# Called by _comparator_allows. Inputs: parts, precision, ecosystem. Returns tuple[int, ...].
 def _tilde_upper(parts: tuple[int, ...], precision: int,
                  ecosystem: str | None) -> tuple[int, ...]:
     """Exclusive upper bound of a tilde/pessimistic/compatible range.
@@ -266,12 +281,14 @@ def _tilde_upper(parts: tuple[int, ...], precision: int,
     return tuple(padded[:idx + 1] + [0] * (2 - idx))
 
 
+# Called by _spec_allows, _comparator_allows. Inputs: prefix, version. Returns bool.
 def _prefix_matches(prefix: tuple[int, ...], version: str) -> bool:
     parts = _version_parts(version)
     padded = parts + (0,) * (len(prefix) - len(parts))
     return padded[:len(prefix)] == prefix
 
 
+# Called by _spec_allows. Inputs: token, ecosystem, version. Returns bool | None.
 def _comparator_allows(token: str, ecosystem: str | None,
                        version: str) -> bool | None:
     """True/False if one comparator allows *version*, None if unknown."""
@@ -340,6 +357,7 @@ def _comparator_allows(token: str, ecosystem: str | None,
     return cmp_base == 0
 
 
+# Called by _spec_allows. Inputs: spec, version. Returns bool | None.
 def _maven_range_allows(spec: str, version: str) -> bool | None:
     """Maven interval notation: [1.0,2.0), (,1.0], [1.2], ..."""
     m = re.fullmatch(r"\s*([\[\(])\s*([^,\]\)]*)\s*"
@@ -360,6 +378,8 @@ def _maven_range_allows(spec: str, version: str) -> bool | None:
     return True
 
 
+# Called by _apply_lockfile, parse_manifests. Inputs: spec, ecosystem, version. Returns bool |
+# None.
 def _spec_allows(spec: str | None, ecosystem: str | None,
                  version: str | None) -> bool | None:
     """Does the declared spec allow *version*? None = cannot tell.
@@ -417,6 +437,7 @@ def _spec_allows(spec: str | None, ecosystem: str | None,
     return False
 
 
+# Called by __init__. Inputs: spec, ecosystem. Returns bool.
 def _spec_is_exact(spec: str | None, ecosystem: str | None) -> bool:
     """True only when the spec names one exact version.
 
@@ -456,6 +477,7 @@ def _spec_is_exact(spec: str | None, ecosystem: str | None) -> bool:
     return False
 
 
+# Called by add, parse_pom. Inputs: spec. Returns str | None.
 def _spec_floor_version(spec) -> str | None:
     """Floor/base version named by a spec, or None.
 
@@ -519,6 +541,7 @@ _SECTION_KEYWORDS = (
 )
 
 
+# Called by _section_scope. Inputs: comment. Returns bool.
 def _is_section_header(comment: str) -> bool:
     """True for a short title-like comment ("# Packaging",
     "# Release tools:"), as opposed to an explanatory sentence.
@@ -534,6 +557,7 @@ def _is_section_header(comment: str) -> bool:
     return 1 <= len(re.findall(r"[A-Za-z0-9]+", text)) <= 4
 
 
+# Called by parse_requirements. Inputs: comment, current, default. Returns str.
 def _section_scope(comment: str, current: str,
                    default: str = "runtime") -> str:
     """Scope after a requirements comment line.
@@ -557,6 +581,7 @@ def _section_scope(comment: str, current: str,
     return current
 
 
+# Called by parse_requirements. Inputs: filename. Returns str.
 def _filename_scope(filename: str) -> str:
     lowered = filename.lower()
     if "test" in lowered:
@@ -568,6 +593,7 @@ def _filename_scope(filename: str) -> str:
     return "runtime"
 
 
+# Called by parse_pyproject. Inputs: group. Returns str.
 def _group_scope(group: str) -> str:
     """Scope of a dependency-group / extra name (docs/tests/dev/...)."""
     lowered = (group or "").lower()
@@ -578,6 +604,7 @@ def _group_scope(group: str) -> str:
     return "dev"
 
 
+# Used by add, parse_pom.
 class Dependency:
     """One dependency declared in a manifest file.
 
@@ -591,6 +618,8 @@ class Dependency:
     latest release.
     """
 
+    # Inputs: name, version, manifest, line, rel, scope, spec, exact, resolved_version,
+    # non_registry, scope_label. Returns None. Updates instance state.
     def __init__(self, name: str, version: str | None, manifest: str,
                  line: int = 0, rel: str | None = None,
                  scope: str = "runtime", spec: str | None = None,
@@ -656,6 +685,8 @@ class Dependency:
             return f"declared as '{self.spec}'"
         return "declared without a version constraint"
 
+    # Provide a diagnostic representation without changing the analysis state.
+    # Called by Python protocol. Returns str.
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
         return f"Dependency({self.name!r}, {self.version!r}, {self.manifest!r})"
 
@@ -674,6 +705,7 @@ _REQ_RE = re.compile(
 )
 
 
+# Called by parse_pom, parse_cargo. Inputs: path. Returns list[str].
 def _read_lines(path: Path) -> list[str]:
     try:
         return path.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -682,6 +714,7 @@ def _read_lines(path: Path) -> list[str]:
         return []
 
 
+# Called by _load_json_manifest. Inputs: text. Returns tuple. Raises ValueError.
 def _parse_json_with_key_lines(text: str):
     """Parse JSON, also returning ``{key_path: line}`` for every
     object key (1-based line of the key itself).
@@ -700,17 +733,20 @@ def _parse_json_with_key_lines(text: str):
     line = 1
     end = len(text)
 
+    # Called by skip_ws, parse_value. Inputs: to. Returns None.
     def advance(to: int) -> None:
         nonlocal pos, line
         line += text.count("\n", pos, to)
         pos = to
 
+    # Called by parse_value, _parse_json_with_key_lines. Returns None.
     def skip_ws() -> None:
         p = pos
         while p < end and text[p] in " \t\r\n":
             p += 1
         advance(p)
 
+    # Called by _parse_json_with_key_lines. Inputs: path. Returns obj. Raises ValueError.
     def parse_value(path: tuple):
         skip_ws()
         if pos >= end:
@@ -772,6 +808,7 @@ def _parse_json_with_key_lines(text: str):
     return data, key_lines
 
 
+# Called by parse_composer, parse_package_json. Inputs: path. Returns tuple.
 def _load_json_manifest(path: Path):
     """``(data, key_lines)`` for a JSON manifest, or ``(None, {})``
     when it cannot be parsed (warning logged, as before)."""
@@ -793,6 +830,7 @@ def _load_json_manifest(path: Path):
     return data, key_lines
 
 
+# Called by flush. Inputs: text. Returns tuple[str, ...].
 def _toml_split_key(text: str) -> tuple[str, ...]:
     """Dotted TOML key/header path -> segments, honouring quoted
     segments (``target.'cfg(unix)'.dependencies``)."""
@@ -821,6 +859,7 @@ def _toml_split_key(text: str) -> tuple[str, ...]:
     return tuple(s for s in segments if s != "")
 
 
+# Called by flush, _toml_positions. Inputs: line. Returns str.
 def _toml_code_part(line: str) -> str:
     """A TOML line with any ``#`` comment outside strings removed."""
     quote: str | None = None
@@ -839,6 +878,7 @@ def _toml_code_part(line: str) -> str:
     return line
 
 
+# Called by _toml_positions. Inputs: code. Returns int.
 def _toml_bracket_delta(code: str) -> int:
     """Net ``[``/``{`` minus ``]``/``}`` outside strings."""
     delta = 0
@@ -860,6 +900,7 @@ def _toml_bracket_delta(code: str) -> int:
     return delta
 
 
+# Called by parse_cargo, parse_pyproject. Inputs: lines. Returns dict.
 def _toml_positions(lines: list[str]) -> dict:
     """Structural positions in a TOML document.
 
@@ -880,6 +921,7 @@ def _toml_positions(lines: list[str]) -> dict:
     depth = 0
     triple: str | None = None
 
+    # Called by _toml_positions. Returns None.
     def flush() -> None:
         nonlocal table
         if not pending:
@@ -937,6 +979,7 @@ def _toml_positions(lines: list[str]) -> dict:
     return {"headers": headers, "assignments": assignments}
 
 
+# Called by parse_pyproject. Inputs: statement, start_line. Returns tokens.
 def _toml_string_tokens(statement: str, start_line: int):
     """``[(value, line)]`` for every string literal in a TOML
     statement, in document order (array elements keep their own
@@ -979,6 +1022,7 @@ def _toml_string_tokens(statement: str, start_line: int):
     return tokens
 
 
+# Called by parse_cargo. Inputs: positions, table_path, name. Returns int.
 def _toml_declaration_line(positions: dict, table_path: tuple,
                            name: str) -> int:
     """Line where *name* is declared in the table at *table_path*:
@@ -1009,6 +1053,7 @@ def _toml_declaration_line(positions: dict, table_path: tuple,
     return best
 
 
+# Called by parse_pom. Inputs: lines. Returns list[tuple[str, int]].
 def _pom_dependency_lines(lines: list[str]) -> list[tuple[str, int]]:
     """``[(artifactId, line)]`` for every ``<dependency>`` block in
     document order, the line of its own ``<artifactId>`` tag.
@@ -1153,6 +1198,7 @@ def parse_pom(path: Path) -> list[Dependency]:
                       else [])
     }
 
+    # Called by parse_pom. Inputs: value. Returns str | None.
     def _resolve(value: str | None) -> str | None:
         if not value:
             return None
@@ -1166,6 +1212,7 @@ def parse_pom(path: Path) -> list[Dependency]:
     block_lines = _pom_dependency_lines(lines)
     block_pos = 0
 
+    # Called by add, parse_pom. Inputs: artifact. Returns int.
     def declaration_line(artifact: str) -> int:
         nonlocal block_pos
         for i in range(block_pos, len(block_lines)):
@@ -1226,6 +1273,7 @@ def parse_go_mod(path: Path) -> list[Dependency]:
     return deps
 
 
+# Called by parse_cargo, parse_pyproject. Inputs: path. Returns dict.
 def _load_toml(path: Path) -> dict:
     """Parse a TOML file, returning {} (with a warning) on failure."""
     try:
@@ -1237,6 +1285,7 @@ def _load_toml(path: Path) -> dict:
         return {}
 
 
+# Called by add. Inputs: req. Returns tuple[str, str | None, bool].
 def _pep508_parts(req: str) -> tuple[str, str | None, bool]:
     """(name, spec, non_registry) from a PEP 508 requirement string.
 
@@ -1289,6 +1338,7 @@ def parse_pyproject(path: Path) -> list[Dependency]:
         token_queues.setdefault(assign_path, []).extend(
             _toml_string_tokens(statement, line))
 
+    # Called by add, parse_pom. Inputs: req, assign_path. Returns int.
     def declaration_line(req: str, assign_path: tuple) -> int:
         # Exact array assignment first, then a parent assignment
         # (inline-table form: optional-dependencies = {docs = [...]}).
@@ -1300,6 +1350,7 @@ def parse_pyproject(path: Path) -> list[Dependency]:
                     return line
         return assignment_lines.get(assign_path, 0)
 
+    # Called by record, walk_deps. Inputs: req, scope, assign_path. Returns None.
     def add(req, scope, assign_path):
         if not isinstance(req, str):
             return
@@ -1326,6 +1377,7 @@ def parse_pyproject(path: Path) -> list[Dependency]:
     return deps
 
 
+# Called by parse_cargo. Inputs: data. Returns list[tuple[dict, str, tuple]].
 def _toml_dependency_tables(data: dict) -> list[tuple[dict, str, tuple]]:
     """Every ``dependencies`` / ``dev-dependencies`` /
     ``build-dependencies`` table in a TOML document, at any depth
@@ -1336,6 +1388,9 @@ def _toml_dependency_tables(data: dict) -> list[tuple[dict, str, tuple]]:
     tables: list[tuple[dict, str, tuple]] = []
     wanted = {"dependencies", "dev-dependencies", "build-dependencies"}
 
+    # Traverse child records within the enclosing collector, preserving its scope and accumulated
+    # evidence.
+    # Called by _toml_uses_package, _extra_usage_files. Inputs: node, path. Returns None.
     def walk(node, path: tuple):
         if isinstance(node, dict):
             for key, value in node.items():
@@ -1385,6 +1440,7 @@ _GEM_RE = re.compile(
 _GEM_GROUP_RE = re.compile(r"^\s*group\s+(.+?)\s+do\b")
 
 
+# Called by parse_gemfile. Inputs: text. Returns str.
 def _gem_group_scope(text: str) -> str:
     lowered = text.lower()
     if "test" in lowered:
@@ -1480,6 +1536,7 @@ _MANIFEST_PARSERS = {
 }
 
 
+# Called by parse_manifests. Inputs: name.
 def _parser_for_manifest(name: str):
     """Manifest parser for a filename, incl. requirements variants
     (``requirements-dev.txt``, ``test-requirements.txt``)."""
@@ -1492,6 +1549,7 @@ def _parser_for_manifest(name: str):
     return None
 
 
+# Called by parse_manifests, detect_runtime_versions. Inputs: root, name. Returns list[Path].
 def _find_manifests(root: Path, name: str) -> list[Path]:
     """Paths of files called *name* anywhere under *root*.
 
@@ -1526,10 +1584,12 @@ _LOCKFILES = {
 }
 
 
+# Called by _apply_lockfile. Inputs: lock_path. Returns dict[str, set[str]].
 def _lockfile_versions(lock_path: Path) -> dict[str, set[str]]:
     """{normalised package name: {resolved versions}} from a lockfile."""
     versions: dict[str, set[str]] = {}
 
+    # Called by record, walk_deps. Inputs: name, version. Returns None.
     def add(name, version):
         if name and version:
             versions.setdefault(_norm(str(name)), set()).add(
@@ -1546,6 +1606,7 @@ def _lockfile_versions(lock_path: Path) -> dict[str, set[str]]:
                 # "node_modules/@scope/pkg" / nested node_modules paths.
                 pkg = key.rsplit("node_modules/", 1)[-1]
                 add(pkg, entry.get("version"))
+            # Called by _lockfile_versions. Inputs: deps. Returns None.
             def walk_deps(deps):
                 for pkg, entry in (deps or {}).items():
                     if isinstance(entry, dict):
@@ -1574,6 +1635,7 @@ def _lockfile_versions(lock_path: Path) -> dict[str, set[str]]:
     return versions
 
 
+# Called by parse_manifests. Inputs: deps, manifest_path, cache. Returns None.
 def _apply_lockfile(deps: list[Dependency], manifest_path: Path,
                     cache: dict) -> None:
     """Set ``resolved_version`` on range deps a sibling lockfile pins.
@@ -1615,6 +1677,7 @@ _SCOPE_RANK = {"runtime": 4, "dev": 3, "test": 2, "docs": 2,
                "example": 1, "fixture": 1}
 
 
+# Called by parse_manifests. Inputs: root. Returns dict[str, set[str]].
 def _workspace_package_versions(root: Path) -> dict[str, set[str]]:
     """{package name: {local versions}} for workspace-internal
     npm packages.
@@ -1635,6 +1698,7 @@ def _workspace_package_versions(root: Path) -> dict[str, set[str]]:
 
     versions: dict[str, set[str]] = {}
 
+    # Called by resolve_patterns, _workspace_package_versions. Inputs: package_json. Returns None.
     def record(package_json: Path) -> None:
         try:
             data = json.loads(package_json.read_text(
@@ -1645,6 +1709,7 @@ def _workspace_package_versions(root: Path) -> dict[str, set[str]]:
             versions.setdefault(str(data["name"]), set()).add(
                 str(data.get("version") or ""))
 
+    # Called by _workspace_package_versions. Inputs: base, patterns. Returns None.
     def resolve_patterns(base: Path, patterns) -> None:
         for pattern in patterns or []:
             if not isinstance(pattern, str) or not pattern.strip():
@@ -1701,6 +1766,7 @@ def _workspace_package_versions(root: Path) -> dict[str, set[str]]:
     return versions
 
 
+# Called by check_dependencies. Inputs: root, manifest_paths. Returns list[Dependency].
 def parse_manifests(root: Path, manifest_paths=None) -> list[Dependency]:
     """Parse every recognised manifest under root (any depth).
 
@@ -1822,6 +1888,7 @@ _DECLARATION_ONLY_MANIFESTS = {
 }
 
 
+# Called by _import_names, _compile_usage_patterns. Inputs: pkg. Returns set[str].
 def _package_reference_names(pkg: str) -> set[str]:
     """Every name a package may legitimately be referenced by:
     the full name, the unscoped / last-segment form
@@ -1843,11 +1910,13 @@ def _package_reference_names(pkg: str) -> set[str]:
     return {n for n in names if n}
 
 
+# Called by scan_usage. Inputs: pkg. Returns list[str].
 def _import_names(pkg: str) -> list[str]:
     """Code-side names a package may be imported under."""
     return sorted(_package_reference_names(pkg))
 
 
+# Called by is_used, scan_usage. Inputs: pkg. Returns mapping.
 def _compile_usage_patterns(pkg: str):
     """Compiled usage evidence for one package.
 
@@ -1950,6 +2019,7 @@ def _compile_usage_patterns(pkg: str):
             "go_patterns": go_patterns}
 
 
+# Called by _usage_matches, _html_uses_package. Inputs: text. Returns str.
 def _strip_comment_lines(text: str) -> str:
     """Drop lines that are wholly comments (``#``, ``//``, ``*``,
     ``/*``, ``--``, ``<!--``), so a commented-out import or a
@@ -1963,6 +2033,7 @@ def _strip_comment_lines(text: str) -> str:
     return "\n".join(kept)
 
 
+# Called by walk, _walk_config. Inputs: value, names. Returns bool.
 def _reference_value_matches(value: str, names: set[str]) -> bool:
     """True if a config string value references the package: the
     value is the package name (or a known variant), a module /
@@ -2004,6 +2075,7 @@ _RUNNERS_WITH_SUBCOMMAND = {
 }
 
 
+# Called by walk, _walk_config. Inputs: command, names. Returns bool.
 def _command_uses_package(command, names: set[str]) -> bool:
     """True if a shell command string invokes the package: its
     name (or unscoped bin name) in command position — directly,
@@ -2113,6 +2185,8 @@ def _command_uses_package(command, names: set[str]) -> bool:
     return False
 
 
+# Called by _usage_matches, _manifest_json_uses_package. Inputs: node, names, excluded_keys,
+# key_is_reference. Returns bool.
 def _walk_config(node, names: set[str], excluded_keys: set[str],
                  key_is_reference: bool = True) -> bool:
     """True if any string value (or key, where keys name tools /
@@ -2160,6 +2234,7 @@ _COMPOSER_NON_USAGE_KEYS = {
 }
 
 
+# Called by _usage_matches. Inputs: text, filename, names. Returns bool.
 def _manifest_json_uses_package(text: str, filename: str,
                                 names: set[str]) -> bool:
     """Usage evidence in package.json / composer.json outside the
@@ -2185,6 +2260,7 @@ def _manifest_json_uses_package(text: str, filename: str,
     return _walk_config(rest, names, excluded_keys=set())
 
 
+# Called by _usage_matches. Inputs: text, filename, names. Returns bool.
 def _toml_uses_package(text: str, filename: str,
                        names: set[str]) -> bool:
     """Usage evidence in a TOML manifest/config outside dependency
@@ -2200,6 +2276,9 @@ def _toml_uses_package(text: str, filename: str,
     if not isinstance(data, dict):
         return False
 
+    # Traverse child records within the enclosing collector, preserving its scope and accumulated
+    # evidence.
+    # Called by _toml_uses_package, _extra_usage_files. Inputs: node, path. Returns bool.
     def walk(node, path: tuple) -> bool:
         if isinstance(node, dict):
             for key, value in node.items():
@@ -2248,6 +2327,7 @@ def _toml_uses_package(text: str, filename: str,
     return walk(data, ())
 
 
+# Called by _usage_matches. Inputs: text, compiled. Returns bool.
 def _html_uses_package(text: str, compiled) -> bool:
     """Usage evidence in HTML/templates: a ``<script src>`` or
     stylesheet ``<link href>`` pointing at the package's files
@@ -2290,6 +2370,7 @@ def _html_uses_package(text: str, compiled) -> bool:
                for p in compiled["patterns"])
 
 
+# Called by _usage_matches. Inputs: text, names. Returns bool.
 def _yaml_uses_package(text: str, names: set[str]) -> bool:
     """Usage evidence in YAML: a ``run:``/``script:``/``entry:``/
     ``commands:`` command invoking the package, or an
@@ -2314,6 +2395,7 @@ def _yaml_uses_package(text: str, names: set[str]) -> bool:
     return False
 
 
+# Called by _usage_matches. Inputs: text, names. Returns bool.
 def _ini_uses_package(text: str, names: set[str]) -> bool:
     """Usage evidence in INI/CFG config: a value token referencing
     the package or a ``commands`` invocation. Declaration keys
@@ -2339,6 +2421,7 @@ def _ini_uses_package(text: str, names: set[str]) -> bool:
     return False
 
 
+# Called by _usage_matches. Inputs: text, names. Returns bool.
 def _xml_uses_package(text: str, names: set[str]) -> bool:
     """Usage evidence in XML config: an attribute value or element
     text referencing the package (``bootstrap="vendor/pkg/..."``).
@@ -2353,6 +2436,7 @@ def _xml_uses_package(text: str, names: set[str]) -> bool:
     return False
 
 
+# Called by _usage_matches. Inputs: text, names. Returns bool.
 def _shell_uses_package(text: str, names: set[str]) -> bool:
     """Usage evidence in shell scripts / Makefiles / Dockerfiles:
     the package invoked in command position on a recipe / RUN /
@@ -2395,6 +2479,7 @@ _HTML_SUFFIXES = {
 }
 
 
+# Called by _usage_file_kind. Inputs: rel. Returns bool.
 def _is_configish(rel: Path) -> bool:
     """True for files whose string values are configuration
     references (tool config, settings, plugin registries) rather
@@ -2414,6 +2499,7 @@ def _is_configish(rel: Path) -> bool:
                     "conf.py") or name.startswith("settings")
 
 
+# Called by is_used, scan_usage. Inputs: rel. Returns str.
 def _usage_file_kind(rel: Path) -> str:
     """How one file may evidence package usage (see
     :func:`_compile_usage_patterns`). ``"skip"`` files — lockfiles,
@@ -2455,6 +2541,7 @@ def _usage_file_kind(rel: Path) -> str:
     return "skip"
 
 
+# Called by is_used, scan_usage. Inputs: text, compiled, rel. Returns bool.
 def _usage_matches(text: str, compiled, rel=None) -> bool:
     """True if *text* (from file *rel*) evidences use of the
     package *compiled* was built for. With no *rel*, the text is
@@ -2527,6 +2614,7 @@ _USAGE_EXTRA_NAMES = {"makefile", "gnumakefile", "dockerfile"}
 _USAGE_EXTRA_MAX_BYTES = 1_000_000
 
 
+# Called by check_dependencies. Inputs: root, known. Returns list[Path].
 def _extra_usage_files(root: Path, known: set[Path]) -> list[Path]:
     """HTML / config / script files under *root* not already in
     *known*, as relative Paths (see _USAGE_EXTRA_SUFFIXES)."""
@@ -2569,6 +2657,7 @@ def _extra_usage_files(root: Path, known: set[Path]) -> list[Path]:
 
 
 
+# Called by check_dependencies. Inputs: root, files, deps, profiler. Returns list[bool].
 def scan_usage(root, files, deps, profiler=None) -> list[bool]:
     """Single-pass usage scan: read each source file ONCE, test ALL deps.
 
@@ -2668,6 +2757,7 @@ def scan_usage(root, files, deps, profiler=None) -> list[bool]:
     return used
 
 
+# Called by _check_one. Inputs: pkg, files, root. Returns bool.
 def is_used(pkg: str, files: list[Path], root: Path) -> bool:
     """True if any file evidences use of the package: an import in
     source, a script/CLI invocation, an HTML script/link
@@ -2692,6 +2782,7 @@ def is_used(pkg: str, files: list[Path], root: Path) -> bool:
 # Registry / EOL lookups — all fail OPEN (return None, log a warning)
 # ---------------------------------------------------------------------------
 
+# Called by _http_get_json. Returns tuple[str, int, str | None] | None.
 def _proxy_config() -> tuple[str, int, str | None] | None:
     """Egress-proxy config from the environment, or None.
 
@@ -2724,6 +2815,8 @@ def _proxy_config() -> tuple[str, int, str | None] | None:
     return (parsed.hostname, parsed.port or 3128, auth)
 
 
+# Called by eol_info, pypi_info. Inputs: url, timeout. Returns dict | list | None. Raises
+# HTTPError.
 def _http_get_json(url: str, timeout: int = NETWORK_TIMEOUT) -> dict | list | None:
     """GET JSON with connection reuse + bounded exponential-backoff retries.
 
@@ -2840,6 +2933,7 @@ def pypi_info(pkg: str) -> dict | None:
     return {"latest": latest, "yanked": yanked, "last_release": last_date}
 
 
+# Inputs: pkg. Returns dict | None. Starts a process.
 def npm_info(pkg: str) -> dict | None:
     """npm registry fields via `npm view` (only if npm exists)."""
     npm = shutil.which("npm")
@@ -2847,6 +2941,8 @@ def npm_info(pkg: str) -> dict | None:
         logger.warning("npm not found; skipping npm lookup for %s", pkg)
         return None
     try:
+        # The registry client runs separately. A timeout must remain distinguishable from an
+        # affirmative package result.
         proc = subprocess.run(
             [npm, "view", pkg, "deprecated", "version", "time", "--json"],
             capture_output=True, text=True, timeout=15,
@@ -2969,6 +3065,8 @@ def packagist_info(pkg: str) -> dict | None:
     return None
 
 
+# Interpret date for the enclosing analysis pass.
+# Called by _is_stale. Inputs: value. Returns date | None.
 def _parse_date(value: str | None) -> date | None:
     if not value:
         return None
@@ -2981,11 +3079,13 @@ def _parse_date(value: str | None) -> date | None:
             return None
 
 
+# Called by _findings_for_dep. Inputs: last_release. Returns bool.
 def _is_stale(last_release: str | None) -> bool:
     d = _parse_date(last_release)
     return bool(d and (date.today() - d) > timedelta(days=365 * STALE_YEARS))
 
 
+# Inputs: version. Returns tuple[int, ...].
 def _version_tuple(version: str | None) -> tuple[int, ...]:
     if not version:
         return ()
@@ -2999,11 +3099,13 @@ def _version_tuple(version: str | None) -> tuple[int, ...]:
     return tuple(parts)
 
 
+# Called by _findings_for_dep. Inputs: pinned, latest. Returns bool.
 def _major_behind(pinned: str | None, latest: str | None) -> bool:
     p, latest_v = _major_of(pinned), _major_of(latest)
     return bool(p is not None and latest_v is not None and latest_v > p)
 
 
+# Called by _eol_info_cached. Inputs: product, release. Returns dict | None.
 def eol_info(product: str, release: str) -> dict | None:
     """endoflife.date API for one runtime release (e.g. python 3.9)."""
     data = _http_get_json(
@@ -3018,6 +3120,7 @@ def eol_info(product: str, release: str) -> dict | None:
     }
 
 
+# Called by check_dependencies. Inputs: root, manifest_paths. Returns list[tuple[str, str, str]].
 def detect_runtime_versions(root: Path, manifest_paths=None) -> list[tuple[str, str, str]]:
     """Detect runtime versions from well-known files (best effort).
 
@@ -3075,6 +3178,7 @@ _REGISTRY_CONCURRENCY = {
 _REGISTRY_MAX_WORKERS = 8
 
 
+# Called by _run, _check_one. Inputs: dep. Returns tuple.
 def _registry_lookup_for(dep: Dependency):
     """(lookup_fn, ecosystem) for a dependency's manifest, or (None, None).
 
@@ -3099,6 +3203,7 @@ def _registry_lookup_for(dep: Dependency):
     return None, None
 
 
+# Called by check_dependencies. Inputs: deps, profiler, cache, incomplete_names. Returns tuple.
 def lookup_registries_parallel(deps, profiler=None, cache=None,
                                incomplete_names=None):
     """Look up every dependency's registry info in parallel.
@@ -3162,6 +3267,7 @@ def lookup_registries_parallel(deps, profiler=None, cache=None,
             group_order.append(key)
         groups[key].append(i)
 
+    # Inputs: key. Returns tuple.
     def _run(key: tuple[str, str]):
         eco, name = key
         indices = groups[key]
@@ -3349,6 +3455,7 @@ def check_dependencies(root, files, profiler=None, warnings=None,
     return findings
 
 
+# Called by check_dependencies. Inputs: product, release, cache. Returns dict | None.
 def _eol_info_cached(product: str, release: str, cache=None) -> dict | None:
     """endoflife.date lookup, via the TTL registry cache when given.
 
@@ -3399,6 +3506,7 @@ def _check_one(root: Path, dep: Dependency, files: list[Path],
     return _findings_for_dep(dep, used, info)
 
 
+# Called by _check_one, check_dependencies. Inputs: dep, used, info. Returns list[Finding].
 def _findings_for_dep(dep: Dependency, used: bool,
                       info: dict | None) -> list[Finding]:
     """F1 findings for one dependency, given its usage flag and registry info.
@@ -3444,6 +3552,7 @@ def _findings_for_dep(dep: Dependency, used: bool,
     scope = getattr(dep, "scope", "runtime") or "runtime"
     _rank = {"Low": 0, "Medium": 1, "High": 2, "Critical": 3}
 
+    # Called by _findings_for_dep. Inputs: severity, cap. Returns tuple[str, str].
     def capped(severity: str, cap: str | None) -> tuple[str, str]:
         """(severity, label suffix) after applying a scope cap.
 

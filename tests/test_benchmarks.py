@@ -1,3 +1,5 @@
+# Pytest regression coverage for cache, config, future, rules, scanner, tools. Fixtures supply the
+# inputs. Tests return no value and report mismatches through assertions.
 """Phase 16 benchmarks + accuracy regression tests (2026-12-02).
 
 These pin the ground-truth invariant the benchmark programme measures:
@@ -47,6 +49,9 @@ FIXTURE = {
 }
 
 
+# Stage isolated input for this regression case so the bundled project stays unchanged.
+# Called by test_ruleset_change_invalidates_cache, test_no_change_rescan_reuses_everything. Inputs:
+# tmp_path. Returns Path. Writes files.
 def _fixture(tmp_path: Path) -> Path:
     root = tmp_path / "proj"
     root.mkdir()
@@ -55,6 +60,7 @@ def _fixture(tmp_path: Path) -> Path:
     return root
 
 
+# Called by pytest fixture injection. Inputs: monkeypatch. Returns None. Changes test state.
 @pytest.fixture()
 def _mock_registry(monkeypatch):
     """Deterministic registry answers: no live network, no drift."""
@@ -68,6 +74,9 @@ def _mock_registry(monkeypatch):
                       "version": "1.0.0", "time": {}})
 
 
+# Select stable identity fields for comparisons independent of result order.
+# Called by test_no_change_rescan_reuses_everything,
+# test_incremental_matches_full_scan_after_rename. Inputs: result. Returns set.
 def _keys(result) -> set:
     return {
         (f.tool, f.rule_id, f.file, int(f.line),
@@ -76,10 +85,14 @@ def _keys(result) -> set:
     }
 
 
+# Collect analysis results for the fixture so assertions can compare locations and rule decisions.
+# Called by test_ruleset_change_invalidates_cache, test_no_change_rescan_reuses_everything. Inputs:
+# root, db, kwargs. Returns scan result.
 def _scan(root: Path, db: Path, **kwargs):
     return scanner.scan(str(root), db_path=str(db), **kwargs)
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_incremental_matches_full_scan_after_one_file_change(
         tmp_path, _mock_registry):
     """1-file change: incremental findings == clean full scan, exactly."""
@@ -98,6 +111,7 @@ def test_incremental_matches_full_scan_after_one_file_change(
         f"incremental {len(_keys(incr))} vs truth {len(_keys(truth))}")
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_incremental_matches_full_scan_after_rename(
         tmp_path, _mock_registry):
     """Renamed file (same content): findings identical to a full scan."""
@@ -111,6 +125,7 @@ def test_incremental_matches_full_scan_after_rename(
     assert _keys(incr) == _keys(truth)
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_incremental_matches_full_scan_after_delete(
         tmp_path, _mock_registry):
     """Deleted file: findings identical to a full scan."""
@@ -124,6 +139,7 @@ def test_incremental_matches_full_scan_after_delete(
     assert _keys(incr) == _keys(truth)
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_no_change_rescan_reuses_everything(tmp_path, _mock_registry):
     """No changes: warm scan reuses all files and all findings."""
     root = _fixture(tmp_path)
@@ -135,6 +151,7 @@ def test_no_change_rescan_reuses_everything(tmp_path, _mock_registry):
     assert _keys(first) == _keys(second)
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_tool_version_change_invalidates_cache(tmp_path, _mock_registry,
                                               monkeypatch):
     """A tool-version bump (simulated) forces full re-analysis."""
@@ -151,6 +168,7 @@ def test_tool_version_change_invalidates_cache(tmp_path, _mock_registry,
     assert rescan["cache"]["reused"] == 0
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_ruleset_change_invalidates_cache(tmp_path, _mock_registry,
                                          monkeypatch):
     """A banned-function addition (simulated ruleset edit) forces
@@ -176,6 +194,7 @@ def test_ruleset_change_invalidates_cache(tmp_path, _mock_registry,
         "new ruleset entry did not fire")
 
 
+# Run the case in a disposable directory to isolate filesystem state.
 def test_offline_registry_degrades_gracefully(tmp_path, monkeypatch):
     """No registry answers at all: the scan still completes, warns
     that the checks are incomplete, and keeps its own-rule findings."""
