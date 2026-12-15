@@ -2257,15 +2257,14 @@ async def cancel_job(job_id: str):
         )
     if job["status"] == "cancelling":
         return _job_status(job)
-    job["cancel_requested"] = True
+    # Capture the acknowledgement before signalling the worker. Terminating
+    # a process tree can take longer than the transition to the terminal state.
     job["status"] = "cancelling"
-    # Real cancellation: kill the running tool subprocesses at once
-    # (process-group SIGTERM through the handle) instead of waiting
-    # for the current tool call to finish. The scan thread sees the
-    # cancelled handle / the cancel flag and aborts promptly.
+    acknowledgement = _job_status(job)
+    job["cancel_requested"] = True
     job["handle"].cancel("cancelled")
     _persist_job(job)
-    return _job_status(job)
+    return acknowledgement
 
 
 # ------------------------------------------------------- 3D backend (v4)

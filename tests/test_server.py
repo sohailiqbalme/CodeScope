@@ -271,12 +271,17 @@ def test_apply_out_of_range_404(done_job):
 # Check that apply non safe fix.
 def test_apply_non_safe_fix(done_job):
     client, job_id = done_job
-    # Finding 0 is the R8 database-table finding: no safe fix.
-    resp = client.post(f"/api/scans/{job_id}/apply", json={"finding": 0})
+    # Workers publish in completion order. Select R8 by identity so a fast
+    # Ruff result cannot consume the next test's F401 fix on this shared job.
+    results = client.get(f"/api/scans/{job_id}/results")
+    assert results.status_code == 200, results.text
+    target = next(f for f in results.json()["findings"] if f["rule_id"] == "R8")
+    assert target["safe_fix"] is False
+    resp = client.post(f"/api/scans/{job_id}/apply", json={"finding": target["index"]})
     assert resp.status_code == 200, resp.text
     body = resp.json()
     assert body["applied"] is False
-    assert body["finding"] == 0
+    assert body["finding"] == target["index"]
     assert "no safe automatic fix" in body["reason"]
 
 
