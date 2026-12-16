@@ -173,7 +173,7 @@ class SymbolTable:
     api_uses: list[ApiUse] = field(default_factory=list)
     exported_functions: set[str] = field(default_factory=set)
     has_config: bool = False  # True when a config.json exists in the project
-    has_schema: bool = False  # True when a *.sql / migration file exists
+    has_schema: bool = False  # Schema file or a literal table declaration.
     files: list[str] = field(default_factory=list)  # relative POSIX paths
     # Every source/manifest file in the working copy, vendored files
     # included — used ONLY for B4's "does this module exist" check.
@@ -494,7 +494,7 @@ class SymbolTable:
             self.package_imports_by_file = derived
         self.has_config = any(
             Path(f).name == "config.json" for f in self.files)
-        self.has_schema = any(
+        self.has_schema = bool(self.db_tables) or any(
             Path(f).suffix.lower() == ".sql" for f in self.files)
         # Import locality (Phase 4): ``is_local`` is a function of
         # the WHOLE file list, not of the files one ``build()`` call
@@ -671,10 +671,17 @@ def is_old_api_url(text_value: str) -> bool:
         for match in _API_V1_URL_RE.finditer(text_value)
     )
 _CREATE_TABLE_RE = re.compile(
-    r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+    r"\bCREATE\s+(?:(?:TEMP|TEMPORARY)\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"
     r"(?:\"?`?\[?([A-Za-z_][\w$]*)\"?`?\]?\.)?"
     r"\"?`?\[?([A-Za-z_][\w$]*)\"?`?\]?",
     re.IGNORECASE,
+)
+
+
+_EMBEDDED_CREATE_RE = re.compile(
+    r"(?:\A|;)(?:\s|--[^\n]*(?:\n|\Z)|/\*.*?\*/)*"
+    + _CREATE_TABLE_RE.pattern + r"\s*(?=\(|AS\s+SELECT\b)",
+    re.IGNORECASE | re.DOTALL,
 )
 
 
@@ -701,6 +708,13 @@ def _scan_string_for_sql_and_api(text_value: str, file: str, line: int, table: S
     from is not a query. Each (statement, table) pair is recorded
     once per string, however many patterns could see it.
     """
+    # Only accept complete, statement-leading declarations. Ignore prose,
+    # comments and dynamic identifiers. Per-file ownership lets a cache
+    # rebuild remove declarations when a migration is changed or deleted.
+    if "create" in text_value.lower():
+        for match in _EMBEDDED_CREATE_RE.finditer(text_value):
+            table.db_tables_by_file.setdefault(file, set()).add(match.group(2))
+
     seen: set[tuple[str, str]] = set()
     for statement, pattern in (
         ("SELECT", _SQL_SELECT_RE),

@@ -97,7 +97,7 @@ __all__ = [
 # Bump whenever the cache record shape or the invalidation rules
 # change: old entries are then ignored (never trusted under new
 # rules) and replaced as scans run. Part of versions_fp.
-CACHE_VERSION = "cache-v1"
+CACHE_VERSION = "cache-v2"  # Embedded DDL and revised diagnostic normalization.
 
 
 # Hash the encoded text to make an order-independent fingerprint possible for canonical inputs.

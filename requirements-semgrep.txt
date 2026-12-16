@@ -1,2 +1,6 @@
 # Keep the scanner CLI separate because its OpenTelemetry range conflicts with FastAPI.
 semgrep==1.187.0
+# Record the CLI dependencies explicitly so advisory scans retain their versions.
+# Semgrep pins mcp exactly and requires wcmatch 8.x. Review both on CLI upgrades.
+mcp==1.29.0
+wcmatch==8.5.2

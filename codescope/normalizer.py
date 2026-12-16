@@ -139,6 +139,7 @@ from __future__ import annotations
 
 import ast
 import csv
+import hashlib
 import io
 import json
 import logging
@@ -148,6 +149,7 @@ import tomllib
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from .manifest_scope import _filename_scope, _section_scope
 from .models import Finding
 from .vendored import is_vendored
 
@@ -438,14 +440,12 @@ def syntax_message(rel_path: str, line: int, detail: str) -> str:
 # RFC 6455 section 1.3 sample Sec-WebSocket-Key nonce, the AWS
 # documentation example key pair, and Stripe's documentation test key.
 # A flagged line containing one of these is a false positive by
-# construction, in any context, and the finding is dropped. Two
-# values are written as concatenated halves so no secret-shaped
-# literal sits in this source (GitHub push protection).
+# construction. Store the Stripe example by digest so scanners do not
+# mistake the allowlist itself for a credential.
 _KNOWN_SAMPLE_VALUES = (
     "dGhlIHNhbXBsZSBub25jZQ==",  # RFC 6455 sample nonce
     "AKIAIOSFODNN7EXAMPLE",  # AWS docs example access key id
     "wJalrXUtnFEMI/K7MDENG/" "bPxRfiCYEXAMPLEKEY",  # AWS docs example secret
-    "sk_test_4eC39HqLyj" "WDarjtT1zdp7dc",  # Stripe docs example test key
 )
 # Placeholder markers: a "secret" whose own line says it is a
 # placeholder is capped at Low (still reported — a placeholder that
@@ -523,7 +523,15 @@ def _file_context(root: Path, rel_path: str) -> str | None:
 
 # Called by _secret_finding. Inputs: line_text. Returns bool.
 def _is_known_sample(line_text: str) -> bool:
-    return any(value in line_text for value in _KNOWN_SAMPLE_VALUES)
+    if any(value in line_text for value in _KNOWN_SAMPLE_VALUES):
+        return True
+    # Recognize only the published example, including its former spelling
+    # as two adjacent Python literals. A second token must still be reviewed.
+    joined = re.sub(r"""(?<=\w)(["'])[ \t]+\1(?=\w)""", "", line_text)
+    tokens = re.findall(r"\bsk_(?:test|live)_[A-Za-z0-9_]+\b", joined)
+    return len(tokens) == 1 and hashlib.sha256(tokens[0].encode()).hexdigest() == (
+        "2cafc0970149a84f3b9e62eaf169f36f59907a3b3e31f7b82e68c69cd27f7326"
+    )
 
 
 # Called by _secret_finding. Inputs: line_text. Returns bool.
@@ -1244,6 +1252,98 @@ def _parenthesised_expr(lines: list[str], start_line: int,
     return None
 
 
+def _static_sql_parts(node, scope, before, seen=frozenset()):
+    """Recognize literal SQL fragments and narrow list-building idioms.
+
+    Follow a single local assignment. Reject unknown writes, aliases, and
+    arbitrary calls on lists, even when the final execute also binds values.
+    """
+    if isinstance(node, ast.Constant):
+        return isinstance(node.value, str)
+    if isinstance(node, (ast.List, ast.Tuple)):
+        return all(_static_sql_parts(v, scope, before, seen) for v in node.elts)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return all(_static_sql_parts(v, scope, before, seen)
+                   for v in (node.left, node.right))
+    if isinstance(node, (ast.ListComp, ast.GeneratorExp)):
+        if len(node.generators) != 1:
+            return False
+        gen = node.generators[0]
+        if isinstance(node.elt, ast.Constant):
+            return isinstance(node.elt.value, str)
+        return (isinstance(node.elt, ast.Name) and isinstance(gen.target, ast.Name)
+                and node.elt.id == gen.target.id
+                and _static_sql_parts(gen.iter, scope, before, seen))
+    if isinstance(node, ast.Call):
+        return (isinstance(node.func, ast.Attribute) and node.func.attr == "join"
+                and isinstance(node.func.value, ast.Constant)
+                and node.func.value.value in (",", ", ", " AND ", " OR ")
+                and len(node.args) == 1 and not node.keywords
+                and _static_sql_parts(node.args[0], scope, before, seen))
+    if not isinstance(node, ast.Name) or node.id in seen or len(seen) >= 6:
+        return False
+    seen = seen | {node.id}
+    # Consider only this binding's history before it is consumed.
+    parents = {child: parent for parent in ast.walk(scope)
+               for child in ast.iter_child_nodes(parent)}
+    sources = []
+    for ref, parent in parents.items():
+        if not isinstance(ref, ast.Name) or ref.id != node.id or ref.lineno >= before:
+            continue
+        if isinstance(parent, ast.Assign) and parent.targets == [ref]:
+            sources.append(parent.value)
+        elif isinstance(parent, ast.Attribute) and parent.attr == "append":
+            call = parents.get(parent)
+            if not (isinstance(call, ast.Call) and len(call.args) == 1
+                    and _static_sql_parts(call.args[0], scope, call.lineno, seen)):
+                return False
+        elif not (isinstance(parent, ast.Call) and isinstance(parent.func, ast.Name)
+                  and parent.func.id == "set" and parent.args == [ref]):
+            return False
+    return len(sources) == 1 and _static_sql_parts(sources[0], scope, sources[0].lineno, seen)
+
+
+def _sql_interpolation_cap(lines: list[str], line: int) -> tuple[bool, str | None, str]:
+    """Review a flagged execute call without trusting unrelated placeholders.
+
+    Only a numeric busy timeout is dismissed. Parameterized SELECTs with
+    a computed projection or predicate still warrant manual inspection.
+    """
+    keep = (False, None, "")
+    try:
+        tree = ast.parse("\n".join(lines))
+    except (SyntaxError, ValueError, RecursionError):
+        return keep
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+             and isinstance(node.func, ast.Attribute) and node.func.attr == "execute"
+             and node.args and node.lineno <= line <= node.args[0].end_lineno]
+    if len(calls) != 1 or not isinstance(calls[0].args[0], ast.JoinedStr):
+        return keep
+    query, *params = calls[0].args
+    fields = [v for v in query.values if isinstance(v, ast.FormattedValue)]
+    if len(fields) != 1 or fields[0].format_spec or fields[0].conversion != -1:
+        return keep
+    expr = fields[0].value
+    shape = "".join(v.value if isinstance(v, ast.Constant) else "{}"
+                    for v in query.values)
+    shape = " ".join(shape.upper().split())
+    if (shape == "PRAGMA BUSY_TIMEOUT = {}" and isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Name) and expr.func.id == "int"
+            and len(expr.args) == 1 and not expr.keywords):
+        return True, None, ""
+    if not params:
+        return keep
+    structural = ((shape.startswith("SELECT {} FROM ") and "?" in shape)
+                  or (shape.startswith("SELECT ") and shape.endswith(" WHERE {}")))
+    if structural:
+        scopes = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                  and n.lineno <= line <= n.end_lineno]
+        scope = max(scopes, key=lambda n: n.lineno, default=tree)
+        if _static_sql_parts(expr, scope, calls[0].lineno):
+            return False, "Medium", "static SQL fragments with bound parameters"
+    return keep
+
+
 # Called by _parse_semgrep. Inputs: check_id, rel_path, line, root. Returns tuple[bool, str | None,
 # str].
 def _semgrep_mechanism(check_id: str, rel_path: str, line: int,
@@ -1261,6 +1361,12 @@ def _semgrep_mechanism(check_id: str, rel_path: str, line: int,
     if re.search(r"#\s*(nosec|nosemgrep|noqa)\b|semgrep:\s*ignore",
                  flagged):
         return True, None, ""
+    # Interpreter compatibility is a portability advisory. The scanner's own
+    # interpreter version does not tell us which versions the target supports.
+    if re.search(r"(?:^|\.)python\.lang\.compatibility\.python\d+\.", cid):
+        return False, "Low", "Python version compatibility"
+    if tail in {"sqlalchemy-execute-raw-query", "formatted-sql-query"}:
+        return _sql_interpolation_cap(lines, line)
     # math/rand import finding whose use sites carry #nosec: the
     # developer already audited the randomness as non-security.
     if "math" in cid and "random" in cid:
@@ -2255,65 +2361,6 @@ def _dep_index(root: Path) -> _DepIndex:
 _REQ_PIN_RE = re.compile(
     r"^\s*([A-Za-z0-9_.@/-]+)(\[[^\]]*\])?\s*(==|~=|>=|<=|>|<|!=)?\s*"
     r"([0-9][A-Za-z0-9_.+\-*!]*)?")
-_SECTION_KEYWORDS = (
-    ("test", ("test", "testing")),
-    ("docs", ("doc", "documentation")),
-    ("dev", ("dev", "development", "lint", "typing", "ci", "build",
-             "pre-commit", "precommit")),
-    ("runtime", ("runtime", "production", "main", "core", "dependencies",
-                 "requirements")),
-)
-
-
-# Called by _section_scope. Inputs: comment. Returns bool.
-def _is_section_header(comment: str) -> bool:
-    """True for a short title-like comment ("# Packaging",
-    "# Release tools:"), as opposed to an explanatory sentence.
-    A header is at most four words with no sentence punctuation;
-    a colon inside the text ("# Note: pinned for now") or a URL
-    makes it a note, not a header."""
-    text = comment.strip().strip("#-=* ").rstrip(":").strip()
-    if not text or ":" in text or "/" in text:
-        return False
-    if any(mark in text for mark in ".,;()[]"):
-        return False
-    return 1 <= len(re.findall(r"[A-Za-z0-9]+", text)) <= 4
-
-
-# Called by _parse_manifest_for_index. Inputs: comment, current, default. Returns str.
-def _section_scope(comment: str, current: str,
-                   default: str = "runtime") -> str:
-    """Scope after a requirements comment line.
-
-    A recognised keyword sets that scope (in a header or in an
-    explanatory comment — "# Used in our test cases"). An
-    UNRECOGNISED section header ("# Packaging" after
-    "# Documentation") resets to the file's default scope instead
-    of inheriting the previous section: inheriting labelled a
-    packaging tool docs-only (round-2 re-verification). A longer
-    explanatory comment with no keyword changes nothing, so a
-    note under a header does not lose the section's scope.
-    """
-    lowered = comment.lower()
-    for scope, keywords in _SECTION_KEYWORDS:
-        if any(re.search(rf"\b{re.escape(word)}s?\b", lowered)
-               for word in keywords):
-            return scope
-    if _is_section_header(comment):
-        return default
-    return current
-
-
-# Called by _parse_manifest_for_index. Inputs: filename. Returns str.
-def _filename_scope(filename: str) -> str:
-    lowered = filename.lower()
-    if "test" in lowered:
-        return "test"
-    if "doc" in lowered:
-        return "docs"
-    if "dev" in lowered:
-        return "dev"
-    return "runtime"
 
 
 # Called by _parse_manifest_for_index. Inputs: spec. Returns tuple[str, str | None].
@@ -5524,6 +5571,19 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
     ONE finding listing the other locations; example/benchmark/
     sandbox/docs context caps at Low with a label.
     """
+    clones = _clone_candidates(data, root)
+    clusters, absorbed = _group_clones(clones, root)
+    clusters = _prune_clone_groups(clones, clusters, root)
+    findings = []
+    for members in clusters.values():
+        finding = _describe_clone_group(root, clones, members, absorbed)
+        if finding is not None:
+            findings.append(finding)
+    return sorted(findings, key=lambda f: (f.file, f.line))
+
+
+def _clone_candidates(data: dict, root: Path) -> list:
+    """Filter raw jscpd pairs and discard smaller contained copies."""
     # region = (file, start, end); clone = (region, region, lines)
     clones: list[tuple[tuple, tuple, int]] = []
     for dup in data.get("duplicates") or []:
@@ -5554,7 +5614,7 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
         # measuring both sides at the claimed span both hid real
         # identical lines (a throw split over 3 lines on one
         # side) and invented span neither side occupies.
-        # Called by _parse_jscpd. Inputs: side, start. Returns int.
+        # Called by _clone_candidates. Inputs: side, start. Returns int.
         def _end(side: dict, start: int) -> int:
             end = int(side.get("end") or 0)
             return end if end >= start >= 1 \
@@ -5717,7 +5777,7 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
     # the same file pair is the same duplication reported again
     # at a smaller scale — drop it outright, whichever side
     # jscpd listed first. The larger clone carries the finding.
-    # Called by _parse_jscpd. Inputs: inner, outer. Returns bool.
+    # Called by _clone_candidates. Inputs: inner, outer. Returns bool.
     def _contained(inner, outer) -> bool:
         return inner[0] == outer[0] and outer[1] <= inner[1] \
             and inner[2] <= outer[2]
@@ -5732,6 +5792,11 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
                      and _contained(clone[1], other[0])))
             for other_index, other in enumerate(clones))
     ]
+    return clones
+
+
+def _group_clones(clones: list, root: Path) -> tuple[dict, set]:
+    """Group overlapping pairs by union-find and track absorbed fragments."""
 
     # Cluster: fragment splits of one block pair (same file pair,
     # regions overlap by at least half the smaller) and pairwise
@@ -5763,19 +5828,19 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
             i = parent[i]
         return i
 
-    # Called by _parse_jscpd, overlap_ratio. Inputs: a, b. Returns int.
+    # Called by _group_clones, overlap_ratio. Inputs: a, b. Returns int.
     def overlap_lines(a: tuple, b: tuple) -> int:
         if a[0] != b[0]:
             return 0
         return max(0, min(a[2], b[2]) - max(a[1], b[1]) + 1)
 
-    # Called by _parse_jscpd. Inputs: a, b. Returns float.
+    # Called by _group_clones. Inputs: a, b. Returns float.
     def overlap_ratio(a: tuple, b: tuple) -> float:
         smaller = min(a[2] - a[1], b[2] - b[1]) + 1
         shared = overlap_lines(a, b)
         return shared / smaller if shared > 0 else 0.0
 
-    # Called by _parse_jscpd. Inputs: a, b. Returns int.
+    # Called by _group_clones. Inputs: a, b. Returns int.
     def gap_lines(a: tuple, b: tuple) -> int:
         """Lines between two regions of one file (negative when
         they overlap)."""
@@ -5785,7 +5850,7 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
 
     _docstring_fragment_cache: dict[int, bool] = {}
 
-    # Called by _parse_jscpd. Inputs: index. Returns bool.
+    # Called by _group_clones. Inputs: index. Returns bool.
     def docstring_fragment(index: int) -> bool:
         """True when clone *index* is a comment-dominated
         fragment (>=4 identical comment lines, <=1 identical
@@ -5899,6 +5964,11 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
     clusters: dict[int, list[int]] = {}
     for i in range(len(clones)):
         clusters.setdefault(find(i), []).append(i)
+    return clusters, absorbed
+
+
+def _prune_clone_groups(clones: list, clusters: dict, root: Path) -> dict:
+    """Merge tiled spans and keep clusters with independent source evidence."""
 
     # Contained clusters (phase 2b): the pairwise contained
     # check above only sees single raw clones, but a parent
@@ -5909,7 +5979,7 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
     # region reported again and drops. A cluster with any
     # region outside the parent envelope, or in a file the
     # parent does not touch, is its own duplication.
-    # Called by _parse_jscpd. Inputs: members. Returns dict[str, list[list[int]]].
+    # Called by _prune_clone_groups. Inputs: members. Returns dict[str, list[list[int]]].
     def _cluster_spans(members: list[int]) -> dict[str, list[list[int]]]:
         # All members, absorbed included: absorbed fragments are
         # part of the parent duplication's envelope even though
@@ -5976,7 +6046,7 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
     # style-scaffold cluster chained through the same files.
     cluster_parent = {key: key for key in clusters}
 
-    # Called by _parse_jscpd. Inputs: key. Returns key.
+    # Called by _prune_clone_groups. Inputs: key. Returns key.
     def cluster_find(key):
         while cluster_parent[key] != key:
             cluster_parent[key] = cluster_parent[cluster_parent[key]]
@@ -6036,11 +6106,11 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
         if members else set()
         for key, members in clusters.items()}
 
-    # Called by _parse_jscpd, _cluster_contained. Inputs: own, other. Returns bool.
+    # Called by _prune_clone_groups, _cluster_contained. Inputs: own, other. Returns bool.
     def _text_contained(own: set, other: set) -> bool:
         return not own or len(own & other) * 2 >= len(own)
 
-    # Called by _parse_jscpd. Inputs: key. Returns bool.
+    # Called by _prune_clone_groups. Inputs: key. Returns bool.
     def _cluster_contained(key) -> bool:
         own = cluster_spans[key]
         for other_key, other in cluster_spans.items():
@@ -6074,7 +6144,7 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
     # third copy still reports. Actual spans only: a clone in
     # the unoccupied gap of a sprawling chained cluster is
     # inside no span and stays.
-    # Called by _parse_jscpd. Inputs: region, spans_by_file. Returns bool.
+    # Called by _prune_clone_groups. Inputs: region, spans_by_file. Returns bool.
     def _region_inside(region, spans_by_file) -> bool:
         rel, start, end = region
         return rel in spans_by_file and any(
@@ -6099,541 +6169,560 @@ def _parse_jscpd(data: dict, root: Path) -> list[Finding]:
     clusters = {key: members
                 for key, members in pruned_clusters.items()
                 if not _cluster_contained(key)}
+    return clusters
 
-    findings: list[Finding] = []
-    for members in clusters.values():
-        # Absorbed fragments do not contribute regions, locations
-        # or measured size — unless every member was absorbed
-        # (a cycle), in which case keep them all.
-        kept = [i for i in members if i not in absorbed] or members
-        regions = sorted({region for i in kept
-                          for region in clones[i][:2]})
-        # Substantive size: the largest single clone, or the
-        # largest per-file-pair union (merged fragments of one
-        # block pair). A whole-class union would inflate pairwise
-        # skeleton reports by summing distinct blocks in one file.
-        # Measured in EFFECTIVE lines (guard/delegation idiom
-        # excluded, _IDIOM_LINE_RE): severity reflects the
-        # substantive logic duplicated, not the span clustering
-        # stretched it over (stream E).
-        substantive = 0
-        readable_any = False
-        union_lines = 0
 
-        # Called by _parse_jscpd. Inputs: spans_by_file. Returns None.
-        def measure(spans_by_file: dict) -> None:
-            nonlocal substantive, readable_any, union_lines
-            for rel, spans in spans_by_file.items():
-                merged: list[list[int]] = []
-                for start, end in sorted(spans):
-                    # Fragments tiling one copy sit a few lines
-                    # apart (type-adapted lines break the match);
-                    # measure them as the one block they are.
-                    if merged and start <= merged[-1][1] + 9:
-                        merged[-1][1] = max(merged[-1][1], end)
-                    else:
-                        merged.append([start, end])
-                for start, end in merged:
-                    union_lines = max(union_lines, end - start + 1)
-                    _sub, _decl, readable, _comment, _scaffold, \
-                        effective = _clone_line_counts(
-                            root, rel, start, end)
-                    readable_any = readable_any or readable
-                    substantive = max(substantive, effective)
+def _describe_clone_group(root: Path, clones: list, members: list,
+                          absorbed: set) -> Finding | None:
+    """Measure one group and return its report unless it is only scaffolding."""
+    # Absorbed fragments do not contribute regions, locations
+    # or measured size — unless every member was absorbed
+    # (a cycle), in which case keep them all.
+    kept = [i for i in members if i not in absorbed] or members
+    regions = sorted({region for i in kept
+                      for region in clones[i][:2]})
+    # Substantive size: the largest single clone, or the
+    # largest per-file-pair union (merged fragments of one
+    # block pair). A whole-class union would inflate pairwise
+    # skeleton reports by summing distinct blocks in one file.
+    # Measured in EFFECTIVE lines (guard/delegation idiom
+    # excluded, _IDIOM_LINE_RE): severity reflects the
+    # substantive logic duplicated, not the span clustering
+    # stretched it over (stream E).
+    substantive = 0
+    readable_any = False
+    union_lines = 0
 
-        pairs: dict[tuple, dict] = {}
-        for i in kept:
-            first, second, _lines = clones[i]
-            pair = tuple(sorted((first[0], second[0])))
-            by_file = pairs.setdefault(pair, {})
-            for rel, start, end in (first, second):
-                by_file.setdefault(rel, []).append((start, end))
-        for by_file in pairs.values():
-            measure(by_file)
-        max_lines = max(clones[i][2] for i in kept)
-        # Identical-line substance (round 3): the best identical
-        # statistics over the kept clones and over each file
-        # pair's merged union spans (tiling fragments of one copy
-        # measure as the one block). Medium needs at least 8
-        # identical effective code lines — counting identifier-
-        # normalised lines for renamed-variable mirrored logic
-        # at high token similarity — or a logic-dominated long
-        # clone (>=5 identical code lines inside >=9 identical
-        # lines, code dominating declaration + comment by 3+;
-        # phase 2b: an enum constructor + one-line accessors
-        # sharing 5 code lines against 3 declaration lines is
-        # honestly Low, while 5 logic lines against a signature
-        # is Medium). Interface/
-        # signature parity (declaration/comment dominated) never
-        # reaches Medium on span alone.
-        best_stats = None
-        stat_regions = [clones[i][:2] for i in kept]
-        for by_file in pairs.values():
-            merged_by_file = {}
-            for rel, spans in by_file.items():
-                merged_spans: list[list[int]] = []
-                for start, end in sorted(spans):
-                    if merged_spans and start <= merged_spans[-1][1] + 9:
-                        merged_spans[-1][1] = max(
-                            merged_spans[-1][1], end)
-                    else:
-                        merged_spans.append([start, end])
-                merged_by_file[rel] = merged_spans
-            files = sorted(merged_by_file)
-            if len(files) == 2:
-                for span_a, span_b in zip(merged_by_file[files[0]],
-                                          merged_by_file[files[1]]):
-                    stat_regions.append((
-                        (files[0], span_a[0], span_a[1]),
-                        (files[1], span_b[0], span_b[1])))
-        # Called by _parse_jscpd. Inputs: stats. Returns tuple.
-        def _stats_rank(stats: dict) -> tuple:
-            renamed = stats["norm_code"] \
-                if stats["ratio"] >= 0.8 else 0
-            return (max(stats["code"], renamed),
-                    stats["code"], stats["total"])
+    # Called by _describe_clone_group. Inputs: spans_by_file. Returns None.
+    def measure(spans_by_file: dict) -> None:
+        nonlocal substantive, readable_any, union_lines
+        for rel, spans in spans_by_file.items():
+            merged: list[list[int]] = []
+            for start, end in sorted(spans):
+                # Fragments tiling one copy sit a few lines
+                # apart (type-adapted lines break the match);
+                # measure them as the one block they are.
+                if merged and start <= merged[-1][1] + 9:
+                    merged[-1][1] = max(merged[-1][1], end)
+                else:
+                    merged.append([start, end])
+            for start, end in merged:
+                union_lines = max(union_lines, end - start + 1)
+                _sub, _decl, readable, _comment, _scaffold, \
+                    effective = _clone_line_counts(
+                        root, rel, start, end)
+                readable_any = readable_any or readable
+                substantive = max(substantive, effective)
 
-        # Per-region identical-substance score (phase 2c): the
-        # best identical effective code count of any clone or
-        # union pair the region participates in. The anchor
-        # must be a location where substantive lines are
-        # actually duplicated; an abstract-API/Javadoc region
-        # that tiled into the cluster sharing one identical
-        # line must not anchor a Medium finding whose real
-        # duplication is between implementations.
-        region_score: dict[tuple, int] = {}
-        region_total: dict[tuple, int] = {}
-        all_stats: list[dict] = []
-        for regions_pair in stat_regions:
-            stats = _identical_clone_stats(root, regions_pair)
-            if stats is None:
-                continue
-            all_stats.append(stats)
-            score = _stats_rank(stats)[0]
-            for rel, start, _end in regions_pair:
-                key = (rel, start)
-                if score > region_score.get(key, 0):
-                    region_score[key] = score
-                if stats["total"] > region_total.get(key, 0):
-                    region_total[key] = stats["total"]
-            if best_stats is None \
-                    or _stats_rank(stats) > _stats_rank(best_stats):
-                best_stats = stats
-        # Cluster-level scaffold drop (phase 2b): a cluster that
-        # is scaffold all the way through — no substantive code
-        # on either side (header/Javadoc/interface parity), or
-        # no identical code and at most a mandated signature
-        # line (banner/Javadoc tail) — is not duplicated logic,
-        # however identical the scaffold is. A signature
-        # fragment that tiled with a body fragment has identical
-        # code in its union stats and stays; a fuller mirrored
-        # declaration block (identical declaration >= 2) with a
-        # near-identical body stays Low.
-        #
-        # Round 4: declaration lines no longer count as code, so
-        # this drop now also removes type/dataclass/ORM/router
-        # declaration scaffold and signature-only clusters. The
-        # one exception is a LARGE identical declaration/config
-        # surface (>=16 identical declaration lines inside >=20
-        # identical lines at high similarity — a duplicated
-        # theme-token/payload type file): that is a real
-        # duplicated surface that drifts, kept at Medium below.
-        #
-        # Round 4b residuals: near-identical scaffold escaped
-        # the round-4 bars precisely because it was identical
-        # (ratio gate), and small idiom fragments (effect
-        # cleanup tail, docstring+empty-init, kwargs tail,
-        # signature+docstring, single t() call, generic error
-        # ternary, import+_utc_now) survived as pair-only Low
-        # findings. The drop is now by substance, not ratio:
-        #   - no identical logic line at all (and not a JSX
-        #     unit, and not a large declaration surface);
-        #   - field-declaration-dominated (ORM/type fields
-        #     with at most 2 stray identical code lines);
-        #   - small idiom fragment: <=1 identical effective
-        #     code line inside <=6 identical lines, reported
-        #     for one pair only. The same fragment in >=4
-        #     regions is a repeated boilerplate unit (the
-        #     error-class __init__ cluster) and reports once
-        #     at Low; a JSX unit or mirrored-API method
-        #     likewise stays. A small clone with >=2 identical
-        #     logic lines is a real clone and stays.
-        # A signature fragment that tiled with a body fragment
-        # has identical code in its union stats and stays.
-        # Called by _medium, _parse_jscpd. Inputs: stats. Returns bool.
-        def _large_declaration(stats: dict) -> bool:
-            # Round 4c: a large identical declaration/config
-            # surface stays Medium even with a few code-shaped
-            # lines (a ~96-line token surface with two palette
-            # openers was pushed Low by the zero-code
-            # narrowing). Code must stay a small fraction of
-            # the surface; a logic-bearing span earns Medium
-            # by the code paths below instead.
-            return (stats["declaration"] >= 16
-                    and stats["total"] >= 20
-                    and stats["ratio"] >= 0.75
-                    and stats["code_all"]
-                    <= max(2, stats["declaration"] // 8))
+    pairs: dict[tuple, dict] = {}
+    for i in kept:
+        first, second, _lines = clones[i]
+        pair = tuple(sorted((first[0], second[0])))
+        by_file = pairs.setdefault(pair, {})
+        for rel, start, end in (first, second):
+            by_file.setdefault(rel, []).append((start, end))
+    for by_file in pairs.values():
+        measure(by_file)
+    max_lines = max(clones[i][2] for i in kept)
+    # Identical-line substance (round 3): the best identical
+    # statistics over the kept clones and over each file
+    # pair's merged union spans (tiling fragments of one copy
+    # measure as the one block). Medium needs at least 8
+    # identical effective code lines — counting identifier-
+    # normalised lines for renamed-variable mirrored logic
+    # at high token similarity — or a logic-dominated long
+    # clone (>=5 identical code lines inside >=9 identical
+    # lines, code dominating declaration + comment by 3+;
+    # phase 2b: an enum constructor + one-line accessors
+    # sharing 5 code lines against 3 declaration lines is
+    # honestly Low, while 5 logic lines against a signature
+    # is Medium). Interface/
+    # signature parity (declaration/comment dominated) never
+    # reaches Medium on span alone.
+    best_stats = None
+    stat_regions = [clones[i][:2] for i in kept]
+    for by_file in pairs.values():
+        merged_by_file = {}
+        for rel, spans in by_file.items():
+            merged_spans: list[list[int]] = []
+            for start, end in sorted(spans):
+                if merged_spans and start <= merged_spans[-1][1] + 9:
+                    merged_spans[-1][1] = max(
+                        merged_spans[-1][1], end)
+                else:
+                    merged_spans.append([start, end])
+            merged_by_file[rel] = merged_spans
+        files = sorted(merged_by_file)
+        if len(files) == 2:
+            for span_a, span_b in zip(merged_by_file[files[0]],
+                                      merged_by_file[files[1]]):
+                stat_regions.append((
+                    (files[0], span_a[0], span_a[1]),
+                    (files[1], span_b[0], span_b[1])))
+    # Called by _describe_clone_group. Inputs: stats. Returns tuple.
+    def _stats_rank(stats: dict) -> tuple:
+        renamed = stats["norm_code"] \
+            if stats["ratio"] >= 0.8 else 0
+        return (max(stats["code"], renamed),
+                stats["code"], stats["total"])
 
-        # A JSX/config unit exempts the cluster only when the
-        # unit itself is dense and near-identical (round 4c:
-        # the code_present==0 clause had no JSX exemption and
-        # ate a pure-JSX token field / button; an unqualified
-        # exemption would resurrect scaffold clusters that
-        # merely contain a JSX fragment).
-        jsx_unit_cluster = any(
-            (s["jsx"] >= 4 and s["jsx_open"] >= 2
-             and s["total"] >= 6 and s["ratio"] >= 0.7
-             and s["total"] * 2 >= s["nonblank"])
-            # Round 4d: a button unit whose one side carries
-            # extra style-function lines is not half-identical
-            # by span, but >=6 identical JSX lines with >=3
-            # opening/attribute lines is still a real UI unit;
-            # a closing-tags-only fragment has jsx_open == 0
-            # and still drops.
-            or (s["jsx"] >= 6 and s["jsx_open"] >= 3
-                and s["total"] >= 8 and s["ratio"] >= 0.6)
-            for s in all_stats)
-        config_unit_cluster = any(
-            s["config_decl"] >= 6 and s["total"] >= 8
-            and s["ratio"] >= 0.7 and s["field_decl"] <= 2
-            and s["total"] * 2 >= s["nonblank"]
-            for s in all_stats)
-        # Round 4d small argument/prop unit: >=2 identical
-        # argument lines carrying real values inside a small
-        # near-identical clone is honest Low duplication
-        # (a create_user call, a QualityFlag construction, an
-        # ErrorState prop block). The mirrored-API signature
-        # requirement in round 4c ate these because kwargs
-        # are not signature lines; a same-name passthrough
-        # tail carries no arg lines and still drops.
-        arg_unit_cluster = any(
-            s["arg_lines"] >= 2 and 4 <= s["total"] <= 8
-            and s["ratio"] >= 0.85 and s["field_decl"] <= 2
-            for s in all_stats)
-        unit_cluster = jsx_unit_cluster or config_unit_cluster \
-            or arg_unit_cluster
-        # Mirrored-API unit: a near-identical signature +
-        # delegate/near-identical body (2-4 declaration lines,
-        # ratio >=0.9) is a real mirrored method, kept Low —
-        # unlike a signature fragment whose bodies differ or
-        # a field-declaration surface.
-        # Round 4c: at least two of the declaration lines
-        # must actually be signature lines -- a kwargs/config
-        # call tail (``source=source,``) is declaration-shaped
-        # but is not a mirrored API surface.
-        mirrored_api = any(
-            s["ratio"] >= 0.9 and 2 <= s["declaration"] <= 4
-            and s["signature"] >= 2
-            and s["field_decl"] == 0 and 4 <= s["total"] <= 6
-            for s in all_stats)
-        if readable_any and best_stats is not None and (
-                (not unit_cluster
-                    and best_stats["code_present"] == 0)
-                or (not unit_cluster and not mirrored_api
-                    and best_stats["code_all"] == 0
-                    and best_stats["norm_code"] == 0)
-                or (not jsx_unit_cluster
-                    and best_stats["code"] <= 2
-                    and best_stats["field_decl"] >= 8
-                    and best_stats["field_decl"] * 5
-                    >= best_stats["declaration"] * 3)
-                # Small fragment: pair-only form, or -- round
-                # 4c -- at most one identical executable line
-                # in any number of regions (import + signature
-                # + one trivial return repeated across model
-                # files is scaffold, however often it repeats;
-                # a boilerplate unit with >=2 identical
-                # executable lines, the error-class __init__,
-                # still reports once at Low).
-                or (not unit_cluster and not mirrored_api
-                    and best_stats["code"] <= 1
-                    and max(s["total"] for s in all_stats) <= 6
-                    and (len(regions) < 4
-                         or best_stats["code_all"] <= 1))) \
-                and not any(_large_declaration(s) for s in all_stats):
+    # Per-region identical-substance score (phase 2c): the
+    # best identical effective code count of any clone or
+    # union pair the region participates in. The anchor
+    # must be a location where substantive lines are
+    # actually duplicated; an abstract-API/Javadoc region
+    # that tiled into the cluster sharing one identical
+    # line must not anchor a Medium finding whose real
+    # duplication is between implementations.
+    region_score: dict[tuple, int] = {}
+    region_total: dict[tuple, int] = {}
+    all_stats: list[dict] = []
+    for regions_pair in stat_regions:
+        stats = _identical_clone_stats(root, regions_pair)
+        if stats is None:
             continue
-        if readable_any and best_stats is not None:
-            display_lines = max(union_lines, max_lines)
-            # Exact-common display (round 4): the claimed span
-            # of a token-shape match can be several times the
-            # lines actually identical (claimed 124, exact 35);
-            # never claim more duplicated lines than the exact
-            # common substance (identifier-normalised lines
-            # count for renamed-variable mirrored logic).
-            exact_lines = max(
-                (s["total"] + (s["norm_code"] - s["code"]
-                               if s["ratio"] >= 0.8 else 0)
-                 for s in all_stats), default=0)
-            if exact_lines >= 3:
-                display_lines = min(display_lines, exact_lines)
-            # Severity scale (round 4b recalibration; DESIGN.md
-            # "jscpd severity scale"). Medium is earned by
-            # exact-common substance AND density together — a
-            # long scaffold-heavy span sharing generic frame
-            # lines is Low however long jscpd claims it is,
-            # while a dense duplicated unit is Medium even
-            # when many of its lines are declaration/JSX
-            # frame. Any stat region (single clone or tiling
-            # union) may earn Medium; the inflated union alone
-            # cannot. Paths:
-            #   A substantive: >=8 identical effective code
-            #     lines (identifier-normalised counts at high
-            #     similarity), token ratio >=0.4, and at least
-            #     half the fuller side actually identical.
-            #   A' absolute: >=15 identical effective code
-            #     lines at ratio >=0.35 — that much copied
-            #     logic is Medium even inside a longer span.
-            #   B unit: >=15 identical lines forming one dense
-            #     unit (ratio >=0.7, at least half identical,
-            #     >=4 code lines or a JSX unit, not field-declaration
-            #     scaffold unless it is a JSX unit) — a copied
-            #     error class / pill-row whose frame lines are
-            #     declaration-shaped.
-            #   C small logic: >=5 code lines dominating a
-            #     >=9-line identical span at ratio >=0.75.
-            #   Large declaration surface (above).
-            # Everything else is Low: in particular exact
-            # clones of <=10 lines with <5 dominating code
-            # lines, and scaffold spans whose identical lines
-            # are a minority of the span.
-            # Called by _parse_jscpd. Inputs: stats. Returns bool.
-            def _medium(stats: dict) -> bool:
-                if _large_declaration(stats):
-                    return True
-                code = stats["code"]
-                norm = stats["norm_code"] \
-                    if stats["ratio"] >= 0.8 else 0
-                substantive = max(code, norm)
-                # Identical comment/import lines are frame,
-                # not unit substance: a shared docstring must
-                # not inflate a small logic clone to Medium.
-                unit_total = stats["total"] - stats["comment"] \
-                    - stats["import"]
-                dense = unit_total * 2 >= stats["nonblank"]
-                if substantive >= 15 and stats["ratio"] >= 0.35:
-                    return True
-                if substantive >= _JSCPD_MEDIUM_SUBSTANTIVE \
-                        and stats["ratio"] >= 0.4 and dense:
-                    return True
-                # Round 4c: >=4 effective code lines (or a
-                # JSX unit) -- a fetch-effect frame / simple
-                # API wrappers carry at most 3 once frame
-                # idiom is excluded, while a copied error
-                # class carries 4 and a pill-row is JSX.
-                # Round 4d: the unit path does not earn Medium
-                # for a cluster spread over many regions --
-                # the same frame/JSX boilerplate in seven or
-                # more places is the screen scaffold every
-                # copy carries, reported once at Low (like
-                # the error-class cluster). Substantive logic
-                # (paths A/A') and a large declaration
-                # surface still earn Medium however many
-                # copies there are; a dense unit in a few
-                # places (pill-row, error class) stays Medium.
-                if unit_total >= 15 and len(regions) < 7 \
-                        and (code >= 4 or stats["jsx"] >= 8) \
-                        and stats["ratio"] >= 0.7 and dense \
-                        and (stats["jsx"] >= 8
-                             or stats["declaration"] <= code * 3):
-                    return True
-                return (
-                    code >= _JSCPD_MEDIUM_LINES_SUBSTANTIVE
-                    and stats["total"]
-                    >= _JSCPD_MEDIUM_LINES - 1
-                    and stats["ratio"] >= 0.75
-                    # Code density: a small helper loop
-                    # padded with braces (5 code lines in a
-                    # 14-line span) is Low; 5 logic lines in
-                    # a 9-line span is Medium. Brace lines
-                    # must not inflate total. Round 4d: the
-                    # density counts identical executable
-                    # lines (code_all) -- a verbatim small
-                    # unit's frame lines (call openers, a
-                    # bare return) are part of the copied
-                    # unit, and excluding them understated a
-                    # dense unavailable-branch / error-handler
-                    # clone to Low. The >=5 effective-code
-                    # bar still keeps simple wrappers and
-                    # request helpers (<=4) Low.
-                    and stats["code_all"] * 2 >= stats["nonblank"]
-                    and code >= stats["declaration"]
-                    + stats["comment"] + 2)
+        all_stats.append(stats)
+        score = _stats_rank(stats)[0]
+        for rel, start, _end in regions_pair:
+            key = (rel, start)
+            if score > region_score.get(key, 0):
+                region_score[key] = score
+            if stats["total"] > region_total.get(key, 0):
+                region_total[key] = stats["total"]
+        if best_stats is None \
+                or _stats_rank(stats) > _stats_rank(best_stats):
+            best_stats = stats
+    result = _score_clone_group(regions, all_stats, best_stats, readable_any,
+                                union_lines, max_lines, substantive)
+    if result is None:
+        return None
+    severity, display_lines = result
+    return _locate_clone_group(root, regions, region_score, region_total,
+                               severity, display_lines)
 
-            severity = "Medium" if any(
-                _medium(s) for s in all_stats) else "Low"
-        elif readable_any:
-            display_lines = max(union_lines, max_lines)
-            severity = "Medium" if (
-                substantive >= _JSCPD_MEDIUM_SUBSTANTIVE
-                or (display_lines >= _JSCPD_MEDIUM_LINES
-                    and substantive >= _JSCPD_MEDIUM_LINES_SUBSTANTIVE)
-            ) else "Low"
-        else:
-            # Files unreadable: fall back to raw clone size.
-            severity = "Medium" if max_lines >= 10 else "Low"
-            display_lines = max_lines
-        # Anchor on a production region when the class has one;
-        # cap only when the anchor (or every region) is non-prod.
-        contexts = {region: _file_context(root, region[0])
-                    for region in regions}
-        anchor = next((r for r in regions if contexts[r] is None),
-                      regions[0])
-        # Re-anchor a mis-anchored cluster (phase 2c): the
-        # alphabetical-first region shares at most 2 identical
-        # substantive lines with any counterpart while another
-        # region pair shares many (>=5) — the finding belongs
-        # at the substantive pair, not at the abstract
-        # declaration/Javadoc region that merely tiled in.
-        # The scaffold region also leaves the location list:
-        # it is not another copy of the duplicated logic.
-        reanchored = False
-        unit_best_total = 0
-        if region_score.get((anchor[0], anchor[1]), 0) <= 2:
-            substantive_regions = [
+
+def _score_clone_group(regions, all_stats, best_stats, readable_any,
+                       union_lines, max_lines, substantive) -> tuple[str, int] | None:
+    """Return severity and defensible line count, or omit a scaffold-only group."""
+    # Cluster-level scaffold drop (phase 2b): a cluster that
+    # is scaffold all the way through — no substantive code
+    # on either side (header/Javadoc/interface parity), or
+    # no identical code and at most a mandated signature
+    # line (banner/Javadoc tail) — is not duplicated logic,
+    # however identical the scaffold is. A signature
+    # fragment that tiled with a body fragment has identical
+    # code in its union stats and stays; a fuller mirrored
+    # declaration block (identical declaration >= 2) with a
+    # near-identical body stays Low.
+    #
+    # Round 4: declaration lines no longer count as code, so
+    # this drop now also removes type/dataclass/ORM/router
+    # declaration scaffold and signature-only clusters. The
+    # one exception is a LARGE identical declaration/config
+    # surface (>=16 identical declaration lines inside >=20
+    # identical lines at high similarity — a duplicated
+    # theme-token/payload type file): that is a real
+    # duplicated surface that drifts, kept at Medium below.
+    #
+    # Round 4b residuals: near-identical scaffold escaped
+    # the round-4 bars precisely because it was identical
+    # (ratio gate), and small idiom fragments (effect
+    # cleanup tail, docstring+empty-init, kwargs tail,
+    # signature+docstring, single t() call, generic error
+    # ternary, import+_utc_now) survived as pair-only Low
+    # findings. The drop is now by substance, not ratio:
+    #   - no identical logic line at all (and not a JSX
+    #     unit, and not a large declaration surface);
+    #   - field-declaration-dominated (ORM/type fields
+    #     with at most 2 stray identical code lines);
+    #   - small idiom fragment: <=1 identical effective
+    #     code line inside <=6 identical lines, reported
+    #     for one pair only. The same fragment in >=4
+    #     regions is a repeated boilerplate unit (the
+    #     error-class __init__ cluster) and reports once
+    #     at Low; a JSX unit or mirrored-API method
+    #     likewise stays. A small clone with >=2 identical
+    #     logic lines is a real clone and stays.
+    # A signature fragment that tiled with a body fragment
+    # has identical code in its union stats and stays.
+    # Called by _medium, _score_clone_group. Inputs: stats. Returns bool.
+    def _large_declaration(stats: dict) -> bool:
+        # Round 4c: a large identical declaration/config
+        # surface stays Medium even with a few code-shaped
+        # lines (a ~96-line token surface with two palette
+        # openers was pushed Low by the zero-code
+        # narrowing). Code must stay a small fraction of
+        # the surface; a logic-bearing span earns Medium
+        # by the code paths below instead.
+        return (stats["declaration"] >= 16
+                and stats["total"] >= 20
+                and stats["ratio"] >= 0.75
+                and stats["code_all"]
+                <= max(2, stats["declaration"] // 8))
+
+    # A JSX/config unit exempts the cluster only when the
+    # unit itself is dense and near-identical (round 4c:
+    # the code_present==0 clause had no JSX exemption and
+    # ate a pure-JSX token field / button; an unqualified
+    # exemption would resurrect scaffold clusters that
+    # merely contain a JSX fragment).
+    jsx_unit_cluster = any(
+        (s["jsx"] >= 4 and s["jsx_open"] >= 2
+         and s["total"] >= 6 and s["ratio"] >= 0.7
+         and s["total"] * 2 >= s["nonblank"])
+        # Round 4d: a button unit whose one side carries
+        # extra style-function lines is not half-identical
+        # by span, but >=6 identical JSX lines with >=3
+        # opening/attribute lines is still a real UI unit;
+        # a closing-tags-only fragment has jsx_open == 0
+        # and still drops.
+        or (s["jsx"] >= 6 and s["jsx_open"] >= 3
+            and s["total"] >= 8 and s["ratio"] >= 0.6)
+        for s in all_stats)
+    config_unit_cluster = any(
+        s["config_decl"] >= 6 and s["total"] >= 8
+        and s["ratio"] >= 0.7 and s["field_decl"] <= 2
+        and s["total"] * 2 >= s["nonblank"]
+        for s in all_stats)
+    # Round 4d small argument/prop unit: >=2 identical
+    # argument lines carrying real values inside a small
+    # near-identical clone is honest Low duplication
+    # (a create_user call, a QualityFlag construction, an
+    # ErrorState prop block). The mirrored-API signature
+    # requirement in round 4c ate these because kwargs
+    # are not signature lines; a same-name passthrough
+    # tail carries no arg lines and still drops.
+    arg_unit_cluster = any(
+        s["arg_lines"] >= 2 and 4 <= s["total"] <= 8
+        and s["ratio"] >= 0.85 and s["field_decl"] <= 2
+        for s in all_stats)
+    unit_cluster = jsx_unit_cluster or config_unit_cluster \
+        or arg_unit_cluster
+    # Mirrored-API unit: a near-identical signature +
+    # delegate/near-identical body (2-4 declaration lines,
+    # ratio >=0.9) is a real mirrored method, kept Low —
+    # unlike a signature fragment whose bodies differ or
+    # a field-declaration surface.
+    # Round 4c: at least two of the declaration lines
+    # must actually be signature lines -- a kwargs/config
+    # call tail (``source=source,``) is declaration-shaped
+    # but is not a mirrored API surface.
+    mirrored_api = any(
+        s["ratio"] >= 0.9 and 2 <= s["declaration"] <= 4
+        and s["signature"] >= 2
+        and s["field_decl"] == 0 and 4 <= s["total"] <= 6
+        for s in all_stats)
+    if readable_any and best_stats is not None and (
+            (not unit_cluster
+                and best_stats["code_present"] == 0)
+            or (not unit_cluster and not mirrored_api
+                and best_stats["code_all"] == 0
+                and best_stats["norm_code"] == 0)
+            or (not jsx_unit_cluster
+                and best_stats["code"] <= 2
+                and best_stats["field_decl"] >= 8
+                and best_stats["field_decl"] * 5
+                >= best_stats["declaration"] * 3)
+            # Small fragment: pair-only form, or -- round
+            # 4c -- at most one identical executable line
+            # in any number of regions (import + signature
+            # + one trivial return repeated across model
+            # files is scaffold, however often it repeats;
+            # a boilerplate unit with >=2 identical
+            # executable lines, the error-class __init__,
+            # still reports once at Low).
+            or (not unit_cluster and not mirrored_api
+                and best_stats["code"] <= 1
+                and max(s["total"] for s in all_stats) <= 6
+                and (len(regions) < 4
+                     or best_stats["code_all"] <= 1))) \
+            and not any(_large_declaration(s) for s in all_stats):
+        return None
+    if readable_any and best_stats is not None:
+        display_lines = max(union_lines, max_lines)
+        # Exact-common display (round 4): the claimed span
+        # of a token-shape match can be several times the
+        # lines actually identical (claimed 124, exact 35);
+        # never claim more duplicated lines than the exact
+        # common substance (identifier-normalised lines
+        # count for renamed-variable mirrored logic).
+        exact_lines = max(
+            (s["total"] + (s["norm_code"] - s["code"]
+                           if s["ratio"] >= 0.8 else 0)
+             for s in all_stats), default=0)
+        if exact_lines >= 3:
+            display_lines = min(display_lines, exact_lines)
+        # Severity scale (round 4b recalibration; DESIGN.md
+        # "jscpd severity scale"). Medium is earned by
+        # exact-common substance AND density together — a
+        # long scaffold-heavy span sharing generic frame
+        # lines is Low however long jscpd claims it is,
+        # while a dense duplicated unit is Medium even
+        # when many of its lines are declaration/JSX
+        # frame. Any stat region (single clone or tiling
+        # union) may earn Medium; the inflated union alone
+        # cannot. Paths:
+        #   A substantive: >=8 identical effective code
+        #     lines (identifier-normalised counts at high
+        #     similarity), token ratio >=0.4, and at least
+        #     half the fuller side actually identical.
+        #   A' absolute: >=15 identical effective code
+        #     lines at ratio >=0.35 — that much copied
+        #     logic is Medium even inside a longer span.
+        #   B unit: >=15 identical lines forming one dense
+        #     unit (ratio >=0.7, at least half identical,
+        #     >=4 code lines or a JSX unit, not field-declaration
+        #     scaffold unless it is a JSX unit) — a copied
+        #     error class / pill-row whose frame lines are
+        #     declaration-shaped.
+        #   C small logic: >=5 code lines dominating a
+        #     >=9-line identical span at ratio >=0.75.
+        #   Large declaration surface (above).
+        # Everything else is Low: in particular exact
+        # clones of <=10 lines with <5 dominating code
+        # lines, and scaffold spans whose identical lines
+        # are a minority of the span.
+        # Called by _score_clone_group. Inputs: stats. Returns bool.
+        def _medium(stats: dict) -> bool:
+            if _large_declaration(stats):
+                return True
+            code = stats["code"]
+            norm = stats["norm_code"] \
+                if stats["ratio"] >= 0.8 else 0
+            substantive = max(code, norm)
+            # Identical comment/import lines are frame,
+            # not unit substance: a shared docstring must
+            # not inflate a small logic clone to Medium.
+            unit_total = stats["total"] - stats["comment"] \
+                - stats["import"]
+            dense = unit_total * 2 >= stats["nonblank"]
+            if substantive >= 15 and stats["ratio"] >= 0.35:
+                return True
+            if substantive >= _JSCPD_MEDIUM_SUBSTANTIVE \
+                    and stats["ratio"] >= 0.4 and dense:
+                return True
+            # Round 4c: >=4 effective code lines (or a
+            # JSX unit) -- a fetch-effect frame / simple
+            # API wrappers carry at most 3 once frame
+            # idiom is excluded, while a copied error
+            # class carries 4 and a pill-row is JSX.
+            # Round 4d: the unit path does not earn Medium
+            # for a cluster spread over many regions --
+            # the same frame/JSX boilerplate in seven or
+            # more places is the screen scaffold every
+            # copy carries, reported once at Low (like
+            # the error-class cluster). Substantive logic
+            # (paths A/A') and a large declaration
+            # surface still earn Medium however many
+            # copies there are; a dense unit in a few
+            # places (pill-row, error class) stays Medium.
+            if unit_total >= 15 and len(regions) < 7 \
+                    and (code >= 4 or stats["jsx"] >= 8) \
+                    and stats["ratio"] >= 0.7 and dense \
+                    and (stats["jsx"] >= 8
+                         or stats["declaration"] <= code * 3):
+                return True
+            return (
+                code >= _JSCPD_MEDIUM_LINES_SUBSTANTIVE
+                and stats["total"]
+                >= _JSCPD_MEDIUM_LINES - 1
+                and stats["ratio"] >= 0.75
+                # Code density: a small helper loop
+                # padded with braces (5 code lines in a
+                # 14-line span) is Low; 5 logic lines in
+                # a 9-line span is Medium. Brace lines
+                # must not inflate total. Round 4d: the
+                # density counts identical executable
+                # lines (code_all) -- a verbatim small
+                # unit's frame lines (call openers, a
+                # bare return) are part of the copied
+                # unit, and excluding them understated a
+                # dense unavailable-branch / error-handler
+                # clone to Low. The >=5 effective-code
+                # bar still keeps simple wrappers and
+                # request helpers (<=4) Low.
+                and stats["code_all"] * 2 >= stats["nonblank"]
+                and code >= stats["declaration"]
+                + stats["comment"] + 2)
+
+        severity = "Medium" if any(
+            _medium(s) for s in all_stats) else "Low"
+    elif readable_any:
+        display_lines = max(union_lines, max_lines)
+        severity = "Medium" if (
+            substantive >= _JSCPD_MEDIUM_SUBSTANTIVE
+            or (display_lines >= _JSCPD_MEDIUM_LINES
+                and substantive >= _JSCPD_MEDIUM_LINES_SUBSTANTIVE)
+        ) else "Low"
+    else:
+        # Files unreadable: fall back to raw clone size.
+        severity = "Medium" if max_lines >= 10 else "Low"
+        display_lines = max_lines
+    return severity, display_lines
+
+
+def _locate_clone_group(root, regions, region_score, region_total,
+                        severity, display_lines) -> Finding:
+    """Anchor the finding in production code and consolidate overlapping copies."""
+    # Anchor on a production region when the class has one;
+    # cap only when the anchor (or every region) is non-prod.
+    contexts = {region: _file_context(root, region[0])
+                for region in regions}
+    anchor = next((r for r in regions if contexts[r] is None),
+                  regions[0])
+    # Re-anchor a mis-anchored cluster (phase 2c): the
+    # alphabetical-first region shares at most 2 identical
+    # substantive lines with any counterpart while another
+    # region pair shares many (>=5) — the finding belongs
+    # at the substantive pair, not at the abstract
+    # declaration/Javadoc region that merely tiled in.
+    # The scaffold region also leaves the location list:
+    # it is not another copy of the duplicated logic.
+    reanchored = False
+    unit_best_total = 0
+    if region_score.get((anchor[0], anchor[1]), 0) <= 2:
+        substantive_regions = [
+            r for r in regions
+            if region_score.get((r[0], r[1]), 0)
+            >= _JSCPD_MEDIUM_LINES_SUBSTANTIVE]
+        if substantive_regions:
+            production = [r for r in substantive_regions
+                          if contexts[r] is None]
+            pool = production or substantive_regions
+            best_score = max(
+                region_score[(r[0], r[1])] for r in pool)
+            anchor = next(
+                r for r in pool
+                if region_score[(r[0], r[1])] == best_score)
+            reanchored = True
+    if not reanchored:
+        # Round 4d unit re-anchor: the alphabetical-first
+        # region is only a small fragment of the cluster
+        # (a style-entry fragment, an effect-cleanup tail)
+        # while another pair carries at least twice the
+        # identical lines and a real unit (>=15). The
+        # finding belongs at that pair, with its honest
+        # line count; fragment locations sharing less
+        # than half the unit leave the location list
+        # below instead of claiming the full unit.
+        anchor_total = region_total.get(
+            (anchor[0], anchor[1]), 0)
+        best_total = max(region_total.values(), default=0)
+        if best_total >= 15 and anchor_total * 2 < best_total:
+            unit_regions = [
                 r for r in regions
-                if region_score.get((r[0], r[1]), 0)
-                >= _JSCPD_MEDIUM_LINES_SUBSTANTIVE]
-            if substantive_regions:
-                production = [r for r in substantive_regions
-                              if contexts[r] is None]
-                pool = production or substantive_regions
-                best_score = max(
-                    region_score[(r[0], r[1])] for r in pool)
-                anchor = next(
-                    r for r in pool
-                    if region_score[(r[0], r[1])] == best_score)
+                if region_total.get((r[0], r[1]), 0)
+                == best_total]
+            production = [r for r in unit_regions
+                          if contexts[r] is None]
+            pool = production or unit_regions
+            if pool:
+                anchor = pool[0]
                 reanchored = True
-        if not reanchored:
-            # Round 4d unit re-anchor: the alphabetical-first
-            # region is only a small fragment of the cluster
-            # (a style-entry fragment, an effect-cleanup tail)
-            # while another pair carries at least twice the
-            # identical lines and a real unit (>=15). The
-            # finding belongs at that pair, with its honest
-            # line count; fragment locations sharing less
-            # than half the unit leave the location list
-            # below instead of claiming the full unit.
-            anchor_total = region_total.get(
-                (anchor[0], anchor[1]), 0)
-            best_total = max(region_total.values(), default=0)
-            if best_total >= 15 and anchor_total * 2 < best_total:
-                unit_regions = [
-                    r for r in regions
-                    if region_total.get((r[0], r[1]), 0)
-                    == best_total]
-                production = [r for r in unit_regions
-                              if contexts[r] is None]
-                pool = production or unit_regions
-                if pool:
-                    anchor = pool[0]
-                    reanchored = True
-                    unit_best_total = best_total
-        context = contexts[anchor]
-        if context is None and all(contexts[r] is not None
-                                   for r in regions):
-            context = contexts[regions[0]]
-        label = ""
-        if context is not None:
-            label = _context_label(context, "Low", severity)
-            severity = _cap_severity(severity, "Low")
-        # Build-script boilerplate (require/header blocks shared
-        # by build-*.js entry points) caps at Low like example
-        # context; a production clone of the same code does not.
-        if context is None and all(
-                re.match(r"build[-_.]",
-                         Path(region[0]).name.lower())
-                for region in regions):
-            label = _cap_label("build-script context", "Low", severity)
-            severity = _cap_severity(severity, "Low")
-        # The claimed clone size can exceed the file itself
-        # (generated-bundle reports); never claim more lines
-        # than the anchor file has.
-        anchor_lines = _file_lines(root, anchor[0])
-        if anchor_lines:
-            display_lines = min(display_lines, len(anchor_lines))
-        # Location list cosmetics (re-verification): dedupe by
-        # (file, start) — the same location arrived with several
-        # fragment lengths — and remove the finding's own
-        # location, including offset fragments of the anchor block
-        # in the anchor file ("also appears in" itself a few
-        # lines later). A non-overlapping second location in the
-        # anchor file is a real other location and stays.
-        deduped_regions: dict[tuple, tuple] = {}
-        for region in regions:
-            key = (region[0], region[1])
-            if key not in deduped_regions \
-                    or region[2] > deduped_regions[key][2]:
-                deduped_regions[key] = region
-        # The anchor block may be a chain of tiling fragments;
-        # fragment locations inside that merged span in the
-        # anchor file are the finding itself, not other
-        # locations. The span grows over the fragment gaps
-        # clustering merges (<=32 for a docstring fragment), so
-        # a merged second fragment in the anchor file is not
-        # listed as another copy of itself; a genuinely separate
-        # copy in the anchor file sits further away and stays.
-        anchor_span = [anchor[1], anchor[2]]
-        changed = True
-        while changed:
-            changed = False
-            for region in deduped_regions.values():
-                if region[0] != anchor[0]:
-                    continue
-                if region[1] <= anchor_span[1] + 32 \
-                        and region[2] >= anchor_span[0] - 32:
-                    if region[1] < anchor_span[0] \
-                            or region[2] > anchor_span[1]:
-                        anchor_span[0] = min(anchor_span[0], region[1])
-                        anchor_span[1] = max(anchor_span[1], region[2])
-                        changed = True
+                unit_best_total = best_total
+    context = contexts[anchor]
+    if context is None and all(contexts[r] is not None
+                               for r in regions):
+        context = contexts[regions[0]]
+    label = ""
+    if context is not None:
+        label = _context_label(context, "Low", severity)
+        severity = _cap_severity(severity, "Low")
+    # Build-script boilerplate (require/header blocks shared
+    # by build-*.js entry points) caps at Low like example
+    # context; a production clone of the same code does not.
+    if context is None and all(
+            re.match(r"build[-_.]",
+                     Path(region[0]).name.lower())
+            for region in regions):
+        label = _cap_label("build-script context", "Low", severity)
+        severity = _cap_severity(severity, "Low")
+    # The claimed clone size can exceed the file itself
+    # (generated-bundle reports); never claim more lines
+    # than the anchor file has.
+    anchor_lines = _file_lines(root, anchor[0])
+    if anchor_lines:
+        display_lines = min(display_lines, len(anchor_lines))
+    # Location list cosmetics (re-verification): dedupe by
+    # (file, start) — the same location arrived with several
+    # fragment lengths — and remove the finding's own
+    # location, including offset fragments of the anchor block
+    # in the anchor file ("also appears in" itself a few
+    # lines later). A non-overlapping second location in the
+    # anchor file is a real other location and stays.
+    deduped_regions: dict[tuple, tuple] = {}
+    for region in regions:
+        key = (region[0], region[1])
+        if key not in deduped_regions \
+                or region[2] > deduped_regions[key][2]:
+            deduped_regions[key] = region
+    # The anchor block may be a chain of tiling fragments;
+    # fragment locations inside that merged span in the
+    # anchor file are the finding itself, not other
+    # locations. The span grows over the fragment gaps
+    # clustering merges (<=32 for a docstring fragment), so
+    # a merged second fragment in the anchor file is not
+    # listed as another copy of itself; a genuinely separate
+    # copy in the anchor file sits further away and stays.
+    anchor_span = [anchor[1], anchor[2]]
+    changed = True
+    while changed:
+        changed = False
+        for region in deduped_regions.values():
+            if region[0] != anchor[0]:
+                continue
+            if region[1] <= anchor_span[1] + 32 \
+                    and region[2] >= anchor_span[0] - 32:
+                if region[1] < anchor_span[0] \
+                        or region[2] > anchor_span[1]:
+                    anchor_span[0] = min(anchor_span[0], region[1])
+                    anchor_span[1] = max(anchor_span[1], region[2])
+                    changed = True
+    others = [r for r in sorted(deduped_regions.values())
+              if not (r[0] == anchor[0]
+                      and r[1] <= anchor_span[1]
+                      and r[2] >= anchor_span[0])]
+    if not others:
         others = [r for r in sorted(deduped_regions.values())
-                  if not (r[0] == anchor[0]
-                          and r[1] <= anchor_span[1]
-                          and r[2] >= anchor_span[0])]
-        if not others:
-            others = [r for r in sorted(deduped_regions.values())
-                      if r != anchor]
-        # Sub-fragment starts inside the same copy are one
-        # location, not several (stream E): collapse same-file
-        # regions that overlap or tile within the fragment gap
-        # into the earliest start. Genuinely separate copies in
-        # one file (further apart) each stay listed.
-        collapsed: list[list] = []
-        for region in others:
-            if collapsed and collapsed[-1][0] == region[0] \
-                    and region[1] <= collapsed[-1][2] + 9:
-                collapsed[-1][2] = max(collapsed[-1][2], region[2])
-            else:
-                collapsed.append([region[0], region[1], region[2]])
-        others = [tuple(region) for region in collapsed]
-        if reanchored:
-            if unit_best_total:
-                kept_others = [
-                    r for r in others
-                    if region_total.get((r[0], r[1]), 0) * 2
-                    >= unit_best_total]
-            else:
-                kept_others = [
-                    r for r in others
-                    if region_score.get((r[0], r[1]), 0) > 2]
-            if kept_others:
-                others = kept_others
-        locations = ", ".join(
-            f"{rel} (line {start})" for rel, start, _end in others[:5])
-        if len(others) > 5:
-            locations += f", and {len(others) - 5} more locations"
-        findings.append(Finding(
-            tool="jscpd", rule_id="jscpd-duplicate",
-            category="duplication", severity=severity,
-            file=anchor[0], line=anchor[1], col=0,
-            message=f"Duplicated code ({display_lines} lines) also "
-                    f"appears in {locations}.{label}",
-            fix="Extract the duplicated block into a shared function.",
-            safe_fix=False,
-        ))
-    findings.sort(key=lambda f: (f.file, f.line))
-    return findings
+                  if r != anchor]
+    # Sub-fragment starts inside the same copy are one
+    # location, not several (stream E): collapse same-file
+    # regions that overlap or tile within the fragment gap
+    # into the earliest start. Genuinely separate copies in
+    # one file (further apart) each stay listed.
+    collapsed: list[list] = []
+    for region in others:
+        if collapsed and collapsed[-1][0] == region[0] \
+                and region[1] <= collapsed[-1][2] + 9:
+            collapsed[-1][2] = max(collapsed[-1][2], region[2])
+        else:
+            collapsed.append([region[0], region[1], region[2]])
+    others = [tuple(region) for region in collapsed]
+    if reanchored:
+        if unit_best_total:
+            kept_others = [
+                r for r in others
+                if region_total.get((r[0], r[1]), 0) * 2
+                >= unit_best_total]
+        else:
+            kept_others = [
+                r for r in others
+                if region_score.get((r[0], r[1]), 0) > 2]
+        if kept_others:
+            others = kept_others
+    locations = ", ".join(
+        f"{rel} (line {start})" for rel, start, _end in others[:5])
+    if len(others) > 5:
+        locations += f", and {len(others) - 5} more locations"
+    return Finding(
+        tool="jscpd", rule_id="jscpd-duplicate",
+        category="duplication", severity=severity,
+        file=anchor[0], line=anchor[1], col=0,
+        message=f"Duplicated code ({display_lines} lines) also "
+                f"appears in {locations}.{label}",
+        fix="Extract the duplicated block into a shared function.",
+        safe_fix=False,
+    )
 
 
 # Called by _parse_osv. Inputs: vulns. Returns str | None.

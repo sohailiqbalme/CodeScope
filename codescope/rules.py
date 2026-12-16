@@ -830,7 +830,7 @@ def rule_r3_duplicate_definition(table: SymbolTable,
     return findings
 
 
-# Called by _direct_import_pairs, rule_r3_duplicate_definition. Inputs: table, files, resolver.
+# Called by rule_r3_duplicate_definition. Inputs: table, files, resolver.
 # Returns set[tuple[str, str]].
 def _direct_import_edges(table: SymbolTable,
                          files: list[str],
@@ -854,17 +854,6 @@ def _direct_import_edges(table: SymbolTable,
             if target is not None and target in file_set and target != file:
                 edges.add((file, target))
     return edges
-
-
-def _direct_import_pairs(table: SymbolTable,
-                         files: list[str],
-                         resolver: ImportResolver | None = None,
-                         ) -> set[frozenset]:
-    """Undirected version of _direct_import_edges."""
-    return {
-        frozenset(edge)
-        for edge in _direct_import_edges(table, files, resolver=resolver)
-    }
 
 
 # Called by rule_r3_duplicate_definition. Inputs: table, files, unguarded_only, resolver,
@@ -1127,11 +1116,14 @@ def rule_r7_missing_config_key(table: SymbolTable) -> list[Finding]:
 def rule_r8_missing_db_table(table: SymbolTable) -> list[Finding]:
     """R8: SQL in code names a table that no schema / migration creates.
 
-    Only runs when a *.sql file exists in the project.
+    A schema file or a literal CREATE TABLE statement provides evidence.
     """
     if not table.has_schema:
         return []
     known = {t.lower() for t in table.db_tables}
+    # SQLite supplies these catalog aliases even in an empty database.
+    known.update({"sqlite_master", "sqlite_schema", "sqlite_temp_master",
+                  "sqlite_temp_schema"})
     findings: list[Finding] = []
     for use in table.sql_uses:
         if use.table.lower() in known:
@@ -1139,7 +1131,7 @@ def rule_r8_missing_db_table(table: SymbolTable) -> list[Finding]:
         findings.append(_finding(
             "R8", "error", "High", use.file, use.line,
             f"SQL {use.statement} uses table '{use.table}', which is "
-            f"not created by any schema or migration file.",
+            f"not created by any detected schema or migration.",
             fix=f"Create the '{use.table}' table, or fix the table name.",
         ))
     return findings
