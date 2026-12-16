@@ -247,23 +247,6 @@ def _open_conn() -> sqlite3.Connection:
     return store.init_db(db_path())
 
 
-# Inputs: scan_id, status. Returns None. Writes sqlite state.
-def _mark_scan_status(scan_id: int, status: str) -> None:
-    """Best-effort status update for one stored scan row."""
-    try:
-        conn = _open_conn()
-        try:
-            conn.execute(
-                "UPDATE scans SET status = ?, finished_at = datetime('now')"
-                " WHERE id = ?", (status, scan_id),
-            )
-            conn.commit()
-        finally:
-            conn.close()
-    except Exception as exc:  # the job status already says what happened
-        logger.warning("could not mark scan %s as %s: %s", scan_id, status, exc)
-
-
 # Called by _run_scan. Inputs: source. Returns None. Writes sqlite state.
 def _mark_latest_running_scan_failed(source: str) -> None:
     """Best effort: mark the newest still-running scan row failed.

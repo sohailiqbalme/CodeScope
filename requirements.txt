@@ -10,6 +10,7 @@ charset-normalizer==3.5.3
 click==8.4.2
 click-option-group==0.5.10
 colorama==0.4.6
+defusedxml==0.7.1
 cryptography==50.0.2
 exceptiongroup==1.2.2
 face==26.0.1
@@ -29,7 +30,6 @@ jsonschema-specifications==2025.9.1
 lizard==1.26.1
 markdown-it-py==4.3.0
 MarkupSafe==3.0.4
-mcp==1.29.0
 mdurl==0.1.2
 narwhals==2.30.0
 numpy==2.5.5
@@ -78,7 +78,6 @@ tzdata==2026.6
 urllib3==2.8.0
 uvicorn==0.55.0
 watchdog==7.1.1
-wcmatch==8.5.2
 websockets==17.4
 wrapt==1.17.3
 zipp==4.1.2

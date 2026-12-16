@@ -24,19 +24,20 @@ import threading
 import time
 import tomllib
 import urllib.error
-import urllib.request
-import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta
 from pathlib import Path
+
+from defusedxml import ElementTree as ET
+from defusedxml.common import DefusedXmlException
 
 from .config import (
     DEPRECATED_PACKAGES,
     NETWORK_TIMEOUT,
-    REGISTRY_CACHE_TTL_SECONDS,
     REGISTRY_MAX_RETRIES,
     REGISTRY_RETRY_BACKOFF_SECONDS,
     REGISTRY_STAGE_BUDGET_SECONDS,
 )
+from .manifest_scope import _filename_scope, _section_scope
 from .models import Finding
 
 logger = logging.getLogger(__name__)
@@ -516,81 +517,6 @@ def _spec_floor_version(spec) -> str | None:
         if _version_parts(base):
             return base
     return None
-
-
-def _version_from_spec(spec) -> str | None:
-    """Floor version of a spec string/table (see _spec_floor_version)."""
-    return _spec_floor_version(spec)
-
-
-# Scope keywords for requirements.txt section comments and
-# dependency-group names. Duplicated from normalizer.py on purpose:
-# F1 must read manifest structure the same way the Trivy/OSV scope
-# logic does (same pin, same cap, same label), but that logic is
-# private to normalizer.py and stream A owns that file in this fix
-# round — importing its privates would couple the two streams.
-# Keep the keyword sets in sync with normalizer._SECTION_KEYWORDS /
-# _filename_scope / _group_scope.
-_SECTION_KEYWORDS = (
-    ("test", ("test", "testing")),
-    ("docs", ("doc", "documentation")),
-    ("dev", ("dev", "development", "lint", "typing", "ci", "build",
-             "pre-commit", "precommit")),
-    ("runtime", ("runtime", "production", "main", "core", "dependencies",
-                 "requirements")),
-)
-
-
-# Called by _section_scope. Inputs: comment. Returns bool.
-def _is_section_header(comment: str) -> bool:
-    """True for a short title-like comment ("# Packaging",
-    "# Release tools:"), as opposed to an explanatory sentence.
-    A header is at most four words with no sentence punctuation;
-    a colon inside the text ("# Note: pinned for now") or a URL
-    makes it a note, not a header. Keep in sync with
-    normalizer._is_section_header."""
-    text = comment.strip().strip("#-=* ").rstrip(":").strip()
-    if not text or ":" in text or "/" in text:
-        return False
-    if any(mark in text for mark in ".,;()[]"):
-        return False
-    return 1 <= len(re.findall(r"[A-Za-z0-9]+", text)) <= 4
-
-
-# Called by parse_requirements. Inputs: comment, current, default. Returns str.
-def _section_scope(comment: str, current: str,
-                   default: str = "runtime") -> str:
-    """Scope after a requirements comment line.
-
-    A recognised keyword sets that scope (in a header or in an
-    explanatory comment — "# Used in our test cases"). An
-    UNRECOGNISED section header ("# Packaging" after
-    "# Documentation") resets to the file's default scope instead
-    of inheriting the previous section: inheriting labelled a
-    packaging tool docs-only (round-2 re-verification). A longer
-    explanatory comment with no keyword changes nothing, so a
-    note under a header does not lose the section's scope.
-    Keep in sync with normalizer._section_scope."""
-    lowered = comment.lower()
-    for scope, keywords in _SECTION_KEYWORDS:
-        if any(re.search(rf"\b{re.escape(word)}s?\b", lowered)
-               for word in keywords):
-            return scope
-    if _is_section_header(comment):
-        return default
-    return current
-
-
-# Called by parse_requirements. Inputs: filename. Returns str.
-def _filename_scope(filename: str) -> str:
-    lowered = filename.lower()
-    if "test" in lowered:
-        return "test"
-    if "doc" in lowered:
-        return "docs"
-    if "dev" in lowered:
-        return "dev"
-    return "runtime"
 
 
 # Called by parse_pyproject. Inputs: group. Returns str.
@@ -1182,7 +1108,7 @@ def parse_pom(path: Path) -> list[Dependency]:
     lines = _read_lines(path)
     try:
         tree = ET.parse(path)
-    except (OSError, ET.ParseError) as exc:
+    except (OSError, ET.ParseError, DefusedXmlException) as exc:
         logger.warning("cannot parse %s: %s", path, exc)
         return deps
     root = tree.getroot()
@@ -2757,7 +2683,7 @@ def scan_usage(root, files, deps, profiler=None) -> list[bool]:
     return used
 
 
-# Called by _check_one. Inputs: pkg, files, root. Returns bool.
+# Inputs: pkg, files, root. Returns bool.
 def is_used(pkg: str, files: list[Path], root: Path) -> bool:
     """True if any file evidences use of the package: an import in
     source, a script/CLI invocation, an HTML script/link
@@ -3178,7 +3104,7 @@ _REGISTRY_CONCURRENCY = {
 _REGISTRY_MAX_WORKERS = 8
 
 
-# Called by _run, _check_one. Inputs: dep. Returns tuple.
+# Called by _run. Inputs: dep. Returns tuple.
 def _registry_lookup_for(dep: Dependency):
     """(lookup_fn, ecosystem) for a dependency's manifest, or (None, None).
 
@@ -3472,41 +3398,7 @@ def _eol_info_cached(product: str, release: str, cache=None) -> dict | None:
     return info
 
 
-def _check_one(root: Path, dep: Dependency, files: list[Path],
-               profiler=None) -> list[Finding]:
-    """Check one dependency (sequential path, kept for compatibility).
-
-    New code uses :func:`scan_usage` + :func:`lookup_registries_parallel`
-    + :func:`_findings_for_dep` instead; this wrapper preserves the old
-    per-dependency behaviour (including its profiler buckets) for
-    direct callers.
-    """
-    import time as _time
-
-    name = dep.name
-    if profiler is None:
-        used = is_used(name, files, root)
-    else:
-        _t0 = _time.monotonic()
-        used = is_used(name, files, root)
-        profiler.add("dependency_usage_scan",
-                     (_time.monotonic() - _t0) * 1000.0,
-                     files=len(files), lookups=1)
-    lookup, ecosystem = _registry_lookup_for(dep)
-    info: dict | None = None
-    if lookup is not None:
-        if profiler is None:
-            info = lookup(name)
-        else:
-            _t0 = _time.monotonic()
-            info = lookup(name)
-            profiler.add(f"dependency_registry_{ecosystem}",
-                         (_time.monotonic() - _t0) * 1000.0, lookups=1,
-                         incomplete=1 if info is None else 0)
-    return _findings_for_dep(dep, used, info)
-
-
-# Called by _check_one, check_dependencies. Inputs: dep, used, info. Returns list[Finding].
+# Called by check_dependencies. Inputs: dep, used, info. Returns list[Finding].
 def _findings_for_dep(dep: Dependency, used: bool,
                       info: dict | None) -> list[Finding]:
     """F1 findings for one dependency, given its usage flag and registry info.

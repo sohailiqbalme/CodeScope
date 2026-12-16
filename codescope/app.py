@@ -73,15 +73,9 @@ for key, default in {
 
 
 # Identify a finding across dashboard reruns without relying on its current row position.
-# Called by _is_cancelled. Inputs: f. Returns tuple.
+# Used by the finding review controls. Inputs: f. Returns tuple.
 def _finding_key(f) -> tuple:
     return (f.file, f.line, f.rule_id)
-
-
-# Check whether the reviewer already dismissed this finding in the active session.
-# Called by Streamlit rerun. Inputs: f. Returns bool.
-def _is_cancelled(f) -> bool:
-    return _finding_key(f) in st.session_state["cancelled"]
 
 
 # Called by Streamlit rerun. Inputs: scan_id, finding, status. Returns bool. Writes sqlite state.
