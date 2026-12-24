@@ -384,6 +384,13 @@ lookups — cold numbers only compare on the same machine and network.
   are always checked — their vulnerability findings are the project's
   own.
 
+## License
+
+CodeScope is open source under the [MIT License](LICENSE). The external
+tools it runs are separate programs under their own licenses; see
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md). Public repository:
+https://github.com/sohailiqbalme/CodeScope
+
 ## History
 
 Past changes, measured test results, and fixes are recorded in

@@ -3,6 +3,20 @@
 History of the build, the test rounds, and the fixes. The README describes
 the project as it is now; this file records how it got there.
 
+## 2026-12-24 — MIT open-source license
+
+CodeScope is now released under the MIT License (`LICENSE`, copyright
+2026 Farhan Abid, Sohail Iqbal, and M. Adeel Tariq), as instructed for
+submission with the utility's public hyperlink
+(https://github.com/sohailiqbalme/CodeScope). Added
+`THIRD_PARTY_NOTICES.md` crediting the eight external tools CodeScope
+runs as separate local programs, with their versions and licenses
+(including the Semgrep rules note: registry rules are not bundled,
+they download to the user's machine). README gained a short License
+section. Verified on the merged self-scan-accuracy head (`58b182d`)
+before licensing: full suite **814 passed**, samples Standard
+**13/8/15** unchanged. Docs-only change; no code behaviour changed.
+
 ## 2026-12-12 — Audit round 4d: siftly jscpd churn fixed
 
 Re-scan after round 4c (same tree): 281 → 278 findings,
