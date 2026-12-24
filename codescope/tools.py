@@ -525,7 +525,7 @@ def _strip_semgrep_prefix(stdout: str, prefix: str) -> str:
 def trivy_db_info() -> dict | None:
     """The local Trivy vulnerability DB's age, or None if absent.
 
-    Reads ~/.cache/trivy/db/metadata.json (UpdatedAt / NextUpdate).
+    Reads ``TRIVY_DB_DIR/metadata.json`` (``UpdatedAt`` / ``NextUpdate``).
     A missing DB means Trivy must download one (the scan then runs
     WITHOUT --skip-db-update); a stale DB (past NextUpdate) is
     reported, never silently served.

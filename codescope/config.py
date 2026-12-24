@@ -4,12 +4,44 @@
 from __future__ import annotations
 
 import os as _os
+import sys as _sys
 from pathlib import Path as _Path
 
-# The Windows CLI uses LocalAppData. Keep the profiler and cache on the same DB.
-_TRIVY_HOME = (_Path(_os.environ["LOCALAPPDATA"]) if _os.name == "nt" and
-               "LOCALAPPDATA" in _os.environ else _Path.home() / ".cache")
-TRIVY_DB_DIR = _Path(_os.environ.get("TRIVY_CACHE_DIR") or _TRIVY_HOME / "trivy") / "db"
+
+def default_trivy_cache_dir(
+    platform_name: str | None = None,
+    os_name: str | None = None,
+    env: dict[str, str] | None = None,
+    home: _Path | None = None,
+) -> _Path:
+    """Return Trivy's default cache root for the current OS.
+
+    Priority:
+      1. ``TRIVY_CACHE_DIR`` environment override
+      2. Windows: ``%LOCALAPPDATA%/trivy``
+      3. macOS: ``~/Library/Caches/trivy``
+      4. Linux / other POSIX: ``$XDG_CACHE_HOME/trivy`` or ``~/.cache/trivy``
+    """
+    plat = platform_name if platform_name is not None else _sys.platform
+    osn = os_name if os_name is not None else _os.name
+    environ = env if env is not None else _os.environ
+    user_home = home if home is not None else _Path.home()
+
+    override = environ.get("TRIVY_CACHE_DIR")
+    if override:
+        return _Path(override)
+    if osn == "nt" and environ.get("LOCALAPPDATA"):
+        return _Path(environ["LOCALAPPDATA"]) / "trivy"
+    if plat == "darwin":
+        return user_home / "Library" / "Caches" / "trivy"
+    xdg = environ.get("XDG_CACHE_HOME")
+    if xdg:
+        return _Path(xdg) / "trivy"
+    return user_home / ".cache" / "trivy"
+
+
+# Keep the profiler and cache on the same Trivy DB directory on every OS.
+TRIVY_DB_DIR = default_trivy_cache_dir() / "db"
 
 EXCLUDE_DIRS = {
     "node_modules", ".git", "venv", ".venv", "__pycache__", "dist", "build",

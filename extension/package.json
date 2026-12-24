@@ -1,0 +1,303 @@
+{
+  "name": "codescope-project-analyzer",
+  "displayName": "CodeScope Project Analyzer",
+  "description": "Whole-project static analyzer combining compiler-style cross-file rules (Python & JS/TS) with security, vulnerability, secret, complexity, and duplication tools. Never executes scanned code.",
+  "version": "0.1.0",
+  "publisher": "PUBLISHER_ID_TODO",
+  "license": "MIT",
+  "icon": "media/icon.png",
+  "homepage": "https://github.com/sohailiqbalme/CodeScope",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sohailiqbalme/CodeScope.git"
+  },
+  "bugs": {
+    "url": "https://github.com/sohailiqbalme/CodeScope/issues"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Linters",
+    "Programming Languages",
+    "Other"
+  ],
+  "keywords": [
+    "static analysis",
+    "linter",
+    "security",
+    "cross-file",
+    "python",
+    "javascript",
+    "typescript",
+    "ast",
+    "semgrep",
+    "ruff",
+    "biome"
+  ],
+  "main": "./out/extension.js",
+  "activationEvents": [],
+  "contributes": {
+    "commands": [
+      {
+        "command": "codescope.scanWorkspace",
+        "title": "CodeScope: Scan Workspace",
+        "icon": "$(search)"
+      },
+      {
+        "command": "codescope.scanCurrentFolder",
+        "title": "CodeScope: Scan Current File's Folder",
+        "icon": "$(folder-opened)"
+      },
+      {
+        "command": "codescope.rescan",
+        "title": "CodeScope: Re-scan (Incremental)",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "codescope.clearFindings",
+        "title": "CodeScope: Clear Findings",
+        "icon": "$(clear-all)"
+      },
+      {
+        "command": "codescope.doctor",
+        "title": "CodeScope: Check Prerequisites (Doctor)",
+        "icon": "$(checklist)"
+      },
+      {
+        "command": "codescope.openDashboard",
+        "title": "CodeScope: Open Results Dashboard",
+        "icon": "$(dashboard)"
+      },
+      {
+        "command": "codescope.exportReport",
+        "title": "CodeScope: Export Report",
+        "icon": "$(export)"
+      },
+      {
+        "command": "codescope.cancelScan",
+        "title": "CodeScope: Cancel Active Scan",
+        "icon": "$(stop-circle)"
+      },
+      {
+        "command": "codescope.openProgress",
+        "title": "CodeScope: Open Live Scan Progress",
+        "icon": "$(pulse)"
+      },
+      {
+        "command": "codescope.openSemanticView",
+        "title": "CodeScope: Open Semantic Network",
+        "icon": "$(type-hierarchy)"
+      },
+      {
+        "command": "codescope.openAstView",
+        "title": "CodeScope: Open AST Explorer (Current File)",
+        "icon": "$(symbol-structure)"
+      },
+      {
+        "command": "codescope.filterFindings",
+        "title": "CodeScope: Filter Findings View",
+        "icon": "$(filter)"
+      },
+      {
+        "command": "codescope.suppressFinding",
+        "title": "CodeScope: Accept / Suppress Finding (Baseline)",
+        "icon": "$(eye-closed)"
+      },
+      {
+        "command": "codescope.applySafeFix",
+        "title": "CodeScope: Preview & Apply Safe Fix",
+        "icon": "$(wrench)"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "codescope",
+          "title": "CodeScope",
+          "icon": "media/codescope-activity.svg"
+        }
+      ]
+    },
+    "views": {
+      "codescope": [
+        {
+          "id": "codescopeFindings",
+          "name": "Findings",
+          "contextualTitle": "CodeScope Findings"
+        }
+      ]
+    },
+    "menus": {
+      "view/title": [
+        {
+          "command": "codescope.scanWorkspace",
+          "when": "view == codescopeFindings",
+          "group": "navigation@1"
+        },
+        {
+          "command": "codescope.rescan",
+          "when": "view == codescopeFindings",
+          "group": "navigation@2"
+        },
+        {
+          "command": "codescope.filterFindings",
+          "when": "view == codescopeFindings",
+          "group": "navigation@3"
+        },
+        {
+          "command": "codescope.openDashboard",
+          "when": "view == codescopeFindings",
+          "group": "navigation@4"
+        },
+        {
+          "command": "codescope.openSemanticView",
+          "when": "view == codescopeFindings",
+          "group": "1_views@1"
+        },
+        {
+          "command": "codescope.openAstView",
+          "when": "view == codescopeFindings",
+          "group": "1_views@2"
+        },
+        {
+          "command": "codescope.doctor",
+          "when": "view == codescopeFindings",
+          "group": "2_tools@1"
+        },
+        {
+          "command": "codescope.exportReport",
+          "when": "view == codescopeFindings",
+          "group": "2_tools@2"
+        },
+        {
+          "command": "codescope.clearFindings",
+          "when": "view == codescopeFindings",
+          "group": "2_tools@3"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "codescope.applySafeFix",
+          "when": "view == codescopeFindings && viewItem == findingSafeFix",
+          "group": "inline@1"
+        },
+        {
+          "command": "codescope.suppressFinding",
+          "when": "view == codescopeFindings && (viewItem == finding || viewItem == findingSafeFix)",
+          "group": "inline@2"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "codescope.scanCurrentFolder",
+          "group": "codescope@1"
+        },
+        {
+          "command": "codescope.openAstView",
+          "when": "editorLangId == python || editorLangId == javascript || editorLangId == javascriptreact || editorLangId == typescript || editorLangId == typescriptreact",
+          "group": "codescope@2"
+        },
+        {
+          "command": "codescope.openDashboard",
+          "group": "codescope@3"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "codescope.scanCurrentFolder",
+          "group": "codescope@1"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "CodeScope",
+      "properties": {
+        "codescope.mode": {
+          "type": "string",
+          "enum": [
+            "quick",
+            "standard",
+            "deep"
+          ],
+          "enumDescriptions": [
+            "Fast check: own compiler rules, Ruff, and Biome only (not a complete security audit).",
+            "Full check: all own rules, all eight external tools, and dependency checks (default).",
+            "Full check with tool-level caches bypassed for fresh re-validation."
+          ],
+          "default": "standard",
+          "description": "Default scan mode used by CodeScope."
+        },
+        "codescope.pythonPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the Python 3.12+ interpreter running CodeScope. Leave empty to auto-detect (.venv inside engine path/workspace, then python3/python)."
+        },
+        "codescope.enginePath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to the CodeScope repository directory if the engine is not installed as a Python package in the selected interpreter."
+        },
+        "codescope.runOnSave": {
+          "type": "boolean",
+          "default": false,
+          "description": "Automatically trigger an incremental re-scan when a file is saved (disabled by default)."
+        },
+        "codescope.excludedFolders": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Additional folder names to exclude from scans (combined with engine defaults such as node_modules, .venv, .git, dist, build)."
+        },
+        "codescope.severityThreshold": {
+          "type": "string",
+          "enum": [
+            "Critical",
+            "High",
+            "Medium",
+            "Low"
+          ],
+          "default": "Low",
+          "description": "Minimum finding severity displayed in the VS Code Problems panel."
+        },
+        "codescope.showContextCapped": {
+          "type": "boolean",
+          "default": true,
+          "description": "Include findings whose severity was capped due to test, fixture, example, or documentation path context."
+        },
+        "codescope.scanTimeoutSeconds": {
+          "type": "number",
+          "default": 1200,
+          "minimum": 30,
+          "maximum": 3600,
+          "description": "Maximum wall-clock duration (seconds) before a scan is cancelled with a timeout error."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "lint": "eslint \"src/**/*.ts\"",
+    "format:check": "prettier --check \"src/**/*.ts\"",
+    "test:unit": "node --test out/test/unit/*.test.js",
+    "test:integration": "node out/test/integration/runTest.js",
+    "test": "npm run compile && npm run test:unit",
+    "package": "vsce package --no-dependencies"
+  },
+  "devDependencies": {
+    "@types/mocha": "^10.0.10",
+    "@types/node": "^20.17.0",
+    "@types/vscode": "^1.85.0",
+    "@typescript-eslint/eslint-plugin": "^8.18.0",
+    "@typescript-eslint/parser": "^8.18.0",
+    "@vscode/test-electron": "^2.4.1",
+    "@vscode/vsce": "^3.2.2",
+    "eslint": "^9.17.0",
+    "mocha": "^10.8.2",
+    "prettier": "^3.4.2",
+    "typescript": "^5.7.2"
+  }
+}

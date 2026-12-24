@@ -402,6 +402,85 @@ def build_parser() -> argparse.ArgumentParser:
         help="Refresh the pinned Semgrep ruleset snapshot.")
     p_rules.set_defaults(func=cmd_update_semgrep_rules)
 
+    # Machine-readable contracts for IDE extensions and headless CI (cli_contract.py).
+    from . import cli_contract
+
+    p_scan_path = sub.add_parser(
+        "scan-path",
+        help="Scan a local folder and emit a single JSON document.")
+    p_scan_path.add_argument("path", help="Local workspace folder to scan")
+    p_scan_path.add_argument("--format", default="json", choices=("json",),
+                             help="Output format (default: json)")
+    p_scan_path.add_argument("--mode", default="standard",
+                             choices=("quick", "standard", "deep"),
+                             help="Scan mode (default: standard)")
+    p_scan_path.add_argument("--progress", default=None, choices=("jsonl",),
+                             help="Stream JSONL progress events to stderr")
+    p_scan_path.add_argument("--db", default=None,
+                             help="SQLite database path (default: cache dir per workspace)")
+    p_scan_path.add_argument("--exclude", action="append", default=None,
+                             help="Extra folder name(s) to exclude (comma-separated or repeatable)")
+    p_scan_path.add_argument("--no-cache", action="store_true",
+                             help="Disable cache reuse for this scan")
+    p_scan_path.set_defaults(func=cli_contract.cmd_scan_path)
+
+    p_doctor = sub.add_parser(
+        "doctor",
+        help="Report Python, engine, and external tool readiness as JSON.")
+    p_doctor.add_argument("--format", default="json", choices=("json",),
+                          help="Output format (default: json)")
+    p_doctor.set_defaults(func=cli_contract.cmd_doctor)
+
+    p_fix = sub.add_parser(
+        "fix",
+        help="Machine-readable propose / apply / verify workflow for safe fixes.")
+    p_fix.add_argument("action", choices=("propose", "apply", "verify"),
+                       help="Fix action to perform")
+    p_fix.add_argument("--scan", type=int, required=True, help="Scan ID")
+    p_fix.add_argument("--finding", type=int, required=True,
+                       help="0-based finding index")
+    p_fix.add_argument("--db", required=True, help="SQLite database path")
+    p_fix.add_argument("--work-dir", required=True, help="Workspace folder path")
+    p_fix.add_argument("--mode", default=None, choices=("quick", "standard", "deep"),
+                       help="Scan mode for verify (default: previous scan mode)")
+    p_fix.add_argument("--format", default="json", choices=("json",),
+                       help="Output format (default: json)")
+    p_fix.set_defaults(func=cli_contract.cmd_fix)
+
+    p_ast = sub.add_parser(
+        "ast",
+        help="Return parsed AST (Python ast or Tree-sitter JS/TS) as JSON.")
+    p_ast.add_argument("workspace", help="Workspace folder path")
+    p_ast.add_argument("file", help="Workspace-relative source file path")
+    p_ast.add_argument("--format", default="json", choices=("json",),
+                       help="Output format (default: json)")
+    p_ast.set_defaults(func=cli_contract.cmd_ast)
+
+    p_sem = sub.add_parser(
+        "semantic",
+        help="Return semantic/symbol graph for a workspace as JSON.")
+    p_sem.add_argument("workspace", help="Workspace folder path")
+    p_sem.add_argument("--db", default=None, help="Optional SQLite DB for finding flags")
+    p_sem.add_argument("--scan", type=int, default=None, help="Optional scan ID for flags")
+    p_sem.add_argument("--format", default="json", choices=("json",),
+                       help="Output format (default: json)")
+    p_sem.set_defaults(func=cli_contract.cmd_semantic)
+
+    p_export = sub.add_parser(
+        "export",
+        help="Export a stored scan as JSON, CSV, Markdown, or PDF.")
+    p_export.add_argument("--scan", type=int, required=True, help="Scan ID")
+    p_export.add_argument("--db", required=True, help="SQLite database path")
+    p_export.add_argument("--format", default="json",
+                          choices=("json", "csv", "markdown", "pdf"),
+                          help="Export format")
+    p_export.add_argument("--output", required=True, help="Output file path")
+    p_export.add_argument("--severity", default=None, help="Comma-separated severity filter")
+    p_export.add_argument("--tool", default=None, help="Tool filter")
+    p_export.add_argument("--rule", default=None, help="Rule filter")
+    p_export.add_argument("--search", default=None, help="Search filter")
+    p_export.set_defaults(func=cli_contract.cmd_export)
+
     return parser
 
 
