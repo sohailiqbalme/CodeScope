@@ -3,7 +3,7 @@
   "displayName": "CodeScope Project Analyzer",
   "description": "Whole-project static analyzer combining compiler-style cross-file rules (Python & JS/TS) with security, vulnerability, secret, complexity, and duplication tools. Never executes scanned code.",
   "version": "0.1.0",
-  "publisher": "sohailiqbalme",
+  "publisher": "SohailIqbalme",
   "license": "MIT",
   "icon": "media/icon.png",
   "homepage": "https://github.com/sohailiqbalme/CodeScope",

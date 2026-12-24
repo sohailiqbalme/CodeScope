@@ -8,7 +8,7 @@ import { detectEngineInvocation, runDoctor, runScanPath } from "../../engine";
 
 suite("CodeScope Extension Integration", () => {
   test("extension activates and registers commands", async () => {
-    const ext = vscode.extensions.getExtension("sohailiqbalme.codescope-project-analyzer");
+    const ext = vscode.extensions.getExtension("SohailIqbalme.codescope-project-analyzer");
     assert.ok(ext, "Extension should be installed in test host");
     await ext.activate();
     const commands = await vscode.commands.getCommands(true);
